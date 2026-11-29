@@ -1566,28 +1566,29 @@ impl Render for ReviewDialog {
         {
             content = content.child(form.clone());
         }
-        let runtime = session
-            .ai_runtime(&self.job)
-            .or(self.runtime.as_ref());
+        let runtime = session.ai_runtime(&self.job).or(self.runtime.as_ref());
         if let Some(runtime) = runtime {
             content = content
                 .child(div().text_size(px(20.)).child(localized(
                     cx,
                     "リアルタイム進捗・実行ログ / Live progress and runtime log",
                 )))
-                .when_some(super::format_live_runtime_status(runtime, cx), |body, status| {
-                    body.child(
-                        div()
-                            .id("review-live-status")
-                            .test_support()
-                            .p_3()
-                            .rounded(px(8.))
-                            .bg(theme.secondary)
-                            .font_weight(gpui_kit::FontWeight::MEDIUM)
-                            .font_features(super::tabular_numbers())
-                            .child(status),
-                    )
-                });
+                .when_some(
+                    super::format_live_runtime_status(runtime, cx),
+                    |body, status| {
+                        body.child(
+                            div()
+                                .id("review-live-status")
+                                .test_support()
+                                .p_3()
+                                .rounded(px(8.))
+                                .bg(theme.secondary)
+                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                .font_features(super::tabular_numbers())
+                                .child(status),
+                        )
+                    },
+                );
             if let Some(preview) = &runtime.preview {
                 let (label, notice) = match preview.state.as_str() {
                     "validated" => (

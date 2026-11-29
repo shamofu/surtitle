@@ -180,7 +180,8 @@ pub(crate) struct Session {
     pub player: PlayerState,
     pub error: Option<String>,
     pub preparation: Option<surtitle_ai::PreparationProgress>,
-    pub ai_runtimes: std::collections::BTreeMap<String, crate::application::ai::runtime::RuntimeSnapshot>,
+    pub ai_runtimes:
+        std::collections::BTreeMap<String, crate::application::ai::runtime::RuntimeSnapshot>,
     pub operations: Vec<crate::application::operations::OperationProgress>,
     pub pending_study_target: Option<StudyTarget>,
     pub study_memo: Option<StudyUiMemo>,
@@ -316,7 +317,10 @@ impl Session {
     ) {
         cx.emit(UiEvent::Ai { intent, cues });
     }
-    pub fn ai_runtime(&self, job_id: &str) -> Option<&crate::application::ai::runtime::RuntimeSnapshot> {
+    pub fn ai_runtime(
+        &self,
+        job_id: &str,
+    ) -> Option<&crate::application::ai::runtime::RuntimeSnapshot> {
         self.ai_runtimes.get(job_id)
     }
     pub fn reset_after_restore(&mut self, cx: &mut Context<Self>) {

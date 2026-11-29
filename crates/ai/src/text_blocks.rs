@@ -288,7 +288,11 @@ pub fn plan_explanation_block(
     build_block(all_usable, cues, policy)
 }
 
-fn build_block(all_usable: &[SourceCue], cues: Vec<SourceCue>, policy: TextBlockPolicy) -> TextBlock {
+fn build_block(
+    all_usable: &[SourceCue],
+    cues: Vec<SourceCue>,
+    policy: TextBlockPolicy,
+) -> TextBlock {
     let char_count: usize = cues.iter().map(|c| c.text.chars().count()).sum();
     let estimated_input_tokens: u64 = cues
         .iter()
@@ -436,7 +440,6 @@ fn terminal_punctuation(text: &str) -> bool {
             .split('.')
             .all(|part| part.len() == 1 && part.as_bytes()[0].is_ascii_alphabetic()))
 }
-
 
 #[cfg(test)]
 mod tests {

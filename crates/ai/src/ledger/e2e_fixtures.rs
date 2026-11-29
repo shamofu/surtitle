@@ -3,6 +3,22 @@
 use super::*;
 
 impl AiStore {
+    fn prepare_fixture_job(&self, plan: PreparedJob) -> Result<JobQuote> {
+        let digest = plan.digest()?;
+        let existing: Option<String> = self
+            .connect()?
+            .query_row(
+                "SELECT id FROM ai_jobs WHERE digest=? ORDER BY created_at_ms ASC, id ASC LIMIT 1",
+                [&digest],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match existing {
+            Some(id) => self.quote(&id),
+            None => self.prepare(plan),
+        }
+    }
+
     /// Strict authored transcript preset for local review/adoption E2E only.
     /// The saved responses represent no provider execution or user approval.
     pub fn seed_transcript_review_fixture(
@@ -77,7 +93,7 @@ impl AiStore {
             },
         ];
         let received = if pending { 1 } else { 2 };
-        let quote = self.prepare(plan)?;
+        let quote = self.prepare_fixture_job(plan)?;
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let attempts: i64 = tx.query_row(
@@ -182,7 +198,7 @@ impl AiStore {
                 "Only the fixed offline translation recovery fixture is allowed".into(),
             ));
         }
-        let quote = self.prepare(plan)?;
+        let quote = self.prepare_fixture_job(plan)?;
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let state: String = tx.query_row(

@@ -410,9 +410,9 @@ impl RequestDialog {
                         && !this.busy
                         && !this.started
                         && this.credential_configured(cx)
-                        && this
-                            .model(cx)
-                            .is_some_and(|m| !m.model_id.trim().is_empty() && m.max_output_tokens > 0)
+                        && this.model(cx).is_some_and(|m| {
+                            !m.model_id.trim().is_empty() && m.max_output_tokens > 0
+                        })
                     {
                         let (provider, generation) = this.configuration(cx);
                         let target_range = this.range(cx).ok();

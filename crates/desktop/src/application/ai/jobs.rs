@@ -659,8 +659,7 @@ pub fn resolve_all_unknown_attempts(
             .collect();
         let count = attempts.len();
         for attempt_id in attempts {
-            resolve_unknown_attempt(state.clone(), attempt_id)
-                .map_err(anyhow::Error::msg)?;
+            resolve_unknown_attempt(state.clone(), attempt_id).map_err(anyhow::Error::msg)?;
         }
         Ok(count)
     })()

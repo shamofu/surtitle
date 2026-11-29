@@ -165,11 +165,9 @@ fn short_alias_ids_round_trip_uuid_cues_and_cjk_cross_cue_terms_match() {
     assert_eq!(input["subtitles"][0]["id"], "S1");
     assert_eq!(input["subtitles"][1]["id"], "S2");
     assert!(input["surroundingContext"][0].get("id").is_none());
-    let ParsedOutput::Vocabulary { items } = parse_text_output(
-        &explanation,
-        &output("「白紙に戻った」", vec!["S1", "S2"]),
-    )
-    .unwrap() else {
+    let ParsedOutput::Vocabulary { items } =
+        parse_text_output(&explanation, &output("「白紙に戻った」", vec!["S1", "S2"])).unwrap()
+    else {
         panic!("expected vocabulary output");
     };
     assert_eq!(items[0].term, "白紙に戻った");

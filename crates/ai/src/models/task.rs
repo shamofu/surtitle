@@ -260,10 +260,8 @@ impl RequestTask {
         // Approximate conservative input estimate; neither a universal tokenizer bound nor a billing cap.
         let body_text = serde_json::to_string(body)?;
         let text_tokens = crate::text_blocks::estimate_text_tokens(&body_text);
-        let input_tokens_reserved = text_tokens
-            + text_tokens.div_ceil(4)
-            + (audio_duration_ms * 33).div_ceil(1000)
-            + 512;
+        let input_tokens_reserved =
+            text_tokens + text_tokens.div_ceil(4) + (audio_duration_ms * 33).div_ceil(1000) + 512;
         let output_tokens_reserved = execution.max_output_tokens as u64;
         let estimated_max_microusd = execution
             .price

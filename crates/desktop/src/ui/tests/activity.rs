@@ -699,9 +699,14 @@ fn request_dialog_acknowledges_unknown_inline_and_activity_shows_live_runtime(
             )
         });
     });
-    harness.wait(cx, "request dialog opened", |_, app| app.windows().len() == 2);
+    harness.wait(cx, "request dialog opened", |_, app| {
+        app.windows().len() == 2
+    });
     let dialog = cx.read(|app| {
-        app.windows().into_iter().find(|w| *w != harness.window).unwrap()
+        app.windows()
+            .into_iter()
+            .find(|w| *w != harness.window)
+            .unwrap()
     });
     let ack_btn = format!("request-ack-unknown-{attempt_id}");
     harness.wait_window(cx, dialog, "inline unknown panel visible", |w| {
@@ -717,7 +722,8 @@ fn request_dialog_acknowledges_unknown_inline_and_activity_shows_live_runtime(
             .and_then(|s| s.budgets.get(&surtitle_core::AiProvider::Vertex))
             .is_some_and(|b| b.unknown_attempts.is_empty())
     });
-    cx.update_window(dialog, |_, w, _| w.remove_window()).unwrap();
+    cx.update_window(dialog, |_, w, _| w.remove_window())
+        .unwrap();
 
     let live = crate::application::ai::runtime::RuntimeSnapshot {
         job_id: seeded.id.clone(),

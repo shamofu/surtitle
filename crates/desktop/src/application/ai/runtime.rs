@@ -175,27 +175,34 @@ pub(crate) fn record_phase(
     record_detail(state, job_id, approval_id, phase, EventDetail::default())
 }
 
-fn block_meta(state: &AppState, job_id: &str, ordinal: u32) -> (Option<u32>, Option<u64>, Option<u64>) {
+fn block_meta(
+    state: &AppState,
+    job_id: &str,
+    ordinal: u32,
+) -> (Option<u32>, Option<u64>, Option<u64>) {
     let Ok(plan) = state.ai.prepared_job(job_id) else {
         return (None, None, None);
     };
     let total = u32::try_from(plan.requests.len()).ok();
-    let range = plan.requests.get(ordinal as usize).and_then(|task| match task {
-        surtitle_ai::RequestTask::Vocabulary { cues, .. }
-        | surtitle_ai::RequestTask::Explanation { cues, .. }
-        | surtitle_ai::RequestTask::Translation { cues, .. } => {
-            let start = cues.iter().map(|c| c.start_ms).min()?;
-            let end = cues.iter().map(|c| c.end_ms).max()?;
-            Some((start, end))
-        }
-        surtitle_ai::RequestTask::AudioTranscription { audio, .. }
-        | surtitle_ai::RequestTask::TranscribePreview { audio, .. } => Some((
-            audio.source_start_ms,
-            audio.source_start_ms.saturating_add(audio.duration_ms),
-        )),
-        #[allow(unreachable_patterns)]
-        _ => None,
-    });
+    let range = plan
+        .requests
+        .get(ordinal as usize)
+        .and_then(|task| match task {
+            surtitle_ai::RequestTask::Vocabulary { cues, .. }
+            | surtitle_ai::RequestTask::Explanation { cues, .. }
+            | surtitle_ai::RequestTask::Translation { cues, .. } => {
+                let start = cues.iter().map(|c| c.start_ms).min()?;
+                let end = cues.iter().map(|c| c.end_ms).max()?;
+                Some((start, end))
+            }
+            surtitle_ai::RequestTask::AudioTranscription { audio, .. }
+            | surtitle_ai::RequestTask::TranscribePreview { audio, .. } => Some((
+                audio.source_start_ms,
+                audio.source_start_ms.saturating_add(audio.duration_ms),
+            )),
+            #[allow(unreachable_patterns)]
+            _ => None,
+        });
     (total, range.map(|(s, _)| s), range.map(|(_, e)| e))
 }
 
@@ -219,7 +226,8 @@ fn record_provider(state: &AppState, event: ExecutionEvent) -> Result<()> {
         ExecutionStage::Rejected => "rejected",
         ExecutionStage::Unknown => "unknown",
     };
-    let (block_total, range_start_ms, range_end_ms) = block_meta(state, &event.job_id, event.ordinal);
+    let (block_total, range_start_ms, range_end_ms) =
+        block_meta(state, &event.job_id, event.ordinal);
     record_detail(
         state,
         &event.job_id,
@@ -595,7 +603,9 @@ fn scan_json_string_fields(raw: &str) -> Vec<(String, String)> {
     out
 }
 
-fn read_json_string(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Option<(String, bool)> {
+fn read_json_string(
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+) -> Option<(String, bool)> {
     let mut out = String::new();
     while let Some(ch) = chars.next() {
         match ch {
