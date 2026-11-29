@@ -5,3 +5,5 @@ target/
 *.pem
 *service-account*.json
 .DS_Store
+__pycache__/
+*.py[cod]

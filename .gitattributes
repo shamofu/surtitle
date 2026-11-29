@@ -1,3 +1,6 @@
+# Normalize standard text files to LF across Windows hosts and Linux containers.
+* text=auto eol=lf
+
 # Byte-bound inputs retain original bytes on all hosts.
 /.cargo/config.toml -text
 /.devcontainer/Dockerfile -text
