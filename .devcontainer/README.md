@@ -1,6 +1,6 @@
 # Development container
 
-The optional Ubuntu 24.04 environment supports shared Rust and GPUI compilation with hardened defaults for running agentic tools (such as Cline with command auto-approval). It installs the Rust toolchain from `rust-toolchain.toml`, `cargo-nextest` and `cargo-deny`, and builds `ffmpeg`/`ffprobe` from the pinned source in `native/build/sources.json`. Windows libmpv rendering, DPAPI, native input, and NSIS packaging require Windows.
+The optional Ubuntu 24.04 environment supports shared Rust and GPUI compilation with conservative defaults compatible with both Docker and `wslc`. It installs the Rust toolchain from `rust-toolchain.toml`, `cargo-nextest` and `cargo-deny`, and builds `ffmpeg`/`ffprobe` from the pinned source in `native/build/sources.json`. Windows libmpv rendering, DPAPI, native input, and NSIS packaging require Windows.
 
 ## Open the workspace
 
@@ -20,17 +20,18 @@ Follow the container-operation rules for the current machine.
 
 ## Isolation and security boundaries
 
-The image and `devcontainer.json` apply hardening that remains compatible with both Docker and `wslc` (avoiding Docker-only flags such as `--security-opt`, `--read-only`, `--pids-limit`, or `--init` that `wslc` does not accept):
+The image and `devcontainer.json` apply container defaults that remain compatible with both Docker and `wslc` (avoiding Docker-only flags such as `--security-opt`, `--read-only`, `--pids-limit`, or `--init` that `wslc` does not accept):
 
-- **No privilege escalation**: Built from minimal `ubuntu:24.04` without `sudo`, SSH, or cloud CLIs. Root login is locked, all setuid/setgid bits are stripped during image build, and all container processes run as non-root `vscode` with `--cap-drop=ALL`.
-- **Immutable toolchain**: `RUSTUP_HOME` (`/usr/local/rustup`), Rust/Cargo binaries (`/usr/local/cargo/bin`), and `ffmpeg`/`ffprobe` (`/usr/local/bin`) are root-owned and read-only to `vscode`; writable Cargo caches live separately in `CARGO_HOME=/workspaces/surtitle/work/cargo-home`.
+- **Non-root default with `sudo` for `apt-get`**: Built from minimal `ubuntu:24.04` without SSH or cloud CLIs. Container processes run as non-root `vscode` by default with standard container capabilities so `sudo apt-get` works inside the container (`/etc/sudoers.d/vscode` grants passwordless `sudo`). Root login is password-locked, and setuid/setgid bits are stripped from all binaries except `/usr/bin/sudo`.
+- **Root-owned preinstalled toolchain**: `RUSTUP_HOME` (`/usr/local/rustup`), Rust/Cargo binaries (`/usr/local/cargo/bin`), and `ffmpeg`/`ffprobe` (`/usr/local/bin`) are root-owned and read-only to normal `vscode` processes; writable Cargo caches live separately in `CARGO_HOME=/workspaces/surtitle/work/cargo-home`.
 - **Resource bounds**: `runArgs` sets `--ulimit=nofile=1024:8192`, `--ulimit=nproc=2048:4096`, and a bounded `--tmpfs=/tmp:rw,nosuid,nodev,exec,size=2g` (`exec` is required for test fixtures compiled in `TempDir`). Apply host-level CPU/memory caps via `.wslconfig` (for wslc) or Docker engine settings.
 - **Reduced credential exposure**: `remoteEnv` clears `SSH_AUTH_SOCK` and sets `GIT_TERMINAL_PROMPT=0` / `GCM_INTERACTIVE=never`, and `/etc/gitconfig` clears system credential helpers.
 
 What this configuration does **not** block when using a bind-mounted workspace:
 
+- **In-container root actions via `sudo`**: Because `vscode` has passwordless `sudo` for running `apt-get`, commands run inside the container (including automated agent commands) can modify container-local system files and preinstalled toolchains.
 - **Workspace and `.git` writes**: The checkout is shared read/write at `/workspaces/surtitle`, so automated commands inside the container can edit source files, untracked files (including a root `.env` if present), `.git/config`, and `.git/hooks/`. Never store API keys, service-account JSON, or `.env` files inside the repository. Use a dedicated branch or `git worktree` for auto-approved runs, and inspect `.git/hooks/` and `.git/config` before running host-side `git` commands. For full workspace separation from the host checkout, use **Dev Containers: Clone Repository in Container Volume**.
-- **Outbound network access**: Standard container networking stays enabled so in-container extensions (such as Cline) can reach their configured LLM API endpoints and `cargo` can fetch crates when needed.
+- **Outbound network access**: Standard container networking stays enabled so in-container extensions (such as Cline) can reach their configured LLM API endpoints, `apt-get` can fetch Ubuntu packages, and `cargo` can fetch crates when needed.
 
 ## Storage and sharing
 

@@ -51,9 +51,8 @@ RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-ins
     build-essential ca-certificates clang cmake curl dbus-x11 fonts-noto-cjk \
     git jq libfontconfig1-dev libfreetype6-dev libmp3lame0 libmpv-dev libssl-dev libvulkan-dev \
     libwayland-dev libx11-xcb-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-x11-dev \
-    mesa-vulkan-drivers perl pkg-config python3 ripgrep unzip xvfb zip \
-    && rm -rf /var/lib/apt/lists/* \
-    && rm -rf /etc/sudoers /etc/sudoers.d
+    mesa-vulkan-drivers perl pkg-config python3 ripgrep sudo unzip xvfb zip \
+    && rm -rf /var/lib/apt/lists/*
 
 COPY --from=ffmpeg-build /usr/local/ffmpeg/bin/ffmpeg /usr/local/ffmpeg/bin/ffprobe /usr/local/bin/
 RUN chown root:root /usr/local/bin/ffmpeg /usr/local/bin/ffprobe \
@@ -61,12 +60,14 @@ RUN chown root:root /usr/local/bin/ffmpeg /usr/local/bin/ffprobe \
     && /usr/local/bin/ffmpeg -version \
     && /usr/local/bin/ffprobe -version
 
-# Reuse Ubuntu 24.04's UID/GID 1000 account as non-privileged `vscode` (no sudo, no extra groups, no root login).
+# Reuse Ubuntu 24.04's UID/GID 1000 account as `vscode` with passwordless sudo for in-container package management.
 RUN usermod -l vscode -d /home/vscode -m -s /bin/bash ubuntu \
     && groupmod -n vscode ubuntu \
     && usermod -G "" vscode \
     && passwd -l root \
-    && usermod -s /usr/sbin/nologin root
+    && printf 'vscode ALL=(ALL) NOPASSWD:ALL\n' > /etc/sudoers.d/vscode \
+    && chmod 0440 /etc/sudoers.d/vscode \
+    && visudo -cf /etc/sudoers
 
 # Install the pinned Rust toolchain and CLI tools system-wide as root (read-only for `vscode`).
 ENV LANG="C.UTF-8" \
@@ -92,8 +93,9 @@ RUN printf '[safe]\n\tdirectory = /workspaces/surtitle\n[credential]\n\thelper =
 RUN mkdir -p /workspaces/surtitle/work \
     && chown -R vscode:vscode /workspaces/surtitle /home/vscode
 
-# Strip all setuid/setgid bits as an image-layer equivalent of no-new-privileges (wslc-compatible).
-RUN find / -xdev \( -perm -4000 -o -perm -2000 \) -type f -exec chmod a-s {} +
+# Strip unnecessary setuid/setgid bits while preserving /usr/bin/sudo for apt-get.
+RUN find / -xdev \( -perm -4000 -o -perm -2000 \) -type f ! -path /usr/bin/sudo -exec chmod a-s {} + \
+    && test -u /usr/bin/sudo
 
 ENV CARGO_HOME="/workspaces/surtitle/work/cargo-home" \
     CARGO_TARGET_DIR="/workspaces/surtitle/work/target" \

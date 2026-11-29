@@ -1,5 +1,5 @@
 {
-  "name": "Surtitle • Ubuntu 24.04 (Hardened)",
+  "name": "Surtitle • Ubuntu 24.04",
   "build": {
     "dockerfile": "Dockerfile",
     "context": ".."
@@ -13,7 +13,6 @@
     "source=surtitle-${devcontainerId}-work,target=/workspaces/surtitle/work,type=volume"
   ],
   "runArgs": [
-    "--cap-drop=ALL",
     "--ulimit=nofile=1024:8192",
     "--ulimit=nproc=2048:4096",
     "--tmpfs=/tmp:rw,nosuid,nodev,exec,size=2g"
