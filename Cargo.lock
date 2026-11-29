@@ -7184,6 +7184,7 @@ dependencies = [
  "accesskit_consumer",
  "anyhow",
  "chrono",
+ "embed-resource",
  "gpui-kit",
  "gpui-pre-windows",
  "libloading",

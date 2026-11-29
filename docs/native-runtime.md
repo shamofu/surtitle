@@ -59,7 +59,7 @@ Interactive setup asks before downloading/opening Microsoft's installer, with no
 
 ## Standard NSIS installer
 
-The app uses NSIS with [the project installer](../packaging/windows.nsi), the VC prerequisite hook, and [native/windows/package.ps1](../native/windows/package.ps1). [Application identity](../packaging/app.json) retains the existing per-user installation and profile names; the workspace Cargo version supplies release metadata, and [runtime-windows-x64.json](../native/runtime-windows-x64.json) supplies VC prerequisite parameters. Ensure `cargo-about`, NSIS (`makensis.exe`), and prepared native runtime files (`work/resources/native/`) are available, then run:
+The app uses NSIS with [the project installer](../packaging/windows.nsi), the VC prerequisite hook, and [native/windows/package.ps1](../native/windows/package.ps1). [Application identity](../packaging/app.json) retains the existing per-user installation and profile names, [packaging/surtitle.ico](../packaging/surtitle.ico) (derived from [public/surtitle.svg](../public/surtitle.svg)) and [packaging/surtitle.rc](../packaging/surtitle.rc) supply the Windows icon for `surtitle.exe` and the NSIS setup/uninstaller binaries, the workspace Cargo version supplies release metadata, and [runtime-windows-x64.json](../native/runtime-windows-x64.json) supplies VC prerequisite parameters. Ensure `cargo-about`, NSIS (`makensis.exe`), and prepared native runtime files (`work/resources/native/`) are available, then run:
 
 ```powershell
 pwsh -File native/windows/package.ps1

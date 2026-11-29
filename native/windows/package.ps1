@@ -206,6 +206,8 @@ try {
     New-Item -ItemType Directory -Path $nsisDir -Force | Out-Null
     $outputExe = [IO.Path]::GetFullPath((Join-Path $nsisDir ("{0}_{1}_x64-setup.exe" -f $identity.productName, $version)))
     $nsisScript = [IO.Path]::GetFullPath((Join-Path $repoRoot 'packaging/windows.nsi'))
+    $appIcon = [IO.Path]::GetFullPath((Join-Path $repoRoot 'packaging/surtitle.ico'))
+    Assert-RegularFile $appIcon 'application icon'
 
     & $makensis `
         '/INPUTCHARSET' 'UTF8' `
@@ -215,6 +217,7 @@ try {
         ("/DAPP_PRODUCT=" + (Format-NsisDefine ([string]$identity.productName))) `
         ("/DAPP_PUBLISHER=" + (Format-NsisDefine ([string]$identity.publisher))) `
         ("/DAPP_BINARY=" + (Format-NsisDefine $binary)) `
+        ("/DAPP_ICON=" + (Format-NsisDefine $appIcon)) `
         ("/DAPP_RESOURCES=" + (Format-NsisDefine $resourcesDir)) `
         ("/DAPP_OUTPUT=" + (Format-NsisDefine $outputExe)) `
         ("/DSURTITLE_VC_MINIMUM_VERSION=" + (Format-NsisDefine $vcMinDisplay)) `

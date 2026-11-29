@@ -31,8 +31,9 @@ use windows_sys::Win32::{
     Graphics::Gdi::{
         GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect, MonitorFromWindow,
     },
+    System::LibraryLoader::GetModuleHandleW,
     UI::{
-        HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI},
+        HiDpi::{GetDpiForMonitor, GetDpiForWindow, GetSystemMetricsForDpi, MDT_EFFECTIVE_DPI},
         WindowsAndMessaging::*,
     },
 };
@@ -158,6 +159,27 @@ fn native_handle(window: &Window) -> Result<HWND> {
         anyhow::bail!("Surtitle requires a native Windows window");
     };
     Ok(handle.hwnd.get() as HWND)
+}
+fn apply_window_icons(hwnd: HWND) {
+    let module = unsafe { GetModuleHandleW(std::ptr::null()) };
+    if module.is_null() {
+        return;
+    }
+    let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
+    let resource_id = std::ptr::without_provenance::<u16>(1);
+    for (kind, cx_metric, cy_metric) in [
+        (ICON_BIG, SM_CXICON, SM_CYICON),
+        (ICON_SMALL, SM_CXSMICON, SM_CYSMICON),
+    ] {
+        let cx = unsafe { GetSystemMetricsForDpi(cx_metric, dpi) };
+        let cy = unsafe { GetSystemMetricsForDpi(cy_metric, dpi) };
+        let icon = unsafe { LoadImageW(module, resource_id, IMAGE_ICON, cx, cy, LR_SHARED) };
+        if !icon.is_null() {
+            unsafe {
+                SendMessageW(hwnd, WM_SETICON, kind as usize, icon as isize);
+            }
+        }
+    }
 }
 pub(super) fn set_caption_theme(window: &Window, dark: bool) -> Result<()> {
     use windows_sys::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
@@ -483,6 +505,7 @@ pub(super) fn run() -> Result<()> {
                     move |window, cx| {
                         let setup = (|| -> Result<()> {
                             let hwnd = native_handle(window)?;
+                            apply_window_icons(hwnd);
                             // DComp puts GPUI above the video child. Keep the
                             // opaque parent backing paintable beneath that child.
                             native::install_hwnd(hwnd)?;

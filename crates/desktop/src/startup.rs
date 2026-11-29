@@ -129,4 +129,122 @@ mod tests {
         assert_eq!(root, normal);
         assert!(!isolated.exists());
     }
+
+    fn svg_brand_rgb(svg: &str) -> (u8, u8, u8) {
+        let rect = svg
+            .split("<rect")
+            .nth(1)
+            .and_then(|rest| rest.split('>').next())
+            .expect("public/surtitle.svg must contain a background <rect>");
+        let hex = rect
+            .split("fill=\"#")
+            .nth(1)
+            .and_then(|rest| rest.split('"').next())
+            .expect("public/surtitle.svg background <rect> must declare a hex fill");
+        assert_eq!(hex.len(), 6, "Expected 6-digit hex brand fill, got #{hex}");
+        (
+            u8::from_str_radix(&hex[0..2], 16).unwrap(),
+            u8::from_str_radix(&hex[2..4], 16).unwrap(),
+            u8::from_str_radix(&hex[4..6], 16).unwrap(),
+        )
+    }
+
+    #[test]
+    fn windows_icon_matches_svg_brand_and_resource_contract() {
+        let rc = include_str!("../../../packaging/surtitle.rc");
+        let active_lines: Vec<_> = rc
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty() && !line.starts_with("//"))
+            .collect();
+        assert_eq!(
+            active_lines,
+            ["1 ICON \"surtitle.ico\""],
+            "Windows RC must define only numeric ID 1 ICON without duplicating gpui-pre's RT_MANIFEST"
+        );
+
+        let (brand_r, brand_g, brand_b) =
+            svg_brand_rgb(include_str!("../../../public/surtitle.svg"));
+        let ico = include_bytes!("../../../packaging/surtitle.ico");
+        assert!(ico.len() >= 6, "ICO header is truncated");
+        assert_eq!(u16::from_le_bytes([ico[0], ico[1]]), 0);
+        assert_eq!(u16::from_le_bytes([ico[2], ico[3]]), 1);
+        let count = usize::from(u16::from_le_bytes([ico[4], ico[5]]));
+        assert_eq!(count, 6);
+        assert!(ico.len() >= 6 + count * 16);
+
+        let mut dims = Vec::with_capacity(count);
+        for index in 0..count {
+            let entry = &ico[6 + index * 16..6 + (index + 1) * 16];
+            let width = if entry[0] == 0 {
+                256usize
+            } else {
+                usize::from(entry[0])
+            };
+            let height = if entry[1] == 0 {
+                256usize
+            } else {
+                usize::from(entry[1])
+            };
+            assert_eq!(width, height, "Icon frame must be square");
+            assert_eq!(u16::from_le_bytes([entry[4], entry[5]]), 1);
+            assert_eq!(u16::from_le_bytes([entry[6], entry[7]]), 32);
+            let byte_len = u32::from_le_bytes([entry[8], entry[9], entry[10], entry[11]]) as usize;
+            let offset = u32::from_le_bytes([entry[12], entry[13], entry[14], entry[15]]) as usize;
+            let payload = ico
+                .get(offset..offset + byte_len)
+                .expect("ICO entry payload must stay within file bounds");
+            dims.push(width);
+
+            if width == 256 {
+                assert!(payload.starts_with(b"\x89PNG\r\n\x1a\n"));
+                let png_w =
+                    u32::from_be_bytes([payload[16], payload[17], payload[18], payload[19]]);
+                let png_h =
+                    u32::from_be_bytes([payload[20], payload[21], payload[22], payload[23]]);
+                assert_eq!((png_w, png_h), (256, 256));
+            } else {
+                assert!(payload.len() >= 40);
+                let header_size =
+                    u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
+                let bmp_w = i32::from_le_bytes([payload[4], payload[5], payload[6], payload[7]]);
+                let bmp_h = i32::from_le_bytes([payload[8], payload[9], payload[10], payload[11]]);
+                let bpp = u16::from_le_bytes([payload[14], payload[15]]);
+                let compression =
+                    u32::from_le_bytes([payload[16], payload[17], payload[18], payload[19]]);
+                assert_eq!(header_size, 40);
+                assert_eq!(bmp_w, width as i32);
+                assert_eq!(bmp_h, (height * 2) as i32);
+                assert_eq!(bpp, 32);
+                assert_eq!(compression, 0);
+
+                let pixel = |x: usize, y: usize| -> (u8, u8, u8, u8) {
+                    let row = height - 1 - y;
+                    let start = 40 + (row * width + x) * 4;
+                    (
+                        payload[start + 2],
+                        payload[start + 1],
+                        payload[start],
+                        payload[start + 3],
+                    )
+                };
+                assert_eq!(
+                    pixel(0, 0).3,
+                    0,
+                    "{width}x{height} corner must be transparent"
+                );
+                assert_eq!(
+                    pixel(width / 2, (height / 8).max(1)),
+                    (brand_r, brand_g, brand_b, 255),
+                    "{width}x{height} background must match public/surtitle.svg"
+                );
+                assert_eq!(
+                    pixel(width / 2, height / 2),
+                    (255, 255, 255, 255),
+                    "{width}x{height} center glyph must be white"
+                );
+            }
+        }
+        assert_eq!(dims, [16, 24, 32, 48, 64, 256]);
+    }
 }
