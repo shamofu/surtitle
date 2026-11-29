@@ -26,7 +26,7 @@ pub(super) fn unpack(
     for index in 0..zip.len() {
         let mut entry = zip.by_index(index)?;
         ensure!(
-            !entry.name().contains(['\\', ':']),
+            !entry.name()?.contains(['\\', ':']),
             "unsafe ZIP member path"
         );
         let relative = entry.enclosed_name().context("ZIP entry escapes package")?;

@@ -28,7 +28,8 @@ impl Store {
         })
     }
     pub fn backup(&self, path: &Path) -> Result<()> {
-        self.conn.backup("main", path, None)?;
+        self.conn
+            .backup("main", path, None::<fn(rusqlite::backup::Progress)>)?;
         Ok(())
     }
     pub fn restore(&mut self, archive: &LearningArchive, backup_path: &Path) -> Result<()> {

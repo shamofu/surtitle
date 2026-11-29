@@ -433,7 +433,8 @@ pub fn read_archive(path: &Path) -> Result<LearningArchive> {
         let mut names = HashSet::new();
         for i in 0..zip.len() {
             let entry = zip.by_index(i)?;
-            let name = entry.name();
+            let name = entry.name()?;
+            let name = name.as_ref();
             ensure!(names.insert(name.to_owned()), "duplicate ZIP entry");
             ensure!(
                 entry.enclosed_name().is_some() && !name.contains('\\') && !name.contains(':'),
