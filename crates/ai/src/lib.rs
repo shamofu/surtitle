@@ -8,6 +8,7 @@ mod ledger;
 mod models;
 mod openai;
 mod prepare;
+mod text_blocks;
 mod transcribe;
 mod transcript_review;
 mod vad;
@@ -22,6 +23,7 @@ pub use execution::*;
 pub use ledger::*;
 pub use models::*;
 pub use prepare::*;
+pub use text_blocks::*;
 #[cfg(feature = "development-validation")]
 pub use transcribe::reparse_validation_transcribe_evidence;
 pub use transcript_review::*;

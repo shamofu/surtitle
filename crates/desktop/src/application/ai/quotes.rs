@@ -152,19 +152,25 @@ pub(super) fn quote_for_ui_with_policy(
     if !summary.monetary_totals_complete {
         warnings.push(tr("費用未算定の要求があります。表示額は算定済み分と金額付き保留の合計です。", "Some requests have uncalculated costs. Displayed amounts cover calculated costs and monetary holds only."));
     }
-    let focus_term = state
-        .ai
-        .prepared_job(&quote.id)?
+    let prepared = state.ai.prepared_job(&quote.id)?;
+    let focus_term = prepared.requests.iter().find_map(|task| {
+        if let RequestTask::Explanation { term, .. } = task {
+            Some(term.clone())
+        } else {
+            None
+        }
+    });
+    let target_cue_count = prepared
         .requests
         .iter()
-        .find_map(|task| {
-            if let RequestTask::Explanation { term, .. } = task {
-                Some(term.clone())
-            } else {
-                None
-            }
-        });
-    let apply_policy = state.ai.prepared_job(&quote.id)?.apply_policy;
+        .map(|task| match task {
+            RequestTask::Vocabulary { cues, .. }
+            | RequestTask::Explanation { cues, .. }
+            | RequestTask::Translation { cues, .. } => cues.len(),
+            _ => 0,
+        })
+        .sum();
+    let apply_policy = prepared.apply_policy;
     Ok(AiQuote {
         ai_configuration_generation,
         provider,
@@ -204,47 +210,9 @@ pub(super) fn quote_for_ui_with_policy(
         is_retry,
         focus_term,
         apply_policy,
+        target_cue_count,
+        skipped_unusable_cues: 0,
     })
-}
-
-fn surrounding_context(
-    all: &[surtitle_core::SubtitleSegment],
-    target: &[SourceCue],
-) -> Vec<SourceCue> {
-    let Some(first_id) = target.first().map(|cue| cue.id.as_str()) else {
-        return Vec::new();
-    };
-    let Some(last_id) = target.last().map(|cue| cue.id.as_str()) else {
-        return Vec::new();
-    };
-    let usable: Vec<_> = all
-        .iter()
-        .filter(|segment| {
-            surtitle_core::is_usable_subtitle_status(&segment.status)
-                && !segment.text.trim().is_empty()
-        })
-        .collect();
-    let Some(first_idx) = usable.iter().position(|segment| segment.id == first_id) else {
-        return Vec::new();
-    };
-    let Some(last_idx) = usable.iter().rposition(|segment| segment.id == last_id) else {
-        return Vec::new();
-    };
-    let before = &usable[first_idx.saturating_sub(5)..first_idx];
-    let after_start = (last_idx + 1).min(usable.len());
-    let after_end = (after_start + 5).min(usable.len());
-    let after = &usable[after_start..after_end];
-    before
-        .iter()
-        .chain(after.iter())
-        .filter(|segment| !target.iter().any(|cue| cue.id == segment.id))
-        .map(|segment| SourceCue {
-            id: segment.id.clone(),
-            start_ms: segment.start_ms,
-            end_ms: segment.end_ms,
-            text: segment.text.clone(),
-        })
-        .collect()
 }
 
 pub async fn create_quote(
@@ -255,24 +223,91 @@ pub async fn create_quote(
         let _transition = state.preferences.settings_transition()?;
         ensure!(request.end_ms>request.start_ms,"select a nonempty time range");
         ensure!(request.kind != "transcribe", "Prepare local audio before creating a transcription quote");
-        let (media,all)={let db=lock(&state.db)?;(db.media(&request.media_id)?,db.list_segments(&request.media_id)?)};
-        let cues:Vec<_>=all.iter().filter(|s|s.start_ms<request.end_ms&&s.end_ms>request.start_ms).map(|s|SourceCue{id:s.id.clone(),start_ms:s.start_ms,end_ms:s.end_ms,text:s.text.clone()}).collect();
-        ensure!(!cues.is_empty()&&cues.len()<=1000,"select 1–1000 subtitle cues");
-        ensure!(all.iter().filter(|s|cues.iter().any(|c|c.id==s.id)).all(|s|surtitle_core::is_usable_subtitle_status(&s.status)),"selected subtitles are not usable");
-        let p=state.preferences.read()?.clone();
-        crate::application::models::verify_ai_selection(&p.settings, request.provider, request.ai_configuration_generation)?;
+        let (media, all) = {
+            let db = lock(&state.db)?;
+            (db.media(&request.media_id)?, db.list_segments(&request.media_id)?)
+        };
+        let to_source = |s: &surtitle_core::SubtitleSegment| SourceCue {
+            id: s.id.clone(),
+            start_ms: s.start_ms,
+            end_ms: s.end_ms,
+            text: s.text.clone(),
+        };
+        let is_usable = |s: &surtitle_core::SubtitleSegment| {
+            surtitle_core::is_usable_subtitle_status(&s.status) && !s.text.trim().is_empty()
+        };
+        let all_usable: Vec<SourceCue> = all.iter().filter(|s| is_usable(s)).map(to_source).collect();
+        let in_range: Vec<_> = all
+            .iter()
+            .filter(|s| s.start_ms < request.end_ms && s.end_ms > request.start_ms)
+            .collect();
+        let cues: Vec<SourceCue> = in_range
+            .iter()
+            .copied()
+            .filter(|s| is_usable(s))
+            .map(to_source)
+            .collect();
+        let skipped_unusable = in_range.len().saturating_sub(cues.len());
+        ensure!(
+            !cues.is_empty(),
+            "選択範囲に利用可能な字幕がありません。 / No usable subtitles in the selected range."
+        );
+        let p = state.preferences.read()?.clone();
+        crate::application::models::verify_ai_selection(
+            &p.settings,
+            request.provider,
+            request.ai_configuration_generation,
+        )?;
         let provider = p.settings.active_provider;
         let generation = p.settings.ai_configuration_generation;
-        let credential=p.credential_for(provider).context("設定でこのサービスの認証情報を登録してください / Configure this service in Settings")?.to_owned();
-        let mut requests=Vec::new();
-        // Keep responses bounded; each translation request includes a small immutable set.
-        if let Some(term)=request.focus_term.as_deref().map(str::trim).filter(|s|!s.is_empty()) {
-            ensure!(request.kind=="vocabulary","selected term explanations use vocabulary jobs");
-            requests.push(RequestTask::Explanation{term:term.into(),learning_language:media.learning_language.clone(),explanation_language:media.explanation_language.clone(),proficiency:p.settings.proficiency.clone(),cues:cues.clone(),context_cues:surrounding_context(&all,&cues)});
-        } else {for group in cues.chunks(if request.kind=="translate"{30}else{60}) {
-            requests.push(match request.kind.as_str(){"translate"=>RequestTask::Translation{target_language:media.explanation_language.clone(),cues:group.to_vec(),context_cues:surrounding_context(&all,group)},"vocabulary"=>RequestTask::Vocabulary{learning_language:media.learning_language.clone(),explanation_language:media.explanation_language.clone(),proficiency:Some(p.settings.proficiency.clone()),cues:group.to_vec(),max_items:20},_=>bail!("invalid AI task")});
-        }}
-        let purpose = if request.focus_term.as_deref().is_some_and(|term| !term.trim().is_empty()) { "explanation" } else if request.kind == "translate" { "translation" } else { "vocabulary" };
+        let credential = p
+            .credential_for(provider)
+            .context("設定でこのサービスの認証情報を登録してください / Configure this service in Settings")?
+            .to_owned();
+        let focus_term = if request.kind == "vocabulary" {
+            request.focus_term.as_deref().map(str::trim).filter(|s| !s.is_empty())
+        } else {
+            None
+        };
+        let mut requests = Vec::new();
+        if let Some(term) = focus_term {
+            let block = surtitle_ai::plan_explanation_block(&all_usable, &cues, term);
+            requests.push(RequestTask::Explanation {
+                term: term.into(),
+                learning_language: media.learning_language.clone(),
+                explanation_language: media.explanation_language.clone(),
+                proficiency: p.settings.proficiency.clone(),
+                cues: block.cues,
+                context_cues: block.context_cues,
+            });
+        } else {
+            let policy = match request.kind.as_str() {
+                "translate" => surtitle_ai::TextBlockPolicy::TRANSLATION,
+                "vocabulary" => surtitle_ai::TextBlockPolicy::VOCABULARY,
+                _ => bail!("invalid AI task"),
+            };
+            let blocks = surtitle_ai::plan_text_blocks(&all_usable, &cues, policy);
+            ensure!(!blocks.is_empty() && blocks.len() <= 5000, "select a bounded subtitle interval");
+            for block in blocks {
+                requests.push(match request.kind.as_str() {
+                    "translate" => RequestTask::Translation {
+                        target_language: media.explanation_language.clone(),
+                        cues: block.cues,
+                        context_cues: block.context_cues,
+                    },
+                    "vocabulary" => RequestTask::Vocabulary {
+                        learning_language: media.learning_language.clone(),
+                        explanation_language: media.explanation_language.clone(),
+                        proficiency: Some(p.settings.proficiency.clone()),
+                        cues: block.cues,
+                        context_cues: block.context_cues,
+                        max_items: block.recommended_max_items,
+                    },
+                    _ => bail!("invalid AI task"),
+                });
+            }
+        }
+        let purpose = if focus_term.is_some() { "explanation" } else if request.kind == "translate" { "translation" } else { "vocabulary" };
         let execution = crate::application::models::execution_for(&p.settings, purpose, request.model)?;
         let settings_hash=settings_fingerprint(&p.settings)?;
         // Text jobs bind to the exact selected textual input, not an expensive video hash.
@@ -284,7 +319,17 @@ pub async fn create_quote(
         {state.preferences.update(|p| {p.quotes.insert(quote.id.clone(),context);p.quote_generations.insert(quote.id.clone(),generation);Ok(()) }) ?;}
         let quote=if quote.state=="prepared"&&quote.quote_expires_at_ms<=chrono::Utc::now().timestamp_millis(){state.ai.refresh_quote(&quote.id)?}else{quote};
         let is_retry=quote.state!="prepared"||quote.already_charged_or_held_microusd>0;
-        quote_for_ui(&state,quote,is_retry)
+        let mut view = quote_for_ui(&state,quote,is_retry)?;
+        view.skipped_unusable_cues = skipped_unusable;
+        if skipped_unusable > 0 {
+            let japanese = p.settings.locale == "ja";
+            view.warnings.push(if japanese {
+                format!("選択範囲内の未確定・空の字幕 {skipped_unusable} 件は処理対象から除外されます。")
+            } else {
+                format!("{skipped_unusable} unusable or blank subtitles in the range will be skipped.")
+            });
+        }
+        Ok(view)
     }.await.map_err(err)
 }
 

@@ -53,9 +53,11 @@ impl AiStore {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let existing: Option<String> = tx
-            .query_row("SELECT id FROM ai_jobs WHERE digest=?", [&digest], |r| {
-                r.get(0)
-            })
+            .query_row(
+                "SELECT id FROM ai_jobs WHERE digest=? AND state='prepared'",
+                [&digest],
+                |r| r.get(0),
+            )
             .optional()?;
         let id = if let Some(id) = existing {
             id

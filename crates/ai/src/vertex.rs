@@ -16,6 +16,7 @@ mod streaming;
 pub enum ExecutionStage {
     Preparing,
     Sending,
+    Thinking,
     Receiving,
     Validating,
     Settled,
@@ -35,9 +36,28 @@ pub struct ExecutionEvent {
     pub text_delta: Option<String>,
     pub http_status: Option<u16>,
     pub rejection_reason: Option<crate::OutputFailureReason>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub received_bytes: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thought_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elapsed_ms: Option<u64>,
 }
 
 pub type ExecutionObserver = Arc<dyn Fn(ExecutionEvent) + Send + Sync>;
+
+#[derive(Default)]
+struct ObserveMetrics {
+    received_bytes: Option<usize>,
+    input_tokens: Option<u64>,
+    output_tokens: Option<u64>,
+    thought_tokens: Option<u64>,
+    elapsed_ms: Option<u64>,
+}
 
 fn observe(
     observer: Option<&ExecutionObserver>,
@@ -45,6 +65,26 @@ fn observe(
     stage: ExecutionStage,
     text_delta: Option<String>,
     http_status: Option<u16>,
+) {
+    observe_with_metrics(
+        observer,
+        request,
+        stage,
+        text_delta,
+        http_status,
+        None,
+        ObserveMetrics::default(),
+    );
+}
+
+fn observe_with_metrics(
+    observer: Option<&ExecutionObserver>,
+    request: &ReservedRequest,
+    stage: ExecutionStage,
+    text_delta: Option<String>,
+    http_status: Option<u16>,
+    rejection_reason: Option<crate::OutputFailureReason>,
+    metrics: ObserveMetrics,
 ) {
     if let Some(observer) = observer {
         observer(ExecutionEvent {
@@ -55,7 +95,12 @@ fn observe(
             stage,
             text_delta,
             http_status,
-            rejection_reason: None,
+            rejection_reason,
+            received_bytes: metrics.received_bytes,
+            input_tokens: metrics.input_tokens,
+            output_tokens: metrics.output_tokens,
+            thought_tokens: metrics.thought_tokens,
+            elapsed_ms: metrics.elapsed_ms,
         });
     }
 }
@@ -64,19 +109,17 @@ fn observe_rejected(
     observer: Option<&ExecutionObserver>,
     request: &ReservedRequest,
     reason: crate::OutputFailureReason,
+    metrics: ObserveMetrics,
 ) {
-    if let Some(observer) = observer {
-        observer(ExecutionEvent {
-            job_id: request.job_id.clone(),
-            approval_id: request.approval_id.clone(),
-            attempt_id: request.attempt_id.clone(),
-            ordinal: request.ordinal,
-            stage: ExecutionStage::Rejected,
-            text_delta: None,
-            http_status: None,
-            rejection_reason: Some(reason),
-        });
-    }
+    observe_with_metrics(
+        observer,
+        request,
+        ExecutionStage::Rejected,
+        None,
+        None,
+        Some(reason),
+        metrics,
+    );
 }
 
 #[cfg(feature = "test-support")]
@@ -402,6 +445,7 @@ async fn execute_observed_with_io(
         }
     }
     let url = reservation.execution.endpoint(&reservation.project_id)?;
+    let started_at = std::time::Instant::now();
     observe(observer, &reservation, ExecutionStage::Sending, None, None);
     let response = transport.send(&url, &token, &body).await;
     drop(token);
@@ -501,16 +545,38 @@ async fn execute_observed_with_io(
         match chunk {
             Ok(Some(chunk)) if chunk.len() <= MAX_RESPONSE_BYTES - received_bytes => {
                 received_bytes += chunk.len();
+                let elapsed_ms = started_at.elapsed().as_millis().min(u64::MAX as u128) as u64;
                 if let Some(stream) = &mut openai_stream {
                     match stream.push(&chunk) {
-                        Ok(deltas) => {
-                            for text in deltas {
-                                observe(
+                        Ok(pushed) => {
+                            if pushed.saw_thought && pushed.deltas.is_empty() {
+                                observe_with_metrics(
+                                    observer,
+                                    &reservation,
+                                    ExecutionStage::Thinking,
+                                    None,
+                                    None,
+                                    None,
+                                    ObserveMetrics {
+                                        received_bytes: Some(received_bytes),
+                                        elapsed_ms: Some(elapsed_ms),
+                                        ..Default::default()
+                                    },
+                                );
+                            }
+                            for text in pushed.deltas {
+                                observe_with_metrics(
                                     observer,
                                     &reservation,
                                     ExecutionStage::Receiving,
                                     Some(text),
                                     None,
+                                    None,
+                                    ObserveMetrics {
+                                        received_bytes: Some(received_bytes),
+                                        elapsed_ms: Some(elapsed_ms),
+                                        ..Default::default()
+                                    },
                                 );
                             }
                         }
@@ -522,14 +588,35 @@ async fn execute_observed_with_io(
                     }
                 } else if let Some(stream) = &mut stream {
                     match stream.push(&chunk) {
-                        Ok(deltas) => {
-                            for text in deltas {
-                                observe(
+                        Ok(pushed) => {
+                            if pushed.saw_thought && pushed.deltas.is_empty() {
+                                observe_with_metrics(
+                                    observer,
+                                    &reservation,
+                                    ExecutionStage::Thinking,
+                                    None,
+                                    None,
+                                    None,
+                                    ObserveMetrics {
+                                        received_bytes: Some(received_bytes),
+                                        elapsed_ms: Some(elapsed_ms),
+                                        ..Default::default()
+                                    },
+                                );
+                            }
+                            for text in pushed.deltas {
+                                observe_with_metrics(
                                     observer,
                                     &reservation,
                                     ExecutionStage::Receiving,
                                     Some(text),
                                     None,
+                                    None,
+                                    ObserveMetrics {
+                                        received_bytes: Some(received_bytes),
+                                        elapsed_ms: Some(elapsed_ms),
+                                        ..Default::default()
+                                    },
                                 );
                             }
                         }
@@ -662,6 +749,14 @@ async fn execute_observed_with_io(
             | RequestTask::Explanation { .. }
             | RequestTask::Translation { .. }
     );
+    let thought_tokens = usage.get("thoughtsTokenCount").and_then(Value::as_u64);
+    let final_metrics = || ObserveMetrics {
+        received_bytes: Some(received_bytes),
+        input_tokens: Some(input_tokens),
+        output_tokens: Some(output_tokens),
+        thought_tokens,
+        elapsed_ms: Some(started_at.elapsed().as_millis().min(u64::MAX as u128) as u64),
+    };
     let parsed = if text_task {
         parse_text_response(&reservation.task, &value)
     } else {
@@ -691,7 +786,15 @@ async fn execute_observed_with_io(
                         .into(),
                 ));
             }
-            observe(observer, &reservation, ExecutionStage::Settled, None, None);
+            observe_with_metrics(
+                observer,
+                &reservation,
+                ExecutionStage::Settled,
+                None,
+                None,
+                None,
+                final_metrics(),
+            );
             Ok(Some(ExecutionResult {
                 job_id: job_id.into(),
                 ordinal: reservation.ordinal,
@@ -703,7 +806,7 @@ async fn execute_observed_with_io(
         Err(reason) => {
             if text_task {
                 store.settle_rejected(&reservation, actual, usage, reason)?;
-                observe_rejected(observer, &reservation, reason);
+                observe_rejected(observer, &reservation, reason, final_metrics());
                 if output_tokens > reservation.execution.max_output_tokens as u64
                     || actual
                         .zip(reservation.reserved_microusd)
@@ -1107,6 +1210,7 @@ mod tests {
             learning_language: "en".into(),
             explanation_language: "ja".into(),
             proficiency: None,
+            context_cues: vec![],
             cues: vec![crate::SourceCue {
                 id: "known".into(),
                 start_ms: 0,
@@ -1125,6 +1229,7 @@ mod tests {
             explanation_language: "ja".into(),
             proficiency: None,
             cues: vec![],
+            context_cues: vec![],
             max_items: 1,
         };
         let raw = serde_json::json!({"candidates":[{"finishReason":"MAX_TOKENS","content":{"parts":[{"text":"{\"items\":[]}"}]}}]});

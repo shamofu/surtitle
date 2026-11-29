@@ -281,12 +281,28 @@ fn version_two_migration_preserves_plan_bytes_digest_holds_and_vertex_budget() {
     assert_eq!(
         conn.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))
             .unwrap(),
-        3
+        4
     );
     assert_eq!(
         reopened.budget_for(AiProvider::Openai).unwrap(),
         BudgetLimits::default()
     );
+}
+
+#[test]
+fn completed_or_cancelled_job_does_not_block_creating_a_fresh_quote_for_same_plan() {
+    let (_directory, store) = super::tests::store();
+    super::tests::enable(&store);
+    let plan = super::tests::plan();
+    let first = store.prepare(plan.clone()).unwrap();
+    // Another prepare while still prepared reuses the unapproved quote.
+    let reused = store.prepare(plan.clone()).unwrap();
+    assert_eq!(first.id, reused.id);
+    // Once cancelled or completed, preparing the same plan creates a fresh quote.
+    store.cancel(&first.id).unwrap();
+    let second = store.prepare(plan.clone()).unwrap();
+    assert_ne!(first.id, second.id);
+    assert_eq!(second.state, "prepared");
 }
 
 #[test]

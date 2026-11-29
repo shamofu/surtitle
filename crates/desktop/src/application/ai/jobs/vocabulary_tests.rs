@@ -28,7 +28,7 @@ impl Fixture {
                 Ok(())
             })
             .unwrap();
-        let cues = (0..121)
+        let cues = (0..41)
             .map(|index| SubtitleSegment {
                 id: format!("cue-{index}"),
                 media_id: "vocabulary".into(),
@@ -52,12 +52,12 @@ impl Fixture {
                     .to_string_lossy()
                     .into_owned(),
                 kind: "video".into(),
-                duration_ms: 121_000,
+                duration_ms: 41_000,
                 learning_language: "en".into(),
                 explanation_language: "ja".into(),
                 created_at: surtitle_core::now(),
                 last_position_ms: 0,
-                segment_count: 121,
+                segment_count: 41,
                 card_count: 0,
                 status: "ready".into(),
                 error: None,
@@ -75,7 +75,7 @@ impl Fixture {
                 media_id: "vocabulary".into(),
                 kind: "vocabulary".into(),
                 start_ms: 0,
-                end_ms: 121_000,
+                end_ms: 41_000,
                 focus_term: None,
                 model: None,
             },
@@ -248,4 +248,84 @@ async fn vocabulary_worker_stops_for_source_budget_and_unknown_outcome() {
         assert_eq!(job.execution_outcome.as_deref(), Some("stopped"), "{stop}");
         assert!(job.request_counts.pending > 0);
     }
+}
+
+#[tokio::test]
+async fn translation_quote_ignores_focus_term_skips_unusable_and_unblocks_via_resolve_all() {
+    let fixture = Fixture::new().await;
+    fixture
+        .state
+        .preferences
+        .update(|preferences| {
+            preferences.settings.ai_models.insert(
+                "translation".into(),
+                crate::application::models::preference_for(
+                    &crate::application::models::fixture_execution(),
+                    false,
+                ),
+            );
+            Ok(())
+        })
+        .unwrap();
+    // Add an unusable cue inside the range to ensure quoting skips it instead of failing.
+    {
+        let mut db = lock(&fixture.state.db).unwrap();
+        let mut segments = db.list_segments("vocabulary").unwrap();
+        segments.push(SubtitleSegment {
+            id: "draft-unusable".into(),
+            media_id: "vocabulary".into(),
+            start_ms: 40_500,
+            end_ms: 40_900,
+            text: "unusable draft".into(),
+            translation: None,
+            status: "draft".into(),
+            timing_precision: "cue".into(),
+            review_issues: vec![],
+        });
+        db.set_segments("vocabulary", &segments).unwrap();
+    }
+    let translation_quote = create_quote(
+        fixture.state.clone(),
+        QuoteRequest {
+            provider: None,
+            ai_configuration_generation: None,
+            media_id: "vocabulary".into(),
+            kind: "translate".into(),
+            start_ms: 0,
+            end_ms: 41_000,
+            focus_term: Some("should be ignored for translate".into()),
+            model: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(translation_quote.can_approve);
+    assert_eq!(translation_quote.skipped_unusable_cues, 1);
+    assert_eq!(translation_quote.target_cue_count, 41);
+    assert!(translation_quote.request_count >= 3);
+
+    // Create an unknown attempt, verify blocking, then acknowledge all inline.
+    let approved = approve_for_execution(
+        &fixture.state,
+        &translation_quote.id,
+        &translation_quote.digest,
+        false,
+        false,
+        true,
+    )
+    .unwrap();
+    let reserved = fixture
+        .state
+        .ai
+        .reserve_next_scoped(&translation_quote.id, &approved.approval_id)
+        .unwrap()
+        .unwrap();
+    fixture.state.ai.mark_unknown(&reserved.attempt_id).unwrap();
+
+    let blocked = review_ai_job(fixture.state.clone(), translation_quote.id.clone()).unwrap();
+    assert!(!blocked.can_approve);
+    let resolved = resolve_all_unknown_attempts(fixture.state.clone(), AiProvider::Vertex).unwrap();
+    assert_eq!(resolved, 1);
+    let unblocked = review_ai_job(fixture.state.clone(), translation_quote.id).unwrap();
+    assert!(unblocked.can_approve, "{:?}", unblocked.blocked_reason);
 }

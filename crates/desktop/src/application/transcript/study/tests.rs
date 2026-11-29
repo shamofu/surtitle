@@ -127,6 +127,7 @@ fn quote_plan(state: &AppState, selected: &DraftStudySelection) -> PreparedJob {
             explanation_language: "ja".into(),
             proficiency: None,
             cues: sources,
+            context_cues: vec![],
             max_items: 5,
         }],
         crate::application::models::fixture_execution(),

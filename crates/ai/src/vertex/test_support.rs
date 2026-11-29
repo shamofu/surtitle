@@ -212,9 +212,9 @@ impl OfflineVertexService {
                 let indices = if matches!(scenario, Scenario::SingleTranslation) {
                     0..1
                 } else if ordinal == 0 {
-                    0..30
+                    0..16
                 } else {
-                    30..31
+                    16..31
                 };
                 let expected_ids = indices
                     .clone()
@@ -227,9 +227,10 @@ impl OfflineVertexService {
                     ));
                 }
                 let translations = indices
-                    .map(|index| {
+                    .enumerate()
+                    .map(|(offset, index)| {
                         serde_json::json!({
-                            "id": format!("fixture-cue-{index:02}"),
+                            "id": format!("S{}", offset + 1),
                             "translation": format!("固定の翻訳 {index:02}。")
                         })
                     })

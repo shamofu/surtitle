@@ -564,6 +564,11 @@ async fn reapproval_clears_old_preview_before_worker_start_even_if_history_write
             text_delta: Some("{\"translations\":[{\"text\":\"old preview\"".into()),
             http_status: Some(200),
             rejection_reason: None,
+            received_bytes: None,
+            input_tokens: None,
+            output_tokens: None,
+            thought_tokens: None,
+            elapsed_ms: None,
         };
         observer(old_event.clone());
         let snapshot = || {
@@ -635,6 +640,11 @@ async fn duplicate_busy_worker_does_not_publish_a_false_runtime_stop() {
         text_delta: Some("{\"translations\":[".into()),
         http_status: Some(200),
         rejection_reason: None,
+        received_bytes: None,
+        input_tokens: None,
+        output_tokens: None,
+        thought_tokens: None,
+        elapsed_ms: None,
     });
     let snapshot = || {
         serde_json::to_value(

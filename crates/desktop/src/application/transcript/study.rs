@@ -583,7 +583,8 @@ pub async fn create_draft_selection_quote(
                     explanation_language: media.explanation_language,
                     proficiency: Some(p.settings.proficiency.clone()),
                     cues: cues.clone(),
-                    max_items: 20,
+                    context_cues: Vec::new(),
+                    max_items: 8,
                 }
             };
             let execution = crate::application::models::execution_for(

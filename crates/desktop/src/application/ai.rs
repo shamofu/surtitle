@@ -66,6 +66,12 @@ pub struct UnknownAttemptSummary {
     pub(crate) ordinal: u32,
     pub(crate) held_usd: Option<f64>,
     pub(crate) created_at: String,
+    #[serde(default)]
+    pub(crate) job_title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) media_id: Option<String>,
+    #[serde(default)]
+    pub(crate) kind: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -118,6 +124,10 @@ pub struct AiQuote {
     pub(crate) unpriced: bool,
     pub(crate) location: String,
     pub(crate) apply_policy: TranscriptApplyPolicy,
+    #[serde(default)]
+    pub(crate) target_cue_count: usize,
+    #[serde(default)]
+    pub(crate) skipped_unusable_cues: usize,
 }
 
 #[derive(Serialize)]

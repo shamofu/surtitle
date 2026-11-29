@@ -27,6 +27,20 @@ pub struct RuntimeEvent {
     pub(crate) reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) http_status: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) block_total: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) range_start_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) range_end_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) input_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) output_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) thought_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) elapsed_ms: Option<u64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -35,6 +49,22 @@ pub struct RuntimePreview {
     pub(crate) attempt_id: String,
     pub(crate) ordinal: u32,
     pub(crate) text: String,
+    #[serde(default)]
+    pub(crate) rendered_text: String,
+    #[serde(default)]
+    pub(crate) extracted_count: usize,
+    #[serde(default)]
+    pub(crate) received_bytes: usize,
+    #[serde(default)]
+    pub(crate) phase: String,
+    #[serde(default)]
+    pub(crate) elapsed_ms: u64,
+    #[serde(default)]
+    pub(crate) block_total: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) range_start_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) range_end_ms: Option<u64>,
     pub(crate) state: String,
     pub(crate) truncated: bool,
 }
@@ -132,6 +162,43 @@ pub(crate) fn begin(state: &AppState, job_id: &str, approval_id: &str) -> Result
     )
 }
 
+pub(crate) fn record_phase(
+    state: &AppState,
+    job_id: &str,
+    approval_id: &str,
+    phase: &str,
+) -> Result<()> {
+    let _ordering = lock(&state.ai_session.runtime.ordering)?;
+    if !state.ai.approval_is_current(job_id, approval_id)? {
+        return Ok(());
+    }
+    record_detail(state, job_id, approval_id, phase, EventDetail::default())
+}
+
+fn block_meta(state: &AppState, job_id: &str, ordinal: u32) -> (Option<u32>, Option<u64>, Option<u64>) {
+    let Ok(plan) = state.ai.prepared_job(job_id) else {
+        return (None, None, None);
+    };
+    let total = u32::try_from(plan.requests.len()).ok();
+    let range = plan.requests.get(ordinal as usize).and_then(|task| match task {
+        surtitle_ai::RequestTask::Vocabulary { cues, .. }
+        | surtitle_ai::RequestTask::Explanation { cues, .. }
+        | surtitle_ai::RequestTask::Translation { cues, .. } => {
+            let start = cues.iter().map(|c| c.start_ms).min()?;
+            let end = cues.iter().map(|c| c.end_ms).max()?;
+            Some((start, end))
+        }
+        surtitle_ai::RequestTask::AudioTranscription { audio, .. }
+        | surtitle_ai::RequestTask::TranscribePreview { audio, .. } => Some((
+            audio.source_start_ms,
+            audio.source_start_ms.saturating_add(audio.duration_ms),
+        )),
+        #[allow(unreachable_patterns)]
+        _ => None,
+    });
+    (total, range.map(|(s, _)| s), range.map(|(_, e)| e))
+}
+
 fn record_provider(state: &AppState, event: ExecutionEvent) -> Result<()> {
     // Serialize the approval check with all runtime publications: an older
     // callback cannot overwrite a newer approval after waiting for the cache.
@@ -145,12 +212,14 @@ fn record_provider(state: &AppState, event: ExecutionEvent) -> Result<()> {
     let phase = match event.stage {
         ExecutionStage::Preparing => "preparing",
         ExecutionStage::Sending => "sending",
+        ExecutionStage::Thinking => "thinking",
         ExecutionStage::Receiving => "receiving",
         ExecutionStage::Validating => "validating",
         ExecutionStage::Settled => "settled",
         ExecutionStage::Rejected => "rejected",
         ExecutionStage::Unknown => "unknown",
     };
+    let (block_total, range_start_ms, range_end_ms) = block_meta(state, &event.job_id, event.ordinal);
     record_detail(
         state,
         &event.job_id,
@@ -161,6 +230,14 @@ fn record_provider(state: &AppState, event: ExecutionEvent) -> Result<()> {
             delta: event.text_delta.as_deref(),
             reason: event.rejection_reason.map(|reason| reason.code()),
             http_status: event.http_status,
+            block_total,
+            range_start_ms,
+            range_end_ms,
+            received_bytes: event.received_bytes,
+            input_tokens: event.input_tokens,
+            output_tokens: event.output_tokens,
+            thought_tokens: event.thought_tokens,
+            elapsed_ms: event.elapsed_ms,
         },
     )
 }
@@ -194,6 +271,14 @@ struct EventDetail<'a> {
     delta: Option<&'a str>,
     reason: Option<&'a str>,
     http_status: Option<u16>,
+    block_total: Option<u32>,
+    range_start_ms: Option<u64>,
+    range_end_ms: Option<u64>,
+    received_bytes: Option<usize>,
+    input_tokens: Option<u64>,
+    output_tokens: Option<u64>,
+    thought_tokens: Option<u64>,
+    elapsed_ms: Option<u64>,
 }
 
 #[cfg(test)]
@@ -230,6 +315,14 @@ fn record_detail(
         delta,
         reason,
         http_status,
+        block_total,
+        range_start_ms,
+        range_end_ms,
+        received_bytes,
+        input_tokens,
+        output_tokens,
+        thought_tokens,
+        elapsed_ms,
     } = detail;
     let registry = &state.ai_session.runtime;
     let mut values = lock(&registry.values)?;
@@ -264,7 +357,27 @@ fn record_detail(
             attempt_id: request.map(|(_, id)| id.into()),
             reason: reason.map(str::to_owned),
             http_status,
+            block_total,
+            range_start_ms,
+            range_end_ms,
+            input_tokens,
+            output_tokens,
+            thought_tokens,
+            elapsed_ms,
         });
+    } else if let Some(last) = value.events.last_mut() {
+        if input_tokens.is_some() {
+            last.input_tokens = input_tokens;
+        }
+        if output_tokens.is_some() {
+            last.output_tokens = output_tokens;
+        }
+        if thought_tokens.is_some() {
+            last.thought_tokens = thought_tokens;
+        }
+        if elapsed_ms.is_some() {
+            last.elapsed_ms = elapsed_ms;
+        }
     }
     if let Some((ordinal, attempt_id)) = request {
         if value
@@ -274,31 +387,65 @@ fn record_detail(
         {
             value.preview = None;
         }
-        if let Some(delta) = delta {
+        if delta.is_some() || phase == "thinking" {
             let preview = value.preview.get_or_insert_with(|| RuntimePreview {
                 attempt_id: attempt_id.into(),
                 ordinal,
                 text: String::new(),
+                rendered_text: String::new(),
+                extracted_count: 0,
+                received_bytes: 0,
+                phase: phase.into(),
+                elapsed_ms: elapsed_ms.unwrap_or(0),
+                block_total: block_total.unwrap_or(0),
+                range_start_ms,
+                range_end_ms,
                 state: "streaming".into(),
                 truncated: false,
             });
-            let mut end = delta
-                .len()
-                .min(MAX_PREVIEW_BYTES.saturating_sub(preview.text.len()));
-            while !delta.is_char_boundary(end) {
-                end -= 1;
+            preview.phase = phase.into();
+            if let Some(bytes) = received_bytes {
+                preview.received_bytes = bytes;
             }
-            preview.truncated |= end < delta.len();
-            preview.text.push_str(&delta[..end]);
+            if let Some(ms) = elapsed_ms {
+                preview.elapsed_ms = ms;
+            }
+            if let Some(total) = block_total {
+                preview.block_total = total;
+            }
+            if range_start_ms.is_some() {
+                preview.range_start_ms = range_start_ms;
+            }
+            if range_end_ms.is_some() {
+                preview.range_end_ms = range_end_ms;
+            }
+            if let Some(delta) = delta {
+                let mut end = delta
+                    .len()
+                    .min(MAX_PREVIEW_BYTES.saturating_sub(preview.text.len()));
+                while !delta.is_char_boundary(end) {
+                    end -= 1;
+                }
+                preview.truncated |= end < delta.len();
+                preview.text.push_str(&delta[..end]);
+                let (rendered, count) = project_streaming_preview(&preview.text);
+                preview.rendered_text = rendered;
+                preview.extracted_count = count;
+            }
         }
     }
     if let Some(preview) = value.preview.as_mut() {
+        if phase == "validating" {
+            preview.phase = "validating".into();
+        }
         if phase == "settled" {
+            preview.phase = "settled".into();
             preview.state = "validated".into();
         }
         if ["rejected", "unknown", "failed", "stopped"].contains(&phase)
             && preview.state != "validated"
         {
+            preview.phase = phase.into();
             preview.state = "rejected".into();
         }
     }
@@ -333,6 +480,160 @@ fn record_detail(
     // Cache invalidation and live publication still take effect if writing the
     // optional history fails. Telemetry failure never revokes approval.
     persisted
+}
+
+/// Extract readable provisional fields from a streaming JSON payload without
+/// assuming valid or complete JSON. Never panics on arbitrary UTF-8 slices.
+pub(crate) fn project_streaming_preview(raw: &str) -> (String, usize) {
+    let mut terms = Vec::new();
+    let mut meanings = Vec::new();
+    let mut explanations = Vec::new();
+    let mut translations = Vec::new();
+    let mut cue_texts = Vec::new();
+
+    for (key, value) in scan_json_string_fields(raw) {
+        let trimmed = value.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        match key.as_str() {
+            "term" => terms.push(trimmed.to_owned()),
+            "meaning" => meanings.push(trimmed.to_owned()),
+            "explanation" => explanations.push(trimmed.to_owned()),
+            "translation" => translations.push(trimmed.to_owned()),
+            "text" => cue_texts.push(trimmed.to_owned()),
+            _ => {}
+        }
+    }
+
+    if !terms.is_empty() || !meanings.is_empty() || !explanations.is_empty() {
+        let count = terms.len().max(meanings.len()).max(explanations.len());
+        let mut lines = Vec::new();
+        for i in 0..count {
+            let term = terms.get(i).map(String::as_str).unwrap_or("");
+            let meaning = meanings.get(i).map(String::as_str).unwrap_or("");
+            let mut header = String::new();
+            if !term.is_empty() {
+                header.push_str("• ");
+                header.push_str(term);
+            }
+            if !meaning.is_empty() {
+                if !header.is_empty() {
+                    header.push_str(" — ");
+                }
+                header.push_str(meaning);
+            }
+            if !header.is_empty() {
+                lines.push(header);
+            }
+            if let Some(exp) = explanations.get(i) {
+                lines.push(format!("  {exp}"));
+            }
+        }
+        return (lines.join("\n"), count);
+    }
+
+    if !translations.is_empty() {
+        let count = translations.len();
+        let tail = translations
+            .iter()
+            .rev()
+            .take(6)
+            .rev()
+            .map(|line| format!("• {line}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        return (tail, count);
+    }
+
+    if !cue_texts.is_empty() {
+        let count = cue_texts.len();
+        let tail = cue_texts
+            .iter()
+            .rev()
+            .take(6)
+            .rev()
+            .map(|line| format!("• {line}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        return (tail, count);
+    }
+
+    (String::new(), 0)
+}
+
+fn scan_json_string_fields(raw: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch != '"' {
+            continue;
+        }
+        let Some((key, closed)) = read_json_string(&mut chars) else {
+            break;
+        };
+        if !closed {
+            break;
+        }
+        while chars.peek().is_some_and(|c| c.is_whitespace()) {
+            chars.next();
+        }
+        if chars.peek() != Some(&':') {
+            continue;
+        }
+        chars.next();
+        while chars.peek().is_some_and(|c| c.is_whitespace()) {
+            chars.next();
+        }
+        if chars.peek() == Some(&'"') {
+            chars.next();
+            if let Some((val, _)) = read_json_string(&mut chars) {
+                out.push((key, val));
+            }
+        }
+    }
+    out
+}
+
+fn read_json_string(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Option<(String, bool)> {
+    let mut out = String::new();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' => return Some((out, true)),
+            '\\' => {
+                let Some(esc) = chars.next() else {
+                    return Some((out, false));
+                };
+                match esc {
+                    '"' => out.push('"'),
+                    '\\' => out.push('\\'),
+                    '/' => out.push('/'),
+                    'n' => out.push('\n'),
+                    'r' => out.push('\r'),
+                    't' => out.push('\t'),
+                    'b' => out.push('\u{0008}'),
+                    'f' => out.push('\u{000c}'),
+                    'u' => {
+                        let mut hex = String::with_capacity(4);
+                        for _ in 0..4 {
+                            if let Some(h) = chars.next() {
+                                hex.push(h);
+                            }
+                        }
+                        if hex.len() == 4
+                            && let Ok(code) = u32::from_str_radix(&hex, 16)
+                            && let Some(decoded) = char::from_u32(code)
+                        {
+                            out.push(decoded);
+                        }
+                    }
+                    other => out.push(other),
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    Some((out, false))
 }
 
 #[cfg(test)]
@@ -412,5 +713,19 @@ mod tests {
         assert!(values["job"].preview.is_none());
         assert_eq!(values["job"].approval_id, "second");
         assert_eq!(values["job"].events.len(), 5);
+    }
+    #[test]
+    fn streaming_preview_projects_partial_json_fields_safely() {
+        let partial = r#"{"items":[{"term":"look forward to","meaning":"楽しみにする","explanation":"期待を表す。"},{"term":"take your time","meaning":"ゆっくり"#;
+        let (rendered, count) = project_streaming_preview(partial);
+        assert_eq!(count, 2);
+        assert!(rendered.contains("look forward to — 楽しみにする"));
+        assert!(rendered.contains("期待を表す。"));
+        assert!(rendered.contains("take your time — ゆっくり"));
+        let trans = r#"{"translations":[{"id":"S1","translation":"こんにちは。"},{"id":"S2","translation":"お元気"#;
+        let (rendered, count) = project_streaming_preview(trans);
+        assert_eq!(count, 2);
+        assert!(rendered.contains("こんにちは。"));
+        assert!(rendered.contains("お元気"));
     }
 }

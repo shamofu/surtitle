@@ -522,6 +522,7 @@ fn task() -> RequestTask {
             end_ms: 2000,
             text: "Take your time.".into(),
         }],
+        context_cues: vec![],
     }
 }
 

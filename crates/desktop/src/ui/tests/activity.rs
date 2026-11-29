@@ -636,3 +636,136 @@ fn ai_request_dialog_uses_semantic_segmented_and_switch_controls(cx: &mut TestAp
     });
     harness.close(cx);
 }
+
+#[gpui_kit::test]
+fn request_dialog_acknowledges_unknown_inline_and_activity_shows_live_runtime(
+    cx: &mut TestAppContext,
+) {
+    let harness = Harness::open(cx);
+    let execution = crate::application::models::fixture_execution();
+    let store = surtitle_ai::AiStore::open(harness.root.path().join("charges.sqlite")).unwrap();
+    let plan = surtitle_ai::PreparedJob::new(
+        "Inline ack test".into(),
+        "inline-project".into(),
+        "inline-ack-key".into(),
+        surtitle_ai::PreparationBinding {
+            media_id: "ui-media".into(),
+            transcript_revision: "rev".into(),
+            source_sha256: surtitle_ai::sha256_bytes(b"src"),
+            settings_sha256: surtitle_ai::sha256_bytes(b"set"),
+        },
+        vec![surtitle_ai::RequestTask::Translation {
+            target_language: "ja".into(),
+            cues: vec![surtitle_ai::SourceCue {
+                id: "ui-cue".into(),
+                start_ms: 0,
+                end_ms: 900,
+                text: "Hello.".into(),
+            }],
+            context_cues: vec![],
+        }],
+        execution,
+    )
+    .unwrap();
+    let seeded = store.prepare(plan).unwrap();
+    store.approve(&seeded.id, &seeded.digest).unwrap();
+    let reserved = store.reserve_next(&seeded.id).unwrap().unwrap();
+    store.mark_unknown(&reserved.attempt_id).unwrap();
+    let attempt_id = reserved.attempt_id.clone();
+
+    harness.update(cx, |root, _, cx| {
+        root.session.update(cx, |s, cx| s.refresh(cx));
+    });
+    harness.wait(cx, "unknown attempt loaded", |root, app| {
+        root.session
+            .read(app)
+            .snapshot
+            .as_ref()
+            .and_then(|s| s.budgets.get(&surtitle_core::AiProvider::Vertex))
+            .is_some_and(|b| b.unknown_attempts.iter().any(|a| a.id == attempt_id))
+    });
+    harness.update(cx, |root, window, cx| {
+        root.ai.update(cx, |view, cx| {
+            view.request(
+                ai::AiIntent {
+                    media_id: "ui-media".into(),
+                    kind: ai::AiKind::Translation,
+                    start_ms: 0,
+                    end_ms: 900,
+                    focus_term: None,
+                },
+                window,
+                cx,
+            )
+        });
+    });
+    harness.wait(cx, "request dialog opened", |_, app| app.windows().len() == 2);
+    let dialog = cx.read(|app| {
+        app.windows().into_iter().find(|w| *w != harness.window).unwrap()
+    });
+    let ack_btn = format!("request-ack-unknown-{attempt_id}");
+    harness.wait_window(cx, dialog, "inline unknown panel visible", |w| {
+        w.try_find("request-unknown-attempts").is_some() && w.try_find(ack_btn.clone()).is_some()
+    });
+    cx.update_window(dialog, |_, w, app| w.click(ack_btn.clone(), app))
+        .unwrap();
+    harness.wait(cx, "unknown attempt acknowledged inline", |root, app| {
+        root.session
+            .read(app)
+            .snapshot
+            .as_ref()
+            .and_then(|s| s.budgets.get(&surtitle_core::AiProvider::Vertex))
+            .is_some_and(|b| b.unknown_attempts.is_empty())
+    });
+    cx.update_window(dialog, |_, w, _| w.remove_window()).unwrap();
+
+    let live = crate::application::ai::runtime::RuntimeSnapshot {
+        job_id: seeded.id.clone(),
+        approval_id: "live-approval".into(),
+        revision: 3,
+        events: vec![crate::application::ai::runtime::RuntimeEvent {
+            id: "1".into(),
+            timestamp: "2026-01-01T12:00:00Z".into(),
+            phase: "receiving".into(),
+            ordinal: Some(0),
+            attempt_id: Some(attempt_id),
+            reason: None,
+            http_status: Some(200),
+            block_total: Some(2),
+            range_start_ms: Some(0),
+            range_end_ms: Some(900),
+            input_tokens: None,
+            output_tokens: None,
+            thought_tokens: None,
+            elapsed_ms: Some(1500),
+        }],
+        preview: Some(crate::application::ai::runtime::RuntimePreview {
+            attempt_id: "att".into(),
+            ordinal: 0,
+            text: r#"{"translations":[{"id":"S1","translation":"こんにちは。"}]}"#.into(),
+            rendered_text: "• こんにちは。".into(),
+            extracted_count: 1,
+            received_bytes: 64,
+            phase: "receiving".into(),
+            elapsed_ms: 1500,
+            block_total: 2,
+            range_start_ms: Some(0),
+            range_end_ms: Some(900),
+            state: "streaming".into(),
+            truncated: false,
+        }),
+    };
+    harness.update(cx, |root, _, cx| {
+        root.session.update(cx, |s, cx| {
+            s.receive(crate::runtime::DesktopEvent::AiRuntime(live), cx);
+        });
+    });
+    harness.route(cx, "activity");
+    let activity_window = harness.activity_window(cx);
+    let status_id = format!("job-live-status-{}", seeded.id);
+    let preview_id = format!("job-live-preview-{}", seeded.id);
+    harness.wait_window(cx, activity_window, "live runtime visible", |w| {
+        w.try_find(status_id.clone()).is_some() && w.try_find(preview_id.clone()).is_some()
+    });
+    harness.close(cx);
+}

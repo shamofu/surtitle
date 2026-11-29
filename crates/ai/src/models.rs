@@ -14,6 +14,7 @@ pub(crate) use output::{parse_output, parse_text_output};
 pub use plan::{
     PreparationBinding, PreparedJob, RequestEstimate, TextFailurePolicy, TranscriptApplyPolicy,
 };
+pub(crate) use task::contains_term as contains_term_flexible;
 pub use task::{RequestTask, SourceCue};
 #[cfg(any(test, feature = "development-validation", feature = "e2e-fixtures"))]
 pub use task::{AUDIO_MODEL, TRANSCRIBE_MODEL, VOCABULARY_MODEL};

@@ -204,7 +204,7 @@ impl ModelForm {
         let base = base.unwrap_or(AiModelPreference {
             model_id: String::new(),
             transcription_mode: "transcribe".into(),
-            max_output_tokens: 8192,
+            max_output_tokens: 16384,
             thinking_level: None,
             thinking_budget: None,
             price: None,
@@ -235,13 +235,7 @@ impl ModelForm {
         let base = self.base(cx).unwrap_or(AiModelPreference {
             model_id: String::new(),
             transcription_mode: "transcribe".into(),
-            max_output_tokens: if self.purpose == "explanation" {
-                8192
-            } else if self.purpose == "vocabulary" {
-                12288
-            } else {
-                16384
-            },
+            max_output_tokens: 16384,
             thinking_level: None,
             thinking_budget: None,
             price: None,
@@ -725,44 +719,46 @@ impl Render for ModelForm {
                         .disabled(frozen),
                 ),
             );
-            let mut level_choices: Vec<(&'static str, String)> =
-                vec![("", localized(cx, "既定 / Default"))];
-            if !is_gemini_4 {
-                level_choices.push(("MINIMAL", "MINIMAL".into()));
-            }
-            level_choices.extend([
-                ("LOW", "LOW".into()),
-                ("MEDIUM", "MEDIUM".into()),
-                ("HIGH", "HIGH".into()),
-                ("XHIGH", "XHIGH".into()),
-            ]);
-            let current_level = raw
-                .get("thinkingLevel")
-                .map(|v| v.trim().to_ascii_uppercase())
-                .unwrap_or_default();
-            content = content.child(self.render_segmented_field(
-                SegmentedField {
-                    id: "request-thinking-level",
-                    field: "thinkingLevel",
-                    label: localized(cx, "思考レベル / Thinking level"),
-                    scope: &model_scope,
-                    current: &current_level,
-                    choices: level_choices,
-                },
-                cx,
-            ));
-            if self.provider != AiProvider::Openai && !is_gemini_4 {
-                let budget_label = localized(
+            if self.provider != AiProvider::Openai {
+                let mut level_choices: Vec<(&'static str, String)> =
+                    vec![("", localized(cx, "既定 / Default"))];
+                if !is_gemini_4 {
+                    level_choices.push(("MINIMAL", "MINIMAL".into()));
+                }
+                level_choices.extend([
+                    ("LOW", "LOW".into()),
+                    ("MEDIUM", "MEDIUM".into()),
+                    ("HIGH", "HIGH".into()),
+                    ("XHIGH", "XHIGH".into()),
+                ]);
+                let current_level = raw
+                    .get("thinkingLevel")
+                    .map(|v| v.trim().to_ascii_uppercase())
+                    .unwrap_or_default();
+                content = content.child(self.render_segmented_field(
+                    SegmentedField {
+                        id: "request-thinking-level",
+                        field: "thinkingLevel",
+                        label: localized(cx, "思考レベル / Thinking level"),
+                        scope: &model_scope,
+                        current: &current_level,
+                        choices: level_choices,
+                    },
                     cx,
-                    "思考トークン予算（レベル指定と併用不可） / Thinking token budget",
-                );
-                content = content.child(
-                    column().child(budget_label.clone()).child(
-                        Input::new(&self.inputs["thinkingBudget"])
-                            .aria_label(format!("{model_scope} · {budget_label}"))
-                            .disabled(frozen),
-                    ),
-                );
+                ));
+                if !is_gemini_4 {
+                    let budget_label = localized(
+                        cx,
+                        "思考トークン予算（レベル指定と併用不可） / Thinking token budget",
+                    );
+                    content = content.child(
+                        column().child(budget_label.clone()).child(
+                            Input::new(&self.inputs["thinkingBudget"])
+                                .aria_label(format!("{model_scope} · {budget_label}"))
+                                .disabled(frozen),
+                        ),
+                    );
+                }
             }
             content = content.child(
                 row()

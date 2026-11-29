@@ -63,8 +63,7 @@ pub fn budget_patch(
 }
 pub fn recommended_tokens(purpose: &str) -> u32 {
     match purpose {
-        "explanation" => 8192,
-        "vocabulary" => 12288,
+        "explanation" | "vocabulary" => 16384,
         _ => 16384,
     }
 }

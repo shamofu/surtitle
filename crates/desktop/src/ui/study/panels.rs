@@ -495,6 +495,11 @@ impl StudyView {
                 let loading =
                     job.status == "queued" || (job.status == "running" && job.progress <= 0.);
                 let progress_label = format!("{kind} · {status}");
+                let live_line = self
+                    .session
+                    .read(cx)
+                    .ai_runtime(&job.id)
+                    .and_then(|runtime| super::super::ai::format_live_runtime_status(runtime, cx));
                 column()
                     .gap_2()
                     .p_3()
@@ -524,6 +529,15 @@ impl StudyView {
                             .xsmall()
                             .accessibility_label(progress_label),
                     )
+                    .when_some(live_line, |card, line| {
+                        card.child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(cx.theme().muted_foreground)
+                                .font_features(tabular_numbers())
+                                .child(line),
+                        )
+                    })
                     .child(
                         compact_button(format!("study-job-{id}"))
                             .self_start()
@@ -691,18 +705,23 @@ impl StudyView {
             return;
         }
         let cues = self.meaning_cues.clone();
-        let intent = super::super::ai::AiIntent {
-            media_id: self.media_id.clone(),
-            kind,
-            start_ms: cues.first().unwrap().start_ms,
-            end_ms: cues.last().unwrap().end_ms,
-            focus_term: Some(self.meaning_term.clone().unwrap_or_else(|| {
+        let focus_term = if kind == super::super::ai::AiKind::Explanation {
+            Some(self.meaning_term.clone().unwrap_or_else(|| {
                 self.meaning_cues
                     .iter()
                     .map(|cue| cue.text.as_str())
                     .collect::<Vec<_>>()
                     .join(" ")
-            })),
+            }))
+        } else {
+            None
+        };
+        let intent = super::super::ai::AiIntent {
+            media_id: self.media_id.clone(),
+            kind,
+            start_ms: cues.first().unwrap().start_ms,
+            end_ms: cues.last().unwrap().end_ms,
+            focus_term,
         };
         self.meaning_waiting = true;
         self.session
@@ -772,18 +791,33 @@ impl StudyView {
             .first()
             .zip(self.meaning_cues.last())
             .map(|(first, last)| (first.start_ms, last.end_ms));
-        let matching_running_job =
-            self.session
-                .read(cx)
-                .snapshot
-                .as_ref()
-                .is_some_and(|snapshot| {
-                    snapshot.jobs.iter().any(|job| {
-                        job.media_id.as_deref() == Some(self.media_id.as_str())
-                            && matches!(job.status.as_str(), "running" | "queued")
-                            && matches!(job.kind.as_str(), "translate" | "vocabulary")
-                    })
-                });
+        let running_text_job = self
+            .session
+            .read(cx)
+            .snapshot
+            .as_ref()
+            .and_then(|snapshot| {
+                snapshot.jobs.iter().find(|job| {
+                    job.media_id.as_deref() == Some(self.media_id.as_str())
+                        && matches!(job.status.as_str(), "running" | "queued")
+                        && matches!(job.kind.as_str(), "translate" | "vocabulary")
+                })
+            })
+            .map(|job| job.id.clone());
+        let matching_running_job = running_text_job.is_some();
+        let (live_status, live_preview) = running_text_job
+            .as_deref()
+            .and_then(|job_id| self.session.read(cx).ai_runtime(job_id))
+            .map(|runtime| {
+                let status = super::super::ai::format_live_runtime_status(runtime, cx);
+                let preview = runtime
+                    .preview
+                    .as_ref()
+                    .map(|p| super::super::ai::runtime_preview_text(p).to_owned())
+                    .filter(|text| !text.is_empty());
+                (status, preview)
+            })
+            .unwrap_or((None, None));
         let ai_waiting = self.meaning_waiting || matching_running_job;
         column().id("study-meaning-panel").flex_1().min_h(px(0.)).overflow_y_scroll().p_5().gap_4()
             .when(stale, |body| {
@@ -805,7 +839,7 @@ impl StudyView {
             .when(ai_waiting, |body| {
                 use gpui_kit::component::{Icon, Sizable, spinner::Spinner};
                 body.child(
-                    row()
+                    column()
                         .id("meaning-ai-waiting")
                         .test_support()
                         .gap_2()
@@ -813,18 +847,42 @@ impl StudyView {
                         .rounded(px(8.))
                         .bg(cx.theme().secondary)
                         .child(
-                            Spinner::new()
-                                .icon(Icon::new(IconName::RefreshCw))
-                                .with_size(px(16.)),
+                            row()
+                                .gap_2()
+                                .child(
+                                    Spinner::new()
+                                        .icon(Icon::new(IconName::RefreshCw))
+                                        .with_size(px(16.)),
+                                )
+                                .child(muted(if let Some(status) = live_status.clone() {
+                                    status
+                                } else if matching_running_job {
+                                    t(
+                                        "AI が解説・翻訳を作成しています…",
+                                        "AI is generating explanation / translation…",
+                                    )
+                                    .to_owned()
+                                } else {
+                                    t("AI の応答を待っています…", "Waiting for AI response…")
+                                        .to_owned()
+                                })),
                         )
-                        .child(muted(if matching_running_job {
-                            t(
-                                "AI が解説・翻訳を作成しています…",
-                                "AI is generating explanation / translation…",
+                        .when_some(live_preview.clone(), |panel, preview| {
+                            panel.child(
+                                div()
+                                    .id("meaning-ai-live-preview")
+                                    .max_h(px(120.))
+                                    .overflow_y_scroll()
+                                    .p_2()
+                                    .rounded(px(6.))
+                                    .border_1()
+                                    .border_color(cx.theme().border)
+                                    .bg(cx.theme().background)
+                                    .text_size(px(12.))
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(preview),
                             )
-                        } else {
-                            t("AI の応答を待っています…", "Waiting for AI response…")
-                        })),
+                        }),
                 )
             })
             .when(self.meaning_visible, |body| body.child(column().gap_3().text_size(px(15.)).line_height(gpui_kit::relative(1.8))

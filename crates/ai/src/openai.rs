@@ -50,7 +50,7 @@ mod tests {
             let mut stream = ResponseStream::default();
             let mut text = String::new();
             for bytes in wire.chunks(size) {
-                text.extend(stream.push(bytes).unwrap());
+                text.extend(stream.push(bytes).unwrap().deltas);
             }
             assert_eq!(text, "語😀");
             assert_eq!(stream.finish().unwrap()["usage"]["output_tokens"], 2);
@@ -144,6 +144,11 @@ fn strict_schema(value: &mut Value) -> Result<()> {
         }
     }
     if value["type"] == "array" {
+        if let Some(object) = value.as_object_mut() {
+            // OpenAI strict JSON schemas reject array maxItems on several models;
+            // item bounds are enforced locally in parse_text_output and the prompt.
+            object.remove("maxItems");
+        }
         strict_schema(&mut value["items"])?;
     }
     Ok(())
@@ -221,6 +226,11 @@ pub(crate) fn normalize_response(raw: &Value, submitted_seconds: Option<u64>) ->
     Ok(out)
 }
 
+pub(crate) struct OpenAiStreamChunk {
+    pub(crate) deltas: Vec<String>,
+    pub(crate) saw_thought: bool,
+}
+
 #[derive(Default)]
 pub(crate) struct ResponseStream {
     pending: Vec<u8>,
@@ -229,7 +239,7 @@ pub(crate) struct ResponseStream {
     terminal: Option<Value>,
 }
 impl ResponseStream {
-    pub(crate) fn push(&mut self, bytes: &[u8]) -> std::result::Result<Vec<String>, ()> {
+    pub(crate) fn push(&mut self, bytes: &[u8]) -> std::result::Result<OpenAiStreamChunk, ()> {
         if bytes.len() > 8 * 1024 * 1024 - self.total {
             return Err(());
         }
@@ -237,6 +247,7 @@ impl ResponseStream {
         self.pending.extend_from_slice(bytes);
         let mut consumed = 0;
         let mut deltas = Vec::new();
+        let mut saw_thought = false;
         while let Some(n) = self.pending[consumed..].iter().position(|b| *b == b'\n') {
             let end = consumed + n;
             let line = self.pending[consumed..end]
@@ -254,6 +265,19 @@ impl ResponseStream {
                     Some("response.output_text.delta") => {
                         deltas.push(value["delta"].as_str().ok_or(())?.into())
                     }
+                    Some(
+                        "response.reasoning_summary_text.delta"
+                        | "response.reasoning_text.delta"
+                        | "response.reasoning_summary_part.added",
+                    ) => {
+                        saw_thought = true;
+                    }
+                    Some("response.output_item.added")
+                        if value.pointer("/item/type").and_then(Value::as_str)
+                            == Some("reasoning") =>
+                    {
+                        saw_thought = true;
+                    }
                     Some("response.completed" | "response.incomplete") => {
                         self.terminal = Some(value.get("response").ok_or(())?.clone())
                     }
@@ -270,7 +294,10 @@ impl ResponseStream {
             }
         }
         self.pending.drain(..consumed);
-        Ok(deltas)
+        Ok(OpenAiStreamChunk {
+            deltas,
+            saw_thought,
+        })
     }
     pub(crate) fn finish(self) -> std::result::Result<Value, ()> {
         if !self.pending.is_empty() || !self.data.is_empty() {

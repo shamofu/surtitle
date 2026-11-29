@@ -161,6 +161,18 @@ fn ai_snapshot(
                 })
             })
             .collect::<Result<Vec<_>>>()?;
+    let job_meta: std::collections::HashMap<String, (String, Option<String>, String)> = state
+        .ai
+        .list_jobs()?
+        .into_iter()
+        .map(|q| {
+            let context = p.quotes.get(&q.id);
+            let kind = context
+                .map(|c| c.kind.clone())
+                .unwrap_or_else(|| q.title.clone());
+            (q.id, (q.title, Some(q.binding.media_id), kind))
+        })
+        .collect();
     let budgets = summaries
         .into_iter()
         .map(|(provider, summary)| {
@@ -168,14 +180,23 @@ fn ai_snapshot(
                 .unknown_attempts
                 .into_iter()
                 .filter(|a| a.state == "unknown")
-                .map(|a| UnknownAttemptSummary {
-                    id: a.id,
-                    job_id: a.job_id,
-                    ordinal: a.ordinal,
-                    held_usd: a
-                        .held_or_charged_microusd
-                        .map(|amount| amount as f64 / 1_000_000.),
-                    created_at: utc_time(a.created_at_ms),
+                .map(|a| {
+                    let (job_title, media_id, kind) = job_meta
+                        .get(&a.job_id)
+                        .cloned()
+                        .unwrap_or_else(|| (String::new(), None, String::new()));
+                    UnknownAttemptSummary {
+                        id: a.id,
+                        job_id: a.job_id,
+                        ordinal: a.ordinal,
+                        held_usd: a
+                            .held_or_charged_microusd
+                            .map(|amount| amount as f64 / 1_000_000.),
+                        created_at: utc_time(a.created_at_ms),
+                        job_title,
+                        media_id,
+                        kind,
+                    }
                 })
                 .collect();
             let budget = BudgetSummary {

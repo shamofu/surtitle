@@ -36,6 +36,7 @@ fn dictionary_headword_is_preserved_without_weakening_selected_term_validation()
         explanation_language: "en".into(),
         proficiency: None,
         cues: vec![cue.clone()],
+        context_cues: vec![],
         max_items: 1,
     };
     let parsed = parse_output(&task, &case["referenceOutput"].to_string()).unwrap();
@@ -127,7 +128,10 @@ fn level_specific_preparations_freeze_distinct_inputs_without_altering_original_
             serde_json::from_str(request["contents"][0]["parts"][0]["text"].as_str().unwrap())
                 .unwrap();
         assert_eq!(data["proficiency"], proficiency);
-        assert_eq!(data["subtitles"], serde_json::to_value(cues()).unwrap());
+        assert_eq!(data["subtitles"][0]["id"], "S1");
+        assert_eq!(data["subtitles"][0]["text"], cues()[0].text);
+        assert_eq!(data["subtitles"][1]["id"], "S2");
+        assert_eq!(data["subtitles"][1]["text"], cues()[1].text);
         assert!(digests.insert(plan.digest().unwrap()));
     }
 }
@@ -139,6 +143,7 @@ fn task(kind: &str) -> RequestTask {
             explanation_language: "ja".into(),
             proficiency: None,
             cues: cues(),
+            context_cues: vec![],
             max_items: 1,
         },
         "explanation" => RequestTask::Explanation {

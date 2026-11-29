@@ -276,6 +276,20 @@ pub fn resolve_unknown_attempt(
     result
 }
 
+pub fn resolve_all_unknown_attempts(
+    state: &AppState,
+    provider: surtitle_core::AiProvider,
+) -> std::result::Result<usize, String> {
+    let committed_changes = state.changes.clone();
+    let result =
+        crate::application::ai::jobs::resolve_all_unknown_attempts(state.clone(), provider);
+    if result.is_ok() {
+        committed_changes.publish(crate::application::changes::ChangeDomain::Jobs, None);
+        committed_changes.publish(crate::application::changes::ChangeDomain::Budget, None);
+    }
+    result
+}
+
 pub fn list_vocabulary_candidates(
     state: &AppState,
     media_id: String,

@@ -1,7 +1,7 @@
 //! Validated provider output tied to the original source cues.
 use super::{
-    task::{contains_term, normalized_term},
-    RequestTask,
+    task::{contains_term, normalized_term, trim_term_punctuation},
+    RequestTask, SourceCue,
 };
 use crate::{AiError, Result};
 use serde::{Deserialize, Serialize};
@@ -218,6 +218,54 @@ pub(crate) fn parse_output(task: &RequestTask, text: &str) -> Result<ParsedOutpu
     }
 }
 
+fn resolve_cue_id<'a>(raw: &str, cues: &'a [SourceCue]) -> Option<&'a str> {
+    let trimmed = raw.trim();
+    if let Some(cue) = cues.iter().find(|cue| cue.id == trimmed) {
+        return Some(cue.id.as_str());
+    }
+    let number = trimmed
+        .strip_prefix('S')
+        .or_else(|| trimmed.strip_prefix('s'))
+        .unwrap_or(trimmed);
+    if !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()) {
+        if let Ok(one_based) = number.parse::<usize>() {
+            if one_based >= 1 && one_based <= cues.len() {
+                return Some(cues[one_based - 1].id.as_str());
+            }
+        }
+    }
+    None
+}
+
+fn valid_vocabulary_fields(item: &VocabularyItem) -> bool {
+    !(item.term.trim().is_empty()
+        || item.term.len() >= 4096
+        || [&item.meaning, &item.explanation, &item.example]
+            .iter()
+            .any(|field| field.trim().is_empty() || field.len() >= 64 * 1024))
+}
+
+fn dedup_resolved_ids(
+    raw_ids: &[String],
+    cues: &[SourceCue],
+    allow_unknown: bool,
+) -> Option<Vec<String>> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::with_capacity(raw_ids.len());
+    for raw in raw_ids {
+        match resolve_cue_id(raw, cues) {
+            Some(resolved) => {
+                if seen.insert(resolved) {
+                    out.push(resolved.to_owned());
+                }
+            }
+            None if allow_unknown => continue,
+            None => return None,
+        }
+    }
+    Some(out)
+}
+
 /// Validation diagnostics remain separate from the post-settlement error used
 /// by execution: a parser failure alone never authorizes another paid request.
 pub(crate) fn parse_text_output(
@@ -227,65 +275,106 @@ pub(crate) fn parse_text_output(
     use OutputFailureReason::{InvalidFields, InvalidJson, InvalidSource};
     let value: Value = serde_json::from_str(text).map_err(|_| InvalidJson)?;
     match task {
-        RequestTask::Explanation { cues, .. } | RequestTask::Vocabulary { cues, .. } => {
-            let (selected_term, max_items) = match task {
-                RequestTask::Explanation { term, .. } => (Some(term), 1),
-                RequestTask::Vocabulary { max_items, .. } => (None, *max_items),
-                _ => unreachable!(),
-            };
-            let mut items: Vec<VocabularyItem> =
+        RequestTask::Explanation { term, cues, .. } => {
+            let items: Vec<VocabularyItem> =
                 serde_json::from_value(value.get("items").cloned().ok_or(InvalidFields)?)
                     .map_err(|_| InvalidFields)?;
-            if items.len() > usize::from(max_items)
-                || selected_term.is_some() && items.len() != 1
-                || items.iter().any(|item| {
-                    item.term.trim().is_empty()
-                        || item.term.len() >= 4096
-                        || [&item.meaning, &item.explanation, &item.example]
-                            .iter()
-                            .any(|field| field.trim().is_empty() || field.len() >= 64 * 1024)
-                })
-            {
+            if items.is_empty() {
                 return Err(InvalidFields);
             }
-            let ids: std::collections::HashSet<_> = cues.iter().map(|cue| &cue.id).collect();
-            if items.iter().any(|item| {
-                item.source_cue_ids.is_empty()
-                    || item.source_cue_ids.iter().any(|id| !ids.contains(id))
-                    || item
-                        .source_cue_ids
-                        .iter()
-                        .collect::<std::collections::HashSet<_>>()
-                        .len()
-                        != item.source_cue_ids.len()
-            }) {
+            let expected_norm = normalized_term(term);
+            let expected_trimmed = trim_term_punctuation(&expected_norm);
+            let term_matches = |candidate: &str| {
+                let norm = normalized_term(candidate);
+                norm == expected_norm
+                    || (!expected_trimmed.is_empty()
+                        && trim_term_punctuation(&norm) == expected_trimmed)
+            };
+            let mut chosen = items
+                .iter()
+                .find(|item| term_matches(&item.term))
+                .unwrap_or(&items[0])
+                .clone();
+            if !valid_vocabulary_fields(&chosen) {
+                return Err(InvalidFields);
+            }
+            let mut resolved =
+                dedup_resolved_ids(&chosen.source_cue_ids, cues, false).ok_or(InvalidSource)?;
+            if resolved.is_empty() && cues.len() == 1 && chosen.source_cue_ids.is_empty() {
+                resolved.push(cues[0].id.clone());
+            }
+            if resolved.is_empty() || !term_matches(&chosen.term) {
                 return Err(InvalidSource);
             }
-            if let Some(term) = selected_term {
-                if normalized_term(&items[0].term) != normalized_term(term) {
-                    return Err(InvalidSource);
-                }
-                let cited: Vec<_> = cues
-                    .iter()
-                    .filter(|cue| items[0].source_cue_ids.contains(&cue.id))
-                    .cloned()
-                    .collect();
-                if !contains_term(&cited, term) {
-                    return Err(InvalidSource);
-                }
-                items[0].term = term.clone();
+            let cited: Vec<_> = cues
+                .iter()
+                .filter(|cue| resolved.contains(&cue.id))
+                .cloned()
+                .collect();
+            if !contains_term(&cited, term) {
+                return Err(InvalidSource);
             }
-            Ok(ParsedOutput::Vocabulary { items })
+            chosen.source_cue_ids = resolved;
+            chosen.term = term.clone();
+            Ok(ParsedOutput::Vocabulary {
+                items: vec![chosen],
+            })
+        }
+        RequestTask::Vocabulary {
+            cues, max_items, ..
+        } => {
+            let raw_items: Vec<VocabularyItem> =
+                serde_json::from_value(value.get("items").cloned().ok_or(InvalidFields)?)
+                    .map_err(|_| InvalidFields)?;
+            if raw_items.is_empty() {
+                return Ok(ParsedOutput::Vocabulary { items: Vec::new() });
+            }
+            let mut accepted = Vec::with_capacity(raw_items.len().min(usize::from(*max_items)));
+            let mut saw_invalid_fields = false;
+            let mut saw_invalid_source = false;
+            for mut item in raw_items {
+                if !valid_vocabulary_fields(&item) {
+                    saw_invalid_fields = true;
+                    continue;
+                }
+                let Some(resolved) = dedup_resolved_ids(&item.source_cue_ids, cues, true) else {
+                    saw_invalid_source = true;
+                    continue;
+                };
+                if resolved.is_empty() {
+                    saw_invalid_source = true;
+                    continue;
+                }
+                item.source_cue_ids = resolved;
+                accepted.push(item);
+                if accepted.len() >= usize::from(*max_items) {
+                    break;
+                }
+            }
+            if accepted.is_empty() {
+                return Err(if saw_invalid_fields && !saw_invalid_source {
+                    InvalidFields
+                } else {
+                    InvalidSource
+                });
+            }
+            Ok(ParsedOutput::Vocabulary { items: accepted })
         }
         RequestTask::Translation { cues, .. } => {
-            let translations: Vec<CueTranslation> =
+            let mut translations: Vec<CueTranslation> =
                 serde_json::from_value(value.get("translations").cloned().ok_or(InvalidFields)?)
                     .map_err(|_| InvalidFields)?;
-            let expected: std::collections::HashSet<_> =
-                cues.iter().map(|cue| cue.id.as_str()).collect();
-            let returned: std::collections::HashSet<_> =
-                translations.iter().map(|cue| cue.id.as_str()).collect();
-            if translations.len() != cues.len() || expected != returned {
+            let mut seen = std::collections::HashSet::with_capacity(translations.len());
+            for item in &mut translations {
+                let Some(resolved) = resolve_cue_id(&item.id, cues) else {
+                    return Err(InvalidSource);
+                };
+                if !seen.insert(resolved) {
+                    return Err(InvalidSource);
+                }
+                item.id = resolved.to_owned();
+            }
+            if translations.len() != cues.len() {
                 return Err(InvalidSource);
             }
             if translations

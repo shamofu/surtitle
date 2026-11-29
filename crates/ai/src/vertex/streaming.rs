@@ -4,6 +4,11 @@
 use super::{Value, MAX_RESPONSE_BYTES};
 use serde_json::json;
 
+pub(super) struct StreamChunk {
+    pub(super) deltas: Vec<String>,
+    pub(super) saw_thought: bool,
+}
+
 #[derive(Default)]
 pub(super) struct StreamResponse {
     pending: Vec<u8>,
@@ -21,7 +26,7 @@ pub(super) struct StreamResponse {
 }
 
 impl StreamResponse {
-    pub(super) fn push(&mut self, bytes: &[u8]) -> Result<Vec<String>, ()> {
+    pub(super) fn push(&mut self, bytes: &[u8]) -> Result<StreamChunk, ()> {
         if bytes.len() > MAX_RESPONSE_BYTES - self.total {
             return Err(());
         }
@@ -29,6 +34,7 @@ impl StreamResponse {
         self.pending.extend_from_slice(bytes);
         let mut consumed = 0;
         let mut deltas = Vec::new();
+        let mut saw_thought = false;
         while let Some(end) = self.pending[consumed..].iter().position(|b| *b == b'\n') {
             let end = consumed + end;
             let line = self.pending[consumed..end]
@@ -49,7 +55,9 @@ impl StreamResponse {
                             return Err(());
                         }
                         let value: Value = serde_json::from_slice(&data).map_err(|_| ())?;
-                        if let Some(text) = self.merge(value)? {
+                        let (text, thought) = self.merge(value)?;
+                        saw_thought |= thought;
+                        if let Some(text) = text {
                             deltas.push(text);
                         }
                     }
@@ -64,14 +72,18 @@ impl StreamResponse {
             // SSE comments and control fields do not contain model output.
         }
         self.pending.drain(..consumed);
-        Ok(deltas)
+        Ok(StreamChunk {
+            deltas,
+            saw_thought,
+        })
     }
 
-    fn merge(&mut self, value: Value) -> Result<Option<String>, ()> {
+    fn merge(&mut self, value: Value) -> Result<(Option<String>, bool), ()> {
         if !value.is_object() || value.get("error").is_some_and(|v| !v.is_null()) {
             return Err(());
         }
         let mut delta = String::new();
+        let mut saw_thought = false;
         if let Some(candidates) = value.get("candidates") {
             let candidates = candidates.as_array().ok_or(())?;
             if candidates.len() > 1 {
@@ -93,7 +105,10 @@ impl StreamResponse {
                         }
                         // A malformed thought flag is not safe to interpret as false.
                         match part.get("thought") {
-                            Some(Value::Bool(true)) => continue,
+                            Some(Value::Bool(true)) => {
+                                saw_thought = true;
+                                continue;
+                            }
                             None | Some(Value::Bool(false)) => {}
                             _ => return Err(()),
                         }
@@ -164,7 +179,7 @@ impl StreamResponse {
                 self.block_reason = Some(reason.into());
             }
         }
-        Ok((!delta.is_empty()).then_some(delta))
+        Ok(((!delta.is_empty()).then_some(delta), saw_thought))
     }
 
     pub(super) fn finish(self) -> Result<Value, ()> {
@@ -216,10 +231,14 @@ mod tests {
         for size in 1..=wire.len() {
             let mut stream = StreamResponse::default();
             let mut deltas = String::new();
+            let mut saw_thought = false;
             for chunk in wire.chunks(size) {
-                deltas.extend(stream.push(chunk).unwrap());
+                let pushed = stream.push(chunk).unwrap();
+                saw_thought |= pushed.saw_thought;
+                deltas.extend(pushed.deltas);
             }
             let result = stream.finish().unwrap();
+            assert!(saw_thought);
             assert_eq!(deltas, "語彙😀");
             assert_eq!(
                 result["candidates"][0]["content"]["parts"][0]["text"],

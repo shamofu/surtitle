@@ -1,6 +1,6 @@
 use super::{locale_format, localized};
 use crate::ui::style::Button;
-use gpui_kit::base::Disableable;
+use gpui_kit::base::{Disableable, TestSupportExt};
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::{
     AiIntent, AiKind, AiView,
@@ -309,6 +309,24 @@ impl ReviewDialog {
             ),
             _ => {}
         }
+    }
+    fn resolve_unknown(&mut self, attempt_id: String, cx: &mut Context<Self>) {
+        let backend = self.session.read(cx).backend.clone();
+        let state = backend.state.clone();
+        self.perform(
+            cx,
+            async move { commands::ai::resolve_unknown_attempt(&state, attempt_id) },
+            |this, _, cx| this.refresh(cx),
+        );
+    }
+    fn resolve_all_unknown(&mut self, provider: surtitle_core::AiProvider, cx: &mut Context<Self>) {
+        let backend = self.session.read(cx).backend.clone();
+        let state = backend.state.clone();
+        self.perform(
+            cx,
+            async move { commands::ai::resolve_all_unknown_attempts(&state, provider).map(|_| ()) },
+            |this, _, cx| this.refresh(cx),
+        );
     }
     fn approve(&mut self, cx: &mut Context<Self>) {
         let Some(quote) = self.quote.clone() else {
@@ -828,6 +846,83 @@ impl Render for ReviewDialog {
         }
         let mut quote_blocked = None;
         if let Some(quote) = self.quote.clone() {
+            let unknown_attempts: Vec<_> = session
+                .snapshot
+                .as_ref()
+                .and_then(|s| s.budgets.get(&quote.provider))
+                .map(|b| {
+                    b.unknown_attempts
+                        .iter()
+                        .map(|a| (a.id.clone(), a.ordinal, a.held_usd, a.created_at.clone()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            if !unknown_attempts.is_empty() {
+                let provider = quote.provider;
+                let mut panel = column()
+                    .id("review-unknown-attempts")
+                    .test_support()
+                    .p_3()
+                    .gap_2()
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(theme.danger)
+                    .bg(theme.secondary)
+                    .child(
+                        div()
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .text_color(theme.danger)
+                            .child(locale_format!(
+                                cx,
+                                "結果不明の要求が {} 件あります（ここで確認済みにできます）",
+                                "{} request(s) with unknown outcomes (acknowledge here)",
+                                unknown_attempts.len()
+                            )),
+                    );
+                for (attempt_id, ordinal, held_usd, created_at) in &unknown_attempts {
+                    let ack_id = attempt_id.clone();
+                    panel = panel.child(
+                        row()
+                            .justify_between()
+                            .flex_wrap()
+                            .gap_2()
+                            .child(div().text_size(px(13.)).child(locale_format!(
+                                cx,
+                                "要求 {} · 保留 {} · {}",
+                                "Request {} · held {} · {}",
+                                ordinal + 1,
+                                super::money(*held_usd, cx),
+                                super::short_clock(created_at)
+                            )))
+                            .child(
+                                Button::new(format!("review-ack-unknown-{attempt_id}"))
+                                    .label(localized(cx, "確認済みとしてマーク / Acknowledge"))
+                                    .disabled(disabled)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.resolve_unknown(ack_id.clone(), cx)
+                                    })),
+                            ),
+                    );
+                }
+                if unknown_attempts.len() > 1 {
+                    panel = panel.child(
+                        Button::new("review-ack-all-unknown")
+                            .self_start()
+                            .primary()
+                            .label(locale_format!(
+                                cx,
+                                "{} 件をすべて確認済みにする",
+                                "Acknowledge all {}",
+                                unknown_attempts.len()
+                            ))
+                            .disabled(disabled)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.resolve_all_unknown(provider, cx)
+                            })),
+                    );
+                }
+                content = content.child(panel);
+            }
             content = content.child(quote_content(&quote, cx));
             let settings = session.snapshot.as_ref().map(|s| &s.settings);
             quote_blocked = settings
@@ -1472,22 +1567,27 @@ impl Render for ReviewDialog {
             content = content.child(form.clone());
         }
         let runtime = session
-            .ai_runtime
-            .as_ref()
-            .filter(|runtime| runtime.job_id == self.job)
+            .ai_runtime(&self.job)
             .or(self.runtime.as_ref());
         if let Some(runtime) = runtime {
             content = content
                 .child(div().text_size(px(20.)).child(localized(
                     cx,
-                    "実行中の受信内容・履歴 / Runtime preview and history",
+                    "リアルタイム進捗・実行ログ / Live progress and runtime log",
                 )))
-                .child(locale_format!(
-                    cx,
-                    "実行履歴 · リビジョン {}",
-                    "Runtime history · revision {}",
-                    runtime.revision
-                ));
+                .when_some(super::format_live_runtime_status(runtime, cx), |body, status| {
+                    body.child(
+                        div()
+                            .id("review-live-status")
+                            .test_support()
+                            .p_3()
+                            .rounded(px(8.))
+                            .bg(theme.secondary)
+                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                            .font_features(super::tabular_numbers())
+                            .child(status),
+                    )
+                });
             if let Some(preview) = &runtime.preview {
                 let (label, notice) = match preview.state.as_str() {
                     "validated" => (
@@ -1498,15 +1598,21 @@ impl Render for ReviewDialog {
                         "利用できなかった応答 / Unusable response",
                         "このプレビューは保存・適用できません。 / This preview cannot be saved or applied.",
                     ),
+                    _ if preview.phase == "thinking" => (
+                        "モデルが思考中… / Model is thinking…",
+                        "思考本文は非表示のまま進捗のみ追跡しています。出力が始まるとプレビューが表示されます。 / Thinking text stays private; preview appears once output streams.",
+                    ),
                     _ => (
                         "生成中・未確定 / Generating · provisional",
                         "このプレビューは保存・適用できません。 / This preview cannot be saved or applied.",
                     ),
                 };
+                let shown_preview = super::runtime_preview_text(preview).to_owned();
                 content = content.child(
                     column()
                         .p_3()
                         .gap_2()
+                        .rounded(px(8.))
                         .border_1()
                         .border_color(theme.border)
                         .child(
@@ -1516,6 +1622,7 @@ impl Render for ReviewDialog {
                         )
                         .child(
                             div()
+                                .text_size(px(13.))
                                 .text_color(theme.muted_foreground)
                                 .child(localized(cx, notice)),
                         )
@@ -1525,47 +1632,38 @@ impl Render for ReviewDialog {
                                 "プレビューは途中までの表示です。 / This preview is truncated.",
                             ))
                         })
-                        .child(preview.text.clone())
-                        .child(
-                            div()
-                                .text_color(theme.muted_foreground)
-                                .child(locale_format!(
-                                    cx,
-                                    "要求 {} · {}",
-                                    "Request {} · {}",
-                                    preview.ordinal + 1,
-                                    localized(
-                                        cx,
-                                        match preview.state.as_str() {
-                                            "validated" => "検証済み / Validated",
-                                            "rejected" => "拒否 / Rejected",
-                                            _ => "生成中 / Provisional",
-                                        }
-                                    )
-                                )),
-                        ),
+                        .when(!shown_preview.is_empty(), |body| {
+                            body.child(
+                                div()
+                                    .id("review-live-preview-text")
+                                    .max_h(px(220.))
+                                    .overflow_y_scroll()
+                                    .p_2()
+                                    .rounded(px(6.))
+                                    .bg(theme.background)
+                                    .child(shown_preview),
+                            )
+                        }),
                 );
             }
+            let mut log_list = column()
+                .id("review-runtime-log")
+                .test_support()
+                .p_3()
+                .gap_1()
+                .rounded(px(8.))
+                .border_1()
+                .border_color(theme.border)
+                .font_features(super::tabular_numbers());
             for event in &runtime.events {
-                let request_label = event
-                    .ordinal
-                    .map(|n| locale_format!(cx, " · 要求 {}", " · request {}", n + 1))
-                    .unwrap_or_default();
-                let http_label = event
-                    .http_status
-                    .map(|code| format!(" · HTTP {code}"))
-                    .unwrap_or_default();
-                let reason_label = event
-                    .reason
-                    .as_deref()
-                    .filter(|reason| !reason.is_empty())
-                    .map(|reason| format!(" · {reason}"))
-                    .unwrap_or_default();
-                content = content.child(format!(
-                    "{} · {}{request_label}{http_label}{reason_label}",
-                    event.timestamp, event.phase
-                ));
+                log_list = log_list.child(
+                    div()
+                        .text_size(px(13.))
+                        .text_color(theme.muted_foreground)
+                        .child(super::format_runtime_event(event, cx)),
+                );
             }
+            content = content.child(log_list);
         }
         let error = self
             .error

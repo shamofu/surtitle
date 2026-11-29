@@ -53,7 +53,7 @@ fn text_request_json_keeps_legacy_bytes_inside_prompt_strings_and_arrays() {
     let tasks = [
         (
             task(),
-            r#"{"subtitles":[{"end_ms":1000,"id":"cue-1","start_ms":0,"text":"Hello."}],"targetLanguage":"ja"}"#,
+            r#"{"subtitles":[{"endMs":1000,"id":"S1","startMs":0,"text":"Hello."}],"targetLanguage":"ja"}"#,
         ),
         (
             RequestTask::Vocabulary {
@@ -66,9 +66,10 @@ fn text_request_json_keeps_legacy_bytes_inside_prompt_strings_and_arrays() {
                     end_ms: 1000,
                     text: "Hello.".into(),
                 }],
+                context_cues: vec![],
                 max_items: 2,
             },
-            r#"{"explanationLanguage":"ja","learningLanguage":"en","maximumItems":2,"subtitles":[{"end_ms":1000,"id":"cue-1","start_ms":0,"text":"Hello."}]}"#,
+            r#"{"explanationLanguage":"ja","learningLanguage":"en","maximumItems":2,"subtitles":[{"endMs":1000,"id":"S1","startMs":0,"text":"Hello."}]}"#,
         ),
         (
             RequestTask::Explanation {
@@ -84,7 +85,7 @@ fn text_request_json_keeps_legacy_bytes_inside_prompt_strings_and_arrays() {
                 }],
                 context_cues: vec![],
             },
-            r#"{"explanationLanguage":"ja","learningLanguage":"en","proficiency":"intermediate","subtitles":[{"end_ms":1000,"id":"cue-1","start_ms":0,"text":"Hello."}],"term":"Hello"}"#,
+            r#"{"explanationLanguage":"ja","learningLanguage":"en","proficiency":"intermediate","subtitles":[{"endMs":1000,"id":"S1","startMs":0,"text":"Hello."}],"term":"Hello"}"#,
         ),
     ];
     for (task, expected_input) in tasks {

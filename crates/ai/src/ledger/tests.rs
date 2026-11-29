@@ -23,6 +23,7 @@ pub(super) fn plan() -> PreparedJob {
                 end_ms: 1000,
                 text: "I look forward to it.".into(),
             }],
+            context_cues: vec![],
             max_items: 5,
         }],
     )

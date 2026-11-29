@@ -263,7 +263,83 @@ impl RequestDialog {
         self.value.quote_id = None;
         self.value.preparation_id = None;
         self.persist(cx);
+        self.schedule_auto_estimate(cx);
         cx.notify();
+    }
+    fn schedule_auto_estimate(&mut self, cx: &mut Context<Self>) {
+        if self.value.kind == "transcribe" || self.started {
+            return;
+        }
+        let revision = self.revision;
+        cx.spawn(async move |view, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(400))
+                .await;
+            let _ = view.update(cx, |this, cx| {
+                if this.revision != revision
+                    || this.busy
+                    || this.started
+                    || this.quote.is_some()
+                    || this.value.kind == "transcribe"
+                    || !this.credential_configured(cx)
+                    || this.range(cx).is_err()
+                {
+                    return;
+                }
+                if this
+                    .model(cx)
+                    .is_some_and(|m| !m.model_id.trim().is_empty() && m.max_output_tokens > 0)
+                {
+                    this.estimate(None, cx);
+                }
+            });
+        })
+        .detach();
+    }
+    fn refresh_current_quote(&mut self, cx: &mut Context<Self>) {
+        let Some(quote_id) = self.quote.as_ref().map(|q| q.id.clone()) else {
+            return;
+        };
+        let revision = self.revision;
+        let backend = self.session.read(cx).backend.clone();
+        let state = backend.state.clone();
+        self.perform(
+            cx,
+            async move { commands::ai::review_ai_job(&state, quote_id) },
+            move |this, quote, _| {
+                if this.revision == revision {
+                    this.quote = Some(Arc::new(quote));
+                }
+            },
+        );
+    }
+    fn resolve_unknown(&mut self, attempt_id: String, cx: &mut Context<Self>) {
+        let backend = self.session.read(cx).backend.clone();
+        let state = backend.state.clone();
+        self.perform(
+            cx,
+            async move { commands::ai::resolve_unknown_attempt(&state, attempt_id) },
+            |this, _, cx| {
+                this.session.update(cx, |session, cx| session.refresh(cx));
+                if this.quote.is_some() {
+                    this.refresh_current_quote(cx);
+                }
+            },
+        );
+    }
+    fn resolve_all_unknown(&mut self, provider: surtitle_core::AiProvider, cx: &mut Context<Self>) {
+        let backend = self.session.read(cx).backend.clone();
+        let state = backend.state.clone();
+        self.perform(
+            cx,
+            async move { commands::ai::resolve_all_unknown_attempts(&state, provider).map(|_| ()) },
+            |this, _, cx| {
+                this.session.update(cx, |session, cx| session.refresh(cx));
+                if this.quote.is_some() {
+                    this.refresh_current_quote(cx);
+                }
+            },
+        );
     }
     fn persist(&mut self, cx: &mut Context<Self>) {
         if self.started || self.retired() {
@@ -326,8 +402,32 @@ impl RequestDialog {
             &backend,
             cx,
             async move { commands::transcript::list_transcription_preparations(&state, media) },
-            |this, result, _| match result {
-                Ok(values) => this.preparations = values,
+            |this, result, cx| match result {
+                Ok(values) => {
+                    this.preparations = values;
+                    if this.value.kind == "transcribe"
+                        && this.quote.is_none()
+                        && !this.busy
+                        && !this.started
+                        && this.credential_configured(cx)
+                        && this
+                            .model(cx)
+                            .is_some_and(|m| !m.model_id.trim().is_empty() && m.max_output_tokens > 0)
+                    {
+                        let (provider, generation) = this.configuration(cx);
+                        let target_range = this.range(cx).ok();
+                        if let Some(prep) = this.preparations.iter().find(|p| {
+                            p.compatible
+                                && p.provider == provider
+                                && p.ai_configuration_generation == generation
+                                && target_range == Some((p.start_ms, p.end_ms))
+                                && this.value.whole_media == p.whole_media
+                        }) {
+                            let id = prep.id.clone();
+                            this.estimate(Some(id), cx);
+                        }
+                    }
+                }
                 Err(error) => this.error = Some(error),
             },
         );
@@ -490,6 +590,9 @@ impl RequestDialog {
                     ) {
                         return Err(changed_msg);
                     }
+                    let focus_term = (value.kind == "vocabulary"
+                        && !value.focus_term.trim().is_empty())
+                    .then(|| value.focus_term.trim().into());
                     let quote = commands::ai::create_quote(
                         &state,
                         QuoteRequest {
@@ -499,8 +602,7 @@ impl RequestDialog {
                             kind: value.kind,
                             start_ms: start,
                             end_ms: end,
-                            focus_term: (!value.focus_term.trim().is_empty())
-                                .then(|| value.focus_term.trim().into()),
+                            focus_term,
                             model,
                         },
                     )
@@ -988,6 +1090,130 @@ impl Render for RequestDialog {
                     );
                 }
             }
+        }
+        let unknown_attempts: Vec<_> = model
+            .snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.budgets.get(&provider))
+            .map(|budget| {
+                budget
+                    .unknown_attempts
+                    .iter()
+                    .map(|attempt| {
+                        let media_label = attempt
+                            .media_id
+                            .as_deref()
+                            .and_then(|media_id| {
+                                model
+                                    .snapshot
+                                    .as_ref()
+                                    .and_then(|s| s.media.iter().find(|m| m.id == media_id))
+                            })
+                            .map(|m| m.title.clone())
+                            .filter(|t| !t.is_empty())
+                            .unwrap_or_else(|| attempt.job_title.clone());
+                        (
+                            attempt.id.clone(),
+                            attempt.ordinal,
+                            attempt.held_usd,
+                            attempt.created_at.clone(),
+                            media_label,
+                            super::job_kind_label(&attempt.kind, cx),
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !self.started && !unknown_attempts.is_empty() {
+            let mut panel = column()
+                .id("request-unknown-attempts")
+                .test_support()
+                .p_4()
+                .gap_3()
+                .rounded(px(8.))
+                .border_1()
+                .border_color(theme.danger)
+                .bg(theme.secondary)
+                .child(
+                    div()
+                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                        .text_color(theme.danger)
+                        .child(locale_format!(
+                            cx,
+                            "結果不明の要求が {} 件あります（この画面で確認済みにできます）",
+                            "{} request(s) with unknown outcomes (acknowledge here to continue)",
+                            unknown_attempts.len()
+                        )),
+                )
+                .child(div().text_size(px(13.)).text_color(theme.muted_foreground).child(
+                    localized(
+                        cx,
+                        "処理状況を別に開かなくても、利用明細を確認したうえでここからマークして見積もりを続行できます。保留額は記録に保持されます。 / Acknowledge here after checking provider usage without opening Activity separately. Retained holds remain recorded.",
+                    ),
+                ));
+            for (attempt_id, ordinal, held_usd, created_at, title, kind_label) in &unknown_attempts
+            {
+                let ack_id = attempt_id.clone();
+                panel = panel.child(
+                    row()
+                        .justify_between()
+                        .flex_wrap()
+                        .gap_2()
+                        .p_2()
+                        .rounded(px(6.))
+                        .border_1()
+                        .border_color(theme.border)
+                        .child(div().text_size(px(13.)).child(locale_format!(
+                            cx,
+                            "{title} · {kind_label} · 要求 {} · 保留 {} · {}",
+                            "{title} · {kind_label} · request {} · held {} · {}",
+                            ordinal + 1,
+                            super::money(*held_usd, cx),
+                            super::short_clock(created_at)
+                        )))
+                        .child(
+                            Button::new(format!("request-ack-unknown-{attempt_id}"))
+                                .label(localized(cx, "確認済みとしてマーク / Acknowledge"))
+                                .disabled(frozen)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.resolve_unknown(ack_id.clone(), cx)
+                                })),
+                        ),
+                );
+            }
+            let mut actions = row().flex_wrap().gap_2();
+            if unknown_attempts.len() > 1 {
+                actions = actions.child(
+                    Button::new("request-ack-all-unknown")
+                        .primary()
+                        .label(locale_format!(
+                            cx,
+                            "{} 件をすべて確認済みにする",
+                            "Acknowledge all {}",
+                            unknown_attempts.len()
+                        ))
+                        .disabled(frozen)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.resolve_all_unknown(provider, cx)
+                        })),
+                );
+            }
+            actions = actions.child(
+                Button::new("request-open-activity")
+                    .label(localized(
+                        cx,
+                        "入力を残して処理状況を開く / Keep input and open Activity",
+                    ))
+                    .disabled(frozen)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.persist(cx);
+                        let session = this.session.clone();
+                        crate::desktop::dialog::close_then(window, cx, move |cx| {
+                            session.update(cx, |session, cx| session.navigate(Route::Activity, cx));
+                        });
+                    })),
+            );
+            content = content.child(panel.child(actions));
         }
         let mut blocked_reason = None;
         if let Some(quote) = &self.quote {

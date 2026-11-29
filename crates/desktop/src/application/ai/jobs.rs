@@ -285,6 +285,9 @@ async fn run_approved_with<E: JobExecutor>(
                 if let Some(permit) = ticket.try_acquire() {
                     break permit;
                 }
+                if !waited {
+                    let _ = super::runtime::record_phase(&state, &quote_id, &approval_id, "queued");
+                }
                 waited = true;
                 ticket.changed().await;
             };
@@ -364,6 +367,7 @@ async fn run_approved_with<E: JobExecutor>(
                     return Err(AiError::OutputRejected(reason).into());
                 }
                 Err(AiError::RetryWaiting(at) | AiError::PacingWaiting(at)) => {
+                    let _ = super::runtime::record_phase(&state, &quote_id, &approval_id, "waiting");
                     if !wait_for_dispatch(&state, &quote_id, &approval_id, at).await? {
                         return Ok(());
                     }
@@ -636,6 +640,29 @@ pub fn resolve_unknown_attempt(
                 .record_job_issue(&job_id, "interrupted", "recovery", None, "resume")?;
         }
         Ok(())
+    })()
+    .map_err(err)
+}
+
+pub fn resolve_all_unknown_attempts(
+    state: AppState,
+    provider: AiProvider,
+) -> std::result::Result<usize, String> {
+    (|| {
+        let attempts: Vec<String> = state
+            .ai
+            .summary_for(provider)?
+            .unknown_attempts
+            .into_iter()
+            .filter(|attempt| attempt.state == "unknown")
+            .map(|attempt| attempt.id)
+            .collect();
+        let count = attempts.len();
+        for attempt_id in attempts {
+            resolve_unknown_attempt(state.clone(), attempt_id)
+                .map_err(anyhow::Error::msg)?;
+        }
+        Ok(count)
     })()
     .map_err(err)
 }

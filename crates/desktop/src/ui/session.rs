@@ -180,7 +180,7 @@ pub(crate) struct Session {
     pub player: PlayerState,
     pub error: Option<String>,
     pub preparation: Option<surtitle_ai::PreparationProgress>,
-    pub ai_runtime: Option<crate::application::ai::runtime::RuntimeSnapshot>,
+    pub ai_runtimes: std::collections::BTreeMap<String, crate::application::ai::runtime::RuntimeSnapshot>,
     pub operations: Vec<crate::application::operations::OperationProgress>,
     pub pending_study_target: Option<StudyTarget>,
     pub study_memo: Option<StudyUiMemo>,
@@ -201,7 +201,7 @@ impl Session {
             player: PlayerState::default(),
             error: None,
             preparation: None,
-            ai_runtime: None,
+            ai_runtimes: Default::default(),
             operations: vec![],
             pending_study_target: None,
             study_memo: None,
@@ -316,6 +316,9 @@ impl Session {
     ) {
         cx.emit(UiEvent::Ai { intent, cues });
     }
+    pub fn ai_runtime(&self, job_id: &str) -> Option<&crate::application::ai::runtime::RuntimeSnapshot> {
+        self.ai_runtimes.get(job_id)
+    }
     pub fn reset_after_restore(&mut self, cx: &mut Context<Self>) {
         // run() retires an old generation's callback, including its refreshing
         // flag reset. Start the new generation without inheriting that flag.
@@ -326,7 +329,7 @@ impl Session {
         self.last_event = None;
         self.error = None;
         self.preparation = None;
-        self.ai_runtime = None;
+        self.ai_runtimes.clear();
         self.operations.clear();
         self.pending_study_target = None;
         self.study_memo = None;
@@ -356,7 +359,18 @@ impl Session {
             }
             DesktopEvent::PlayerSurfaceClick => cx.emit(UiEvent::SurfaceClick),
             DesktopEvent::PreparationProgress(progress) => self.preparation = Some(progress),
-            DesktopEvent::AiRuntime(snapshot) => self.ai_runtime = Some(snapshot),
+            DesktopEvent::AiRuntime(snapshot) => {
+                let replace = self
+                    .ai_runtimes
+                    .get(&snapshot.job_id)
+                    .is_none_or(|current| {
+                        current.approval_id != snapshot.approval_id
+                            || snapshot.revision >= current.revision
+                    });
+                if replace {
+                    self.ai_runtimes.insert(snapshot.job_id.clone(), snapshot);
+                }
+            }
         }
         cx.notify();
     }

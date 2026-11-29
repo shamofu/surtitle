@@ -17,7 +17,7 @@ impl AiStore {
             let mut header = [0u8; 100];
             std::fs::File::open(&path)?.read_exact(&mut header)?;
             if &header[..16] != b"SQLite format 3\0"
-                || ![2, 3].contains(&u32::from_be_bytes(header[60..64].try_into().unwrap()))
+                || ![2, 3, 4].contains(&u32::from_be_bytes(header[60..64].try_into().unwrap()))
             {
                 return Err(AiError::Invalid("Existing AI database has a different schema; preserve it and use a new data root".into()));
             }
@@ -52,12 +52,34 @@ impl AiStore {
         };
         let mut conn = store.connect()?;
         conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;")?;
+        let needs_digest_migration: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='ai_jobs' AND sql LIKE '%digest TEXT NOT NULL UNIQUE%')",
+                [],
+                |row| row.get(0),
+            )?;
+        if needs_digest_migration {
+            conn.execute_batch("PRAGMA foreign_keys=OFF;")?;
+        }
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if needs_digest_migration {
+            tx.execute_batch(
+                "CREATE TABLE ai_jobs_v4 (
+                    id TEXT PRIMARY KEY, digest TEXT NOT NULL, plan_json TEXT NOT NULL,
+                    state TEXT NOT NULL DEFAULT 'prepared', created_at_ms INTEGER NOT NULL,
+                    quote_expires_at_ms INTEGER NOT NULL, approved_at_ms INTEGER, approval_json TEXT);
+                 INSERT INTO ai_jobs_v4 SELECT id,digest,plan_json,state,created_at_ms,quote_expires_at_ms,approved_at_ms,approval_json FROM ai_jobs;
+                 DROP TABLE ai_jobs;
+                 ALTER TABLE ai_jobs_v4 RENAME TO ai_jobs;",
+            )?;
+        }
         tx.execute_batch("
             CREATE TABLE IF NOT EXISTS ai_jobs (
-                id TEXT PRIMARY KEY, digest TEXT NOT NULL UNIQUE, plan_json TEXT NOT NULL,
+                id TEXT PRIMARY KEY, digest TEXT NOT NULL, plan_json TEXT NOT NULL,
                 state TEXT NOT NULL DEFAULT 'prepared', created_at_ms INTEGER NOT NULL,
                 quote_expires_at_ms INTEGER NOT NULL, approved_at_ms INTEGER, approval_json TEXT);
+            CREATE UNIQUE INDEX IF NOT EXISTS ai_jobs_prepared_digest ON ai_jobs(digest) WHERE state='prepared';
+            CREATE INDEX IF NOT EXISTS ai_jobs_digest ON ai_jobs(digest);
             CREATE TABLE IF NOT EXISTS ai_requests (
                 job_id TEXT NOT NULL REFERENCES ai_jobs(id), ordinal INTEGER NOT NULL,
                 state TEXT NOT NULL DEFAULT 'pending', response_json TEXT, error_code TEXT,
@@ -97,8 +119,11 @@ impl AiStore {
         transcript_evidence::initialize(&tx)?;
         super::retries::initialize(&tx)?;
         super::pacing::initialize(&tx)?;
-        tx.execute_batch("PRAGMA user_version=3;")?;
+        tx.execute_batch("PRAGMA user_version=4;")?;
         tx.commit()?;
+        if needs_digest_migration {
+            conn.execute_batch("PRAGMA foreign_keys=ON;")?;
+        }
         Ok(store)
     }
 

@@ -16,7 +16,6 @@ pub(super) fn rebind_request_source(
 ) -> Result<(u64, u64), String> {
     if media.id != value.media_id
         || cues.is_empty()
-        || cues.len() > 1000
         || cues.iter().any(|cue| {
             cue.media_id != value.media_id
                 || cue.end_ms <= cue.start_ms
@@ -312,6 +311,8 @@ mod approval_tests {
             unpriced: false,
             location: "global".into(),
             apply_policy: surtitle_ai::TranscriptApplyPolicy::Manual,
+            target_cue_count: 1,
+            skipped_unusable_cues: 0,
         }
     }
     #[test]

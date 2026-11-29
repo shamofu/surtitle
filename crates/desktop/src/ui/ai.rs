@@ -226,6 +226,183 @@ pub(super) fn transcript_result_reason_label(
         },
     )
 }
+pub(super) fn runtime_phase_label(phase: &str, cx: &gpui_kit::App) -> String {
+    localized(
+        cx,
+        match phase {
+            "preparing" => "準備中 / Preparing",
+            "queued" => "順番待ち / Queued",
+            "waiting" => "待機中（制限・間隔調整） / Waiting (rate limit / pacing)",
+            "sending" => "送信中 / Sending",
+            "thinking" => "思考中 / Thinking",
+            "receiving" => "生成・受信中 / Streaming",
+            "validating" => "形式検証中 / Validating",
+            "settled" => "ブロック完了 / Block settled",
+            "rejected" => "出力拒否 / Output rejected",
+            "unknown" => "結果不明 / Unknown outcome",
+            "completed" => "全ブロック完了 / Completed",
+            "partial" => "一部完了 / Partial",
+            "failed" => "失敗 / Failed",
+            "stopped" => "停止 / Stopped",
+            other => other,
+        },
+    )
+}
+pub(super) fn short_clock(timestamp: &str) -> &str {
+    timestamp
+        .split_once('T')
+        .and_then(|(_, rest)| rest.get(..8))
+        .unwrap_or(timestamp)
+}
+pub(super) fn format_elapsed(ms: u64, cx: &gpui_kit::App) -> String {
+    if ms >= 1000 {
+        locale_format!(cx, "{:.1}秒", "{:.1}s", ms as f64 / 1000.0)
+    } else {
+        locale_format!(cx, "{ms}ミリ秒", "{ms}ms")
+    }
+}
+fn format_block_span(
+    ordinal: u32,
+    block_total: Option<u32>,
+    start_ms: Option<u64>,
+    end_ms: Option<u64>,
+    cx: &gpui_kit::App,
+) -> String {
+    let index = ordinal + 1;
+    let block = match block_total.filter(|total| *total > 0) {
+        Some(total) => locale_format!(cx, "ブロック {index}/{total}", "Block {index}/{total}"),
+        None => locale_format!(cx, "ブロック {index}", "Block {index}"),
+    };
+    match (start_ms, end_ms) {
+        (Some(start), Some(end)) => {
+            let fmt = |ms: u64| format!("{:02}:{:02}", ms / 60_000, (ms / 1000) % 60);
+            format!("{block} ({}–{})", fmt(start), fmt(end))
+        }
+        _ => block,
+    }
+}
+pub(super) fn format_live_runtime_status(
+    runtime: &crate::application::ai::runtime::RuntimeSnapshot,
+    cx: &gpui_kit::App,
+) -> Option<String> {
+    if let Some(preview) = &runtime.preview {
+        let block = format_block_span(
+            preview.ordinal,
+            (preview.block_total > 0).then_some(preview.block_total),
+            preview.range_start_ms,
+            preview.range_end_ms,
+            cx,
+        );
+        let phase = runtime_phase_label(
+            if preview.phase.is_empty() {
+                "receiving"
+            } else {
+                &preview.phase
+            },
+            cx,
+        );
+        let mut parts = vec![block, phase];
+        if preview.extracted_count > 0 {
+            parts.push(locale_format!(
+                cx,
+                "{}件抽出中",
+                "{} items extracted",
+                preview.extracted_count
+            ));
+        }
+        if preview.received_bytes > 0 {
+            let kb = (preview.received_bytes as f64) / 1024.0;
+            parts.push(if kb >= 1.0 {
+                format!("{kb:.1} KB")
+            } else {
+                format!("{} B", preview.received_bytes)
+            });
+        }
+        if preview.elapsed_ms > 0 {
+            parts.push(format_elapsed(preview.elapsed_ms, cx));
+        }
+        return Some(parts.join(" · "));
+    }
+    runtime.events.last().map(|event| {
+        let mut parts = Vec::new();
+        if let Some(ordinal) = event.ordinal {
+            parts.push(format_block_span(
+                ordinal,
+                event.block_total,
+                event.range_start_ms,
+                event.range_end_ms,
+                cx,
+            ));
+        }
+        parts.push(runtime_phase_label(&event.phase, cx));
+        if let Some(ms) = event.elapsed_ms.filter(|ms| *ms > 0) {
+            parts.push(format_elapsed(ms, cx));
+        }
+        parts.join(" · ")
+    })
+}
+pub(super) fn format_runtime_event(
+    event: &crate::application::ai::runtime::RuntimeEvent,
+    cx: &gpui_kit::App,
+) -> String {
+    let mut parts = vec![short_clock(&event.timestamp).to_owned()];
+    if let Some(ordinal) = event.ordinal {
+        parts.push(format_block_span(
+            ordinal,
+            event.block_total,
+            event.range_start_ms,
+            event.range_end_ms,
+            cx,
+        ));
+    }
+    parts.push(runtime_phase_label(&event.phase, cx));
+    if let Some(code) = event.http_status {
+        parts.push(format!("HTTP {code}"));
+    }
+    if let Some(reason) = event.reason.as_deref().filter(|reason| !reason.is_empty()) {
+        let label = localized(
+            cx,
+            match reason {
+                "output_limit" => "出力トークン上限 / Output limit",
+                "output_blocked" => "出力ブロック / Blocked",
+                "output_incomplete" => "出力不完全 / Incomplete",
+                "output_json" | "output_fields" => "形式不一致 / Format mismatch",
+                "output_source" => "出典不一致 / Source mismatch",
+                other => other,
+            },
+        );
+        parts.push(label);
+    }
+    if let (Some(input), Some(output)) = (event.input_tokens, event.output_tokens) {
+        let token_note = if let Some(thought) = event.thought_tokens.filter(|t| *t > 0) {
+            locale_format!(
+                cx,
+                "入力 {input} / 思考 {thought} / 出力 {output} トークン",
+                "in {input} / thought {thought} / out {output} tok"
+            )
+        } else {
+            locale_format!(
+                cx,
+                "入力 {input} / 出力 {output} トークン",
+                "in {input} / out {output} tok"
+            )
+        };
+        parts.push(token_note);
+    }
+    if let Some(ms) = event.elapsed_ms.filter(|ms| *ms > 0) {
+        parts.push(format_elapsed(ms, cx));
+    }
+    parts.join(" · ")
+}
+pub(super) fn runtime_preview_text(
+    preview: &crate::application::ai::runtime::RuntimePreview,
+) -> &str {
+    if !preview.rendered_text.is_empty() {
+        &preview.rendered_text
+    } else {
+        &preview.text
+    }
+}
 pub(super) fn job_issue_summary(issue: &surtitle_ai::JobIssue, cx: &gpui_kit::App) -> String {
     let cause = localized(
         cx,
@@ -873,6 +1050,25 @@ impl AiView {
             },
         );
     }
+    fn resolve_all_unknown(&mut self, provider: surtitle_core::AiProvider, cx: &mut Context<Self>) {
+        let Ok(guard) = self.store.operation() else {
+            return;
+        };
+        let backend = self.session.read(cx).backend.clone();
+        let state = backend.state.clone();
+        run(
+            &backend,
+            cx,
+            async move {
+                let _guard = guard;
+                commands::ai::resolve_all_unknown_attempts(&state, provider).map(|_| ())
+            },
+            |this, result, cx| {
+                this.error = result.err();
+                this.session.update(cx, |session, cx| session.refresh(cx));
+            },
+        );
+    }
     fn cancel_operation(&mut self, id: String, cx: &mut Context<Self>) {
         if self.frozen(cx) || self.cancelling_operations.contains(&id) {
             return;
@@ -1172,6 +1368,32 @@ impl Render for AiView {
                         .font_features(tabular_numbers())
                         .child(budget_text),
                 );
+                if budget.unknown_attempts.len() > 1 {
+                    let provider_id = *provider;
+                    content = content.child(
+                        Button::new(format!("unknown-ack-all-{}", provider.as_str()))
+                            .self_start()
+                            .label(locale_format!(
+                                cx,
+                                "{} の結果不明 {} 件をすべて確認済みにする",
+                                "Acknowledge all {} unknown outcomes for {}",
+                                if japanese(cx) {
+                                    provider_name(*provider).to_owned()
+                                } else {
+                                    budget.unknown_attempts.len().to_string()
+                                },
+                                if japanese(cx) {
+                                    budget.unknown_attempts.len().to_string()
+                                } else {
+                                    provider_name(*provider).to_owned()
+                                }
+                            ))
+                            .disabled(frozen)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.resolve_all_unknown(provider_id, cx)
+                            })),
+                    );
+                }
                 for attempt in &budget.unknown_attempts {
                     let id = attempt.id.clone();
                     let job_id = attempt.job_id.clone();
@@ -1391,6 +1613,62 @@ impl Render for AiView {
                     }
                     card = card.child(details);
                 }
+                if let Some(runtime) = model.ai_runtime(&job.id) {
+                    if let Some(live) = format_live_runtime_status(runtime, cx) {
+                        card = card.child(
+                            div()
+                                .id(format!("job-live-status-{}", job.id))
+                                .test_support()
+                                .px_3()
+                                .py_2()
+                                .rounded(px(6.))
+                                .bg(theme.secondary)
+                                .text_size(px(13.))
+                                .font_features(tabular_numbers())
+                                .child(live),
+                        );
+                    }
+                    if let Some(preview) = &runtime.preview {
+                        let shown = runtime_preview_text(preview);
+                        if !shown.is_empty() {
+                            card = card.child(
+                                div()
+                                    .id(format!("job-live-preview-{}", job.id))
+                                    .test_support()
+                                    .max_h(px(120.))
+                                    .overflow_y_scroll()
+                                    .p_2()
+                                    .rounded(px(6.))
+                                    .border_1()
+                                    .border_color(theme.border)
+                                    .text_size(px(12.))
+                                    .text_color(theme.muted_foreground)
+                                    .child(shown.to_owned()),
+                            );
+                        }
+                    }
+                    if !runtime.events.is_empty() {
+                        let mut log_body = column().gap_1().font_features(tabular_numbers());
+                        for event in runtime.events.iter().rev().take(12).rev() {
+                            log_body = log_body.child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(theme.muted_foreground)
+                                    .child(format_runtime_event(event, cx)),
+                            );
+                        }
+                        card = card.child(DisclosureBox {
+                            id: format!("job-live-log-{}", job.id).into(),
+                            label: locale_format!(
+                                cx,
+                                "リアルタイムログ（{} 件）",
+                                "Live log ({} events)",
+                                runtime.events.len()
+                            ),
+                            content: log_body,
+                        });
+                    }
+                }
                 content = content.child(card);
             }
         }
@@ -1480,41 +1758,39 @@ pub(super) fn money(value: Option<f64>, cx: &gpui_kit::App) -> String {
         .map(|n| format!("${n:.6}"))
         .unwrap_or_else(|| localized(cx, "料金不明 / Price unknown"))
 }
+struct DisclosureBox {
+    id: gpui_kit::SharedString,
+    label: String,
+    content: gpui_kit::Div,
+}
+impl IntoElement for DisclosureBox {
+    type Element = gpui_kit::ViewElement<Self>;
+    fn into_element(self) -> Self::Element {
+        gpui_kit::ViewElement::new(self)
+    }
+}
+impl gpui_kit::RenderOnce for DisclosureBox {
+    fn render(self, window: &mut Window, cx: &mut gpui_kit::App) -> impl IntoElement {
+        let state = window.use_keyed_state(
+            (gpui_kit::ElementId::from(self.id.clone()), "open"),
+            cx,
+            |_, _| false,
+        );
+        let open = *state.read(cx);
+        gpui_kit::component::accordion::Accordion::new(self.id)
+            .w_full()
+            .h_auto()
+            .flex_shrink_0()
+            .item(|item| item.title(self.label).open(open).child(self.content))
+            .on_toggle_click(move |indices, _, cx| {
+                state.update(cx, |open, cx| {
+                    *open = indices.contains(&0);
+                    cx.notify();
+                });
+            })
+    }
+}
 pub(super) fn quote_content(quote: &AiQuote, cx: &gpui_kit::App) -> gpui_kit::Div {
-    // Kit's accordion is controlled. Keep its disclosure state local to this
-    // quote and window rather than adding it to persisted approval state.
-    struct QuoteDetails {
-        id: gpui_kit::SharedString,
-        label: String,
-        content: gpui_kit::Div,
-    }
-    impl IntoElement for QuoteDetails {
-        type Element = gpui_kit::ViewElement<Self>;
-        fn into_element(self) -> Self::Element {
-            gpui_kit::ViewElement::new(self)
-        }
-    }
-    impl gpui_kit::RenderOnce for QuoteDetails {
-        fn render(self, window: &mut Window, cx: &mut gpui_kit::App) -> impl IntoElement {
-            let state = window.use_keyed_state(
-                (gpui_kit::ElementId::from(self.id.clone()), "open"),
-                cx,
-                |_, _| false,
-            );
-            let open = *state.read(cx);
-            gpui_kit::component::accordion::Accordion::new(self.id)
-                .w_full()
-                .h_auto()
-                .flex_shrink_0()
-                .item(|item| item.title(self.label).open(open).child(self.content))
-                .on_toggle_click(move |indices, _, cx| {
-                    state.update(cx, |open, cx| {
-                        *open = indices.contains(&0);
-                        cx.notify();
-                    });
-                })
-        }
-    }
     let text = |ja: &str, en: &str| {
         if japanese(cx) {
             ja.to_string()
@@ -1580,7 +1856,21 @@ pub(super) fn quote_content(quote: &AiQuote, cx: &gpui_kit::App) -> gpui_kit::Di
                 policy::timestamp(quote.end_ms)
             ),
             1,
-        )
+        );
+    if quote.target_cue_count > 0 {
+        summary_list = summary_list.item(
+            text("処理ブロック", "Processing blocks"),
+            locale_format!(
+                cx,
+                "{} 件の字幕 → {} ブロック（文脈・文字量で分割）",
+                "{} subtitles → {} context blocks",
+                quote.target_cue_count,
+                quote.request_count
+            ),
+            1,
+        );
+    }
+    summary_list = summary_list
         .item(text("反映方針", "Apply policy"), apply_label, 1)
         .item(
             text("見積もりの有効期限", "Estimate expires"),
@@ -1630,8 +1920,9 @@ pub(super) fn quote_content(quote: &AiQuote, cx: &gpui_kit::App) -> gpui_kit::Di
                 quote.maximum_request_count
             ),
             1,
-        )
-        .item(
+        );
+    if quote.send_duration_ms > 0 || quote.kind == "transcribe" {
+        details_list = details_list.item(
             text("送信音声", "Audio"),
             format!(
                 "{} ms（{}: {} ms）",
@@ -1640,7 +1931,9 @@ pub(super) fn quote_content(quote: &AiQuote, cx: &gpui_kit::App) -> gpui_kit::Di
                 quote.maximum_send_duration_ms
             ),
             1,
-        )
+        );
+    }
+    details_list = details_list
         .item(
             text("出力トークン", "Output tokens"),
             format!(
@@ -1711,7 +2004,7 @@ pub(super) fn quote_content(quote: &AiQuote, cx: &gpui_kit::App) -> gpui_kit::Di
             .small(),
         );
     }
-    content.child(QuoteDetails {
+    content.child(DisclosureBox {
         id: format!("quote-details-{}", quote.id).into(),
         label: text("料金・送信の詳細", "Cost and request details"),
         content: details,
