@@ -1,6 +1,6 @@
 # Development container
 
-The optional Ubuntu 24.04 environment supports shared Rust and GPUI compilation with conservative defaults compatible with both Docker and `wslc`. It installs the Rust toolchain from `rust-toolchain.toml`, `cargo-nextest` and `cargo-deny`, and builds `ffmpeg`/`ffprobe` from the pinned source in `native/build/sources.json`. Windows libmpv rendering, DPAPI, native input, and NSIS packaging require Windows.
+The optional Ubuntu 24.04 environment supports shared Rust and GPUI compilation with conservative defaults compatible with both Docker and `wslc`. It installs the Rust toolchain from `rust-toolchain.toml`, `cargo-nextest` from `.config/nextest.toml` and `cargo-deny`, and builds `ffmpeg`/`ffprobe` from the pinned source in `native/build/sources.json` (whose `ffmpeg-export` stage is also reused by Linux CI). Windows libmpv rendering, DPAPI, native input, and NSIS packaging require Windows.
 
 ## Open the workspace
 

@@ -45,6 +45,9 @@ RUN cd /tmp/ffmpeg-src \
     && make install \
     && rm -rf /tmp/ffmpeg-src /tmp/ffmpeg.tar.gz /tmp/workspace
 
+FROM scratch AS ffmpeg-export
+COPY --from=ffmpeg-build /usr/local/ffmpeg/bin/ffmpeg /usr/local/ffmpeg/bin/ffprobe /
+
 FROM ubuntu:24.04
 
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
@@ -75,13 +78,16 @@ ENV LANG="C.UTF-8" \
     PATH="/usr/local/cargo/bin:${PATH}"
 
 COPY rust-toolchain.toml /tmp/surtitle-rust-toolchain.toml
+COPY .config/nextest.toml /tmp/surtitle-nextest.toml
 RUN export CARGO_HOME=/usr/local/cargo \
+    && RUST_TOOLCHAIN="$(python3 -c 'import tomllib; print(tomllib.load(open("/tmp/surtitle-rust-toolchain.toml", "rb"))["toolchain"]["channel"])')" \
+    && NEXTEST_VERSION="$(python3 -c 'import tomllib; print(tomllib.load(open("/tmp/surtitle-nextest.toml", "rb"))["nextest-version"]["required"])')" \
     && curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --no-modify-path --profile minimal \
-    --default-toolchain "$(python3 -c 'import tomllib; print(tomllib.load(open("/tmp/surtitle-rust-toolchain.toml", "rb"))["toolchain"]["channel"])')" \
+    --default-toolchain "${RUST_TOOLCHAIN}" \
     && rustup component add rustfmt clippy \
     && cargo install cargo-deny --version 0.20.2 --locked \
-    && cargo install cargo-nextest --version 0.9.148 --locked \
-    && rm -rf /usr/local/cargo/registry /usr/local/cargo/git /tmp/surtitle-rust-toolchain.toml \
+    && cargo install cargo-nextest --version "${NEXTEST_VERSION}" --locked \
+    && rm -rf /usr/local/cargo/registry /usr/local/cargo/git /tmp/surtitle-rust-toolchain.toml /tmp/surtitle-nextest.toml \
     && chown -R root:root /usr/local/rustup /usr/local/cargo \
     && chmod -R a+rX,go-w /usr/local/rustup /usr/local/cargo
 
