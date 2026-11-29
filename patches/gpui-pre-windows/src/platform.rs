@@ -1121,12 +1121,11 @@ impl Platform for WindowsPlatform {
                 return Err(err.into());
             }
 
-            if credentials.is_null() {
+            // SAFETY: `CredReadW` succeeded, so this is either null or points to a valid `CREDENTIALW` until `CredFree` below.
+            let Some(credential) = (unsafe { credentials.as_ref() }) else {
                 return Ok(None);
-            }
-
-            // SAFETY: `CredReadW` succeeded, so this points to a valid `CREDENTIALW` until `CredFree` below.
-            let result = unsafe { username_and_password(&*credentials) };
+            };
+            let result = unsafe { username_and_password(credential) };
             unsafe { CredFree(credentials as *const _ as _) };
             result.map(Some)
         })
@@ -2002,8 +2001,12 @@ mod tests {
 
         let mut credentials: *mut CREDENTIALW = std::ptr::null_mut();
         unsafe { CredReadW(target_name, CRED_TYPE_GENERIC, None, &mut credentials) }.unwrap();
-        let result = unsafe { username_and_password(&*credentials) };
-        unsafe { CredFree(credentials as *const _ as _) };
+        let result = unsafe { credentials.as_ref() }
+            .ok_or_else(|| anyhow::anyhow!("CredReadW returned null credential"))
+            .and_then(|credential| unsafe { username_and_password(credential) });
+        if !credentials.is_null() {
+            unsafe { CredFree(credentials as *const _ as _) };
+        }
         unsafe { CredDeleteW(target_name, CRED_TYPE_GENERIC, None) }.unwrap();
         result.unwrap()
     }

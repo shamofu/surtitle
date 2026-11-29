@@ -66,14 +66,14 @@ jobs:
           print(f"rust={rust}")
           print(f"nextest={nextest}")
           PY
-      - uses: dtolnay/rust-toolchain@master
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
           toolchain: ${{ steps.tools.outputs.rust }}
           components: rustfmt, clippy
-      - uses: taiki-e/install-action@v2.87.28
+      - uses: taiki-e/install-action@1168f6810a3cb30a3514bf5756a3b7f0422c6df8 # v2.87.28
         with:
           tool: cargo-nextest@${{ steps.tools.outputs.nextest }},cargo-deny@0.20.2
-      - uses: Swatinem/rust-cache@v2.9.2
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           key: ubuntu-24.04-debug
           workspaces: . -> work/target
@@ -159,10 +159,10 @@ jobs:
           key: ${{ steps.ffmpeg.outputs.key }}
       - name: Set up Docker Buildx for pinned test FFmpeg
         if: steps.ffmpeg-cache.outputs.cache-hit != 'true'
-        uses: docker/setup-buildx-action@v4.3.0
+        uses: docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e # v4.3.0
       - name: Build pinned test FFmpeg
         if: steps.ffmpeg-cache.outputs.cache-hit != 'true'
-        uses: docker/build-push-action@v7.3.0
+        uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7.3.0
         with:
           context: .
           file: .devcontainer/Dockerfile
@@ -212,18 +212,18 @@ jobs:
           if (-not $nextestMatch.Success) { throw 'Missing nextest-version.required in .config/nextest.toml.' }
           "rust=$($rustMatch.Groups[1].Value)" | Out-File -LiteralPath $env:GITHUB_OUTPUT -Append -Encoding utf8
           "nextest=$($nextestMatch.Groups[1].Value)" | Out-File -LiteralPath $env:GITHUB_OUTPUT -Append -Encoding utf8
-      - uses: dtolnay/rust-toolchain@master
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
           toolchain: ${{ steps.tools.outputs.rust }}
           components: rustfmt, clippy
-      - uses: taiki-e/install-action@v2.87.28
+      - uses: taiki-e/install-action@1168f6810a3cb30a3514bf5756a3b7f0422c6df8 # v2.87.28
         with:
           tool: cargo-nextest@${{ steps.tools.outputs.nextest }}
       - uses: actions/download-artifact@v8.0.1
         with:
           name: native-build-${{ github.sha }}
           path: work/native-ci-artifact/
-      - uses: Swatinem/rust-cache@v2.9.2
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           key: windows-2025-debug
           workspaces: . -> work/target
@@ -321,17 +321,17 @@ jobs:
           $match = [regex]::Match($toml, '(?m)^channel\s*=\s*"([^"]+)"')
           if (-not $match.Success) { throw 'Missing toolchain.channel in rust-toolchain.toml.' }
           "version=$($match.Groups[1].Value)" | Out-File -LiteralPath $env:GITHUB_OUTPUT -Append -Encoding utf8
-      - uses: dtolnay/rust-toolchain@master
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
           toolchain: ${{ steps.rust.outputs.version }}
-      - uses: taiki-e/install-action@v2.87.28
+      - uses: taiki-e/install-action@1168f6810a3cb30a3514bf5756a3b7f0422c6df8 # v2.87.28
         with:
           tool: cargo-about@0.9.2
       - uses: actions/download-artifact@v8.0.1
         with:
           name: native-build-${{ github.sha }}
           path: work/native-ci-artifact/
-      - uses: Swatinem/rust-cache@v2.9.2
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           key: windows-2025-release-v2
           workspaces: . -> work/target

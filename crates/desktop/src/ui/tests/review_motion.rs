@@ -471,8 +471,9 @@ fn review_undo_wipes_in_reverse_across_completion_and_mid_session(cx: &mut TestA
         window.render_frame(app);
         let masks = review_surface_masks(window, app);
         assert_eq!(masks.len(), 1, "undo from review-complete reveals incoming card: {masks:?}");
-        let full_left = f32::from(window.find("review-progress").bounds().left());
-        let full_right = f32::from(window.find("review-progress").bounds().right());
+        let progress = window.find("review-progress").bounds();
+        let full_left = f32::from(progress.origin.x);
+        let full_right = f32::from(progress.origin.x + progress.size.width);
         assert!(
             masks[0].0 > full_left + 10. && (masks[0].1 - full_right).abs() < 1.1,
             "reverse wipe from review-complete must enter from the right edge: {masks:?} inside [{full_left}, {full_right}]"

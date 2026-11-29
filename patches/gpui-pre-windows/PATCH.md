@@ -49,6 +49,10 @@ second monitor, physical input, or scaling change. Run on Windows with:
 
 `cargo test -p gpui-pre-windows --lib startup_display_change_is_deferred_and_pending_notifications_respect_close --locked`
 
+## Null-safe credential pointer access
+
+`read_credentials` and `tests::round_trip_credential` in `src/platform.rs` convert the `CredReadW` output pointer via `credentials.as_ref()` instead of raw `&*credentials` dereferencing, adding a null check in the test helper and freeing only non-null pointers. Remove this change when upstream adopts null-safe `as_ref()` access in both call sites.
+
 Sources:
 - [Pinned GPUI backend](https://github.com/zed-industries/zed/blob/f816e1f9263e3a8ef63c4baaa02e1441ce1c6038/crates/gpui_windows/src/events.rs)
 - [Microsoft destruction notification](https://learn.microsoft.com/en-us/windows/win32/api/uiautomationcoreapi/nf-uiautomationcoreapi-uiareturnrawelementprovider#remarks)
