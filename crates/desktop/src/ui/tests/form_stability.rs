@@ -181,27 +181,30 @@ fn source_save_completion_keeps_action_bounds(cx: &mut TestAppContext) {
             let before_close = bounds(cx, dialog, "close-source");
             let before_save = bounds(cx, dialog, "save-source");
             let before_viewport = bounds(cx, dialog, "source-editor-scroll");
+            let lock =
+                rusqlite::Connection::open(harness.root.path().join("learning.sqlite")).unwrap();
+            lock.execute_batch("BEGIN IMMEDIATE").unwrap();
             cx.update_window(dialog, |_, window, app| window.click("save-source", app))
                 .unwrap();
-            harness.wait_window(cx, dialog, "source saved", |window| {
-                window.find("close-source").label()
-                    == Some(if language == "ja" {
-                        "閉じる"
-                    } else {
-                        "Close"
-                    })
+            harness.wait_window(cx, dialog, "source save in flight", |window| {
+                window.find("save-source").disabled() == Some(true)
+                    && window.find("close-source").disabled() == Some(true)
             });
             assert_eq!(
                 before_close,
                 bounds(cx, dialog, "close-source"),
-                "save completion moved close: {language}, {width}"
+                "save in flight moved close: {language}, {width}"
             );
             assert_eq!(before_save, bounds(cx, dialog, "save-source"));
             assert_eq!(
                 before_viewport,
                 bounds(cx, dialog, "source-editor-scroll"),
-                "save status resized editor viewport: {language}, {width}"
+                "save in flight resized editor viewport: {language}, {width}"
             );
+            lock.execute_batch("ROLLBACK").unwrap();
+            harness.wait(cx, "clean source save closes dialog", |_, app| {
+                app.windows().len() == 1
+            });
             harness.close(cx);
         }
     }

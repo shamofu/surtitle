@@ -494,3 +494,219 @@ fn retained_visual_page_cannot_receive_input_or_accessibility_focus(cx: &mut Tes
         "reactivated retained view has fresh handlers"
     );
 }
+
+#[gpui_kit::test]
+fn nav_indicator_collapses_at_last_tab_when_entering_study(cx: &mut TestAppContext) {
+    let harness = Harness::open(cx);
+    cx.update(|app| app.set_reduce_motion(false));
+    harness.route(cx, "settings");
+    cx.executor().advance_clock(Duration::from_millis(500));
+    let settings_bounds = cx
+        .update_window(harness.window, |_, window, app| {
+            window.render_frame(app);
+            window.find("main-selection-indicator").bounds()
+        })
+        .unwrap();
+    harness.update(cx, |root, window, cx| {
+        root.navigate(Route::Study("ui-media".into()), window, cx);
+    });
+    cx.executor().advance_clock(Duration::from_millis(120));
+    cx.update_window(harness.window, |_, window, app| {
+        window.render_frame(app);
+        let shrinking = window.find("main-selection-indicator").bounds();
+        assert!(
+            shrinking.size.width > px(0.) && shrinking.size.width < settings_bounds.size.width,
+            "indicator should collapse smoothly: {shrinking:?} vs {settings_bounds:?}"
+        );
+        assert!(
+            (f32::from(shrinking.center().x) - f32::from(settings_bounds.center().x)).abs() < 1.0,
+            "indicator must stay centered on last_nav_index rather than snapping toward 0: {shrinking:?} vs {settings_bounds:?}"
+        );
+    })
+    .unwrap();
+    cx.executor().advance_clock(Duration::from_millis(300));
+    cx.update_window(harness.window, |_, window, app| {
+        window.render_frame(app);
+        assert!(window.try_find("main-selection-indicator").is_none());
+    })
+    .unwrap();
+    harness.close(cx);
+}
+
+#[gpui_kit::test]
+fn fullscreen_non_study_navigate_and_escape_request_exit(cx: &mut TestAppContext) {
+    use gpui_kit::{InputEvent as _, KeyDownEvent, Keystroke};
+    use std::sync::{Arc, Mutex};
+
+    let harness = Harness::open(cx);
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let recorded = requests.clone();
+    let events = harness.host.clone();
+    let host = DesktopHost::new(
+        harness.host.runtime().clone(),
+        |task| {
+            task();
+            Ok(())
+        },
+        move |action| {
+            if let crate::runtime::WindowAction::SetFullscreen(value) = action {
+                recorded.lock().unwrap().push(value);
+            }
+            Ok(())
+        },
+        move |event| events.emit(event),
+    );
+    harness.update(cx, |root, window, cx| {
+        root.session
+            .update(cx, |session, _| session.backend.host = host);
+        root.navigate(Route::Study("ui-media".into()), window, cx);
+    });
+    cx.update_window(harness.window, |_, window, app| {
+        window.toggle_fullscreen();
+        window.render_frame(app);
+        assert!(window.is_fullscreen());
+    })
+    .unwrap();
+    harness.update(cx, |root, window, cx| {
+        root.navigate(Route::Library, window, cx);
+    });
+    harness.drain_callbacks(cx);
+    assert_eq!(*requests.lock().unwrap(), vec![Some(false)]);
+    requests.lock().unwrap().clear();
+
+    cx.update_window(harness.window, |_, window, app| {
+        window.render_frame(app);
+        window.dispatch_event(
+            KeyDownEvent {
+                keystroke: Keystroke::parse_with_os("escape", app.platform_info().os).unwrap(),
+                is_held: false,
+                prefer_character_input: true,
+            }
+            .to_platform_input(),
+            app,
+        );
+    })
+    .unwrap();
+    harness.drain_callbacks(cx);
+    assert!(requests.lock().unwrap().is_empty());
+
+    cx.update_window(harness.window, |_, window, app| {
+        window.press("escape", app);
+    })
+    .unwrap();
+    harness.drain_callbacks(cx);
+    assert_eq!(*requests.lock().unwrap(), vec![Some(false)]);
+    harness.close(cx);
+}
+
+#[gpui_kit::test]
+fn review_return_route_and_top_nav_clears_review_scope(cx: &mut TestAppContext) {
+    let harness = Harness::open(cx);
+    harness.route(cx, "cards");
+    harness.update(cx, |root, _, cx| {
+        root.session.update(cx, |session, cx| {
+            session.start_review(Some("xx".into()), Some("missing-media".into()), cx);
+        });
+    });
+    harness.drain_callbacks(cx);
+    cx.update_window(harness.window, |_, window, app| {
+        window.render_frame(app);
+        assert!(window.try_find("review-complete").is_some());
+        assert!(window.try_find("review-prompt").is_none());
+    })
+    .unwrap();
+    harness.update(cx, |root, _, cx| {
+        assert_eq!(root.route, Route::Review);
+        assert_eq!(
+            root.session.read(cx).review_return_route,
+            Some(Route::Cards)
+        );
+    });
+    harness.route(cx, "library");
+    cx.update_window(harness.window, |_, window, app| {
+        window.click("review", app);
+    })
+    .unwrap();
+    harness.drain_callbacks(cx);
+    cx.update_window(harness.window, |_, window, app| {
+        window.render_frame(app);
+        assert!(window.try_find("review-prompt").is_some());
+    })
+    .unwrap();
+    harness.update(cx, |root, _, cx| {
+        assert_eq!(root.route, Route::Review);
+        assert_eq!(
+            root.session.read(cx).review_return_route,
+            Some(Route::Library)
+        );
+    });
+    harness.close(cx);
+}
+
+#[gpui_kit::test]
+fn session_navigation_helpers_route_and_record_targets(cx: &mut TestAppContext) {
+    let harness = Harness::open(cx);
+    let target = super::super::session::StudyTarget {
+        media_id: "ui-media".into(),
+        cue_id: Some("cue-1".into()),
+        position_ms: Some(250),
+    };
+    harness.update(cx, |root, _, cx| {
+        root.session.update(cx, |session, cx| {
+            session.open_study_at(target.clone(), cx);
+        });
+        assert_eq!(root.session.read(cx).pending_study_target, Some(target));
+    });
+    harness.drain_callbacks(cx);
+    harness.update(cx, |root, _, cx| {
+        assert_eq!(root.route, Route::Study("ui-media".into()));
+        assert!(root.session.read(cx).pending_study_target.is_none());
+        root.session.update(cx, |session, cx| {
+            session.open_settings("ai", cx);
+        });
+    });
+    harness.drain_callbacks(cx);
+    harness.update(cx, |root, _, _| {
+        assert_eq!(root.route, Route::Settings);
+    });
+    harness.close(cx);
+}
+
+#[gpui_kit::test]
+fn settings_nav_indicator_glides_and_settles_on_reduce_motion(cx: &mut TestAppContext) {
+    let harness = Harness::open(cx);
+    harness.route(cx, "settings");
+    cx.update(|app| app.set_reduce_motion(false));
+    let (start_indicator, data_tab) = cx
+        .update_window(harness.window, |_, window, app| {
+            window.render_frame(app);
+            let indicator = window.find("settings-nav-indicator").bounds();
+            let learning = window.find("settings-tab-learning").bounds();
+            let data = window.find("settings-tab-data").bounds();
+            assert!(
+                indicator.top() >= learning.top() && indicator.bottom() <= learning.bottom(),
+                "indicator starts aligned with Learning category: {indicator:?} vs {learning:?}"
+            );
+            window.click("settings-tab-data", app);
+            (indicator, data)
+        })
+        .unwrap();
+    cx.executor().advance_clock(Duration::from_millis(60));
+    cx.update_window(harness.window, |_, window, app| {
+        window.render_frame(app);
+        let mid = window.find("settings-nav-indicator").bounds();
+        assert!(
+            mid.top() > start_indicator.top() && mid.bottom() <= data_tab.bottom() + px(4.),
+            "settings nav indicator glides downward with spring motion: {mid:?} between {start_indicator:?} and {data_tab:?}"
+        );
+        app.set_reduce_motion(true);
+        window.render_frame(app);
+        let settled = window.find("settings-nav-indicator").bounds();
+        assert!(
+            settled.top() >= data_tab.top() && settled.bottom() <= data_tab.bottom(),
+            "reduce_motion settles settings nav indicator immediately: {settled:?} vs {data_tab:?}"
+        );
+    })
+    .unwrap();
+    harness.close(cx);
+}

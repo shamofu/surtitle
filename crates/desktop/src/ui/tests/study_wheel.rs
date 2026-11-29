@@ -21,22 +21,21 @@ fn study_translation_and_search_keep_transcript_and_actions_in_place(cx: &mut Te
     cx.update_window(harness.window, |_, window, app| {
         window.render_frame(app);
         let transcript = window.find("cue-scroll-ui-cue").bounds();
-        let translation = window.find("transcript-translation").bounds();
         let caption_translation = window.find("caption-translation").bounds();
         let following = window.find("follow-subtitles").bounds();
-        window.click("transcript-translation", app);
-        assert_eq!(window.find("transcript-translation").bounds(), translation);
+        window.click("caption-translation", app);
         assert_eq!(
             window.find("caption-translation").bounds(),
             caption_translation
         );
+        assert!(window.try_find("reset-subtitle-filters").is_none());
         window.click("subtitle-search", app);
         window.input("safe", app);
         assert_eq!(window.find("follow-subtitles").bounds(), following);
         assert_eq!(window.find("cue-scroll-ui-cue").bounds(), transcript);
-        assert_ne!(window.find("reset-subtitle-filters").disabled(), Some(true));
+        assert!(window.find("reset-subtitle-filters").visible());
         window.click("reset-subtitle-filters", app);
-        assert_eq!(window.find("reset-subtitle-filters").disabled(), Some(true));
+        assert!(window.try_find("reset-subtitle-filters").is_none());
         assert_eq!(window.find("cue-scroll-ui-cue").bounds(), transcript);
     })
     .unwrap();
@@ -221,7 +220,7 @@ mod applied {
             .update_window(harness.window, |_, window, app| {
                 window.render_frame(app);
                 let bounds = window.find("player-viewport").bounds();
-                window.click("toggle-transcript", app);
+                window.click("study-rail-transcript", app);
                 bounds
             })
             .unwrap();

@@ -212,23 +212,36 @@ impl SettingsView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let disabled = self.frozen(cx) || self.pending.contains(&format!("price:{purpose}"));
-        row()
-            .flex_wrap()
-            .children(choices.into_iter().map(|(value, label)| {
-                let provider = provider.to_owned();
-                let purpose = purpose.to_owned();
-                let key = key.to_owned();
-                button(gpui_kit::SharedString::from(format!(
-                    "model-choice-{provider}-{purpose}-{key}-{value}"
-                )))
-                .label(label)
-                .selected(current == value)
-                .disabled(disabled)
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.model_change(&provider, &purpose, &key, value, cx)
-                }))
-            }))
-            .into_any_element()
+        let selected_index = choices.iter().position(|(value, _)| *value == current);
+        let values: Vec<&'static str> = choices.iter().map(|(value, _)| *value).collect();
+        let options: Vec<SegmentedOption> = choices
+            .into_iter()
+            .map(|(value, label)| {
+                SegmentedOption::new(
+                    format!("model-choice-{provider}-{purpose}-{key}-{value}"),
+                    label,
+                )
+            })
+            .collect();
+        let provider_owned = provider.to_owned();
+        let purpose_owned = purpose.to_owned();
+        let key_owned = key.to_owned();
+        let owner = cx.entity().downgrade();
+        SegmentedControl::new(gpui_kit::SharedString::from(format!(
+            "model-choice-{provider}-{purpose}-{key}"
+        )))
+        .self_start()
+        .options(options)
+        .selected_index(selected_index)
+        .disabled(disabled)
+        .on_select(move |ix, _, cx| {
+            if let Some(&value) = values.get(ix) {
+                let _ = owner.update(cx, |this, cx| {
+                    this.model_change(&provider_owned, &purpose_owned, &key_owned, value, cx);
+                });
+            }
+        })
+        .into_any_element()
     }
     fn model_input(
         &mut self,
@@ -292,7 +305,7 @@ impl SettingsView {
         let frozen = self.frozen(cx);
         let credential_busy = self.pending.contains("credential");
         let snapshot = self.session.read(cx).snapshot.clone();
-        let mut panel=column().gap_5().child(self.choices("activeProvider",self.t("新しい依頼に使うAIサービス","AI provider for new requests",cx),vec![("vertex","Vertex AI".into()),("openai","OpenAI".into())],cx))
+        let mut panel=column().gap_5().child(self.segmented_choices("activeProvider",self.t("新しい依頼に使うAIサービス","AI provider for new requests",cx),vec![("vertex","Vertex AI".into()),("openai","OpenAI".into())],cx))
             .child(muted(self.t("設定と予算はサービスごとに保持します。実行中の依頼は元のサービスで続けます。","Each provider keeps its settings and budget. Existing jobs continue with their original provider.",cx)));
         if provider == "openai" {
             let configured = snapshot
@@ -315,8 +328,8 @@ impl SettingsView {
                         (
                             self.t("OpenAI APIキー", "OpenAI API key", cx),
                             Some(self.t(
-                                "このデバイスで保護して保存します。保存後にキーは表示されません。",
-                                "Stored securely on this device. The saved key is never displayed.",
+                                "入力中は自動保存されません。「APIキーを保存」を押すとこのデバイスで保護して保存します。保存後にキーは表示されません。",
+                                "Not autosaved while typing. Click \"Save API key\" to store it securely on this device; the saved key is never displayed.",
                                 cx,
                             )),
                         ),
@@ -387,6 +400,7 @@ impl SettingsView {
                     ))
                     .child(
                         button("vertex-credential-import")
+                            .self_start()
                             .label(self.t(
                                 "サービスアカウントJSONを読み込む",
                                 "Import service-account JSON",
@@ -407,6 +421,7 @@ impl SettingsView {
             .when(provider == "vertex", |view| {
                 view.child(
                     button("vertex-recommended-models")
+                        .self_start()
                         .label(self.t(
                             "おすすめのGemini 4構成を設定",
                             "Set up recommended Gemini 4 combination",
@@ -428,26 +443,33 @@ impl SettingsView {
                         })),
                 )
             })
-            .child(
-                row().flex_wrap().children(
-                    [
-                        ("transcription", "文字起こし", "Transcription"),
-                        ("translation", "翻訳", "Translation"),
-                        ("explanation", "解説", "Explanation"),
-                        ("vocabulary", "表現の抽出", "Vocabulary"),
-                    ]
-                    .into_iter()
-                    .map(|(id, ja, en)| {
-                        button(id)
-                            .label(self.t(ja, en, cx))
-                            .selected(id == purpose)
-                            .on_click(cx.listener(move |this, _, _, cx| {
+            .child({
+                let purposes = [
+                    ("transcription", "文字起こし", "Transcription"),
+                    ("translation", "翻訳", "Translation"),
+                    ("explanation", "解説", "Explanation"),
+                    ("vocabulary", "表現の抽出", "Vocabulary"),
+                ];
+                let selected_purpose = purposes.iter().position(|(id, _, _)| *id == purpose);
+                let owner = cx.entity().downgrade();
+                SegmentedControl::new("settings-model-purpose")
+                    .self_start()
+                    .options(
+                        purposes
+                            .iter()
+                            .map(|(id, ja, en)| SegmentedOption::new(*id, self.t(ja, en, cx))),
+                    )
+                    .selected_index(selected_purpose)
+                    .accessibility_label(self.t("用途ごとのモデル", "Models by task", cx))
+                    .on_select(move |ix, _, cx| {
+                        if let Some((id, _, _)) = purposes.get(ix) {
+                            let _ = owner.update(cx, |this, cx| {
                                 this.model_purpose = id;
                                 cx.notify();
-                            }))
-                    }),
-                ),
-            )
+                            });
+                        }
+                    })
+            })
             .when(provider == "vertex", |view| {
                 let presets = [
                     "gemini-4-hydrogen",
@@ -473,6 +495,7 @@ impl SettingsView {
             })
             .child(
                 button("model-discovery")
+                    .self_start()
                     .label(self.t("サービスからモデル候補を取得", "Fetch model candidates", cx))
                     .disabled(frozen || self.pending.contains("models"))
                     .loading(self.pending.contains("models"))
@@ -501,23 +524,46 @@ impl SettingsView {
                         || candidate.display_name.to_lowercase().contains(&query)
                 })
                 .collect();
-            let mut choices = column().gap_1();
-            for (index, candidate) in found.iter().take(12).enumerate() {
-                let candidate_id = candidate.id.clone();
-                let p = provider.to_owned();
-                choices = choices.child(
-                    button(("model-candidate", index))
-                        .label(candidate.id.clone())
-                        .tooltip(format!(
-                            "{} {}",
-                            candidate.display_name,
-                            candidate.launch_stage.as_deref().unwrap_or("")
-                        ))
-                        .disabled(frozen)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.model_change(&p, purpose, "modelId", &candidate_id, cx)
-                        })),
-                );
+            let mut choices = column().gap_1().child(
+                row()
+                    .justify_between()
+                    .child(muted(self.t("モデル候補", "Model candidates", cx)))
+                    .child(
+                        compact_button("model-discovery-dismiss")
+                            .ghost()
+                            .label(self.t("候補を閉じる", "Dismiss candidates", cx))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.catalogue.clear();
+                                this.catalogue_identity.clear();
+                                cx.notify();
+                            })),
+                    ),
+            );
+            if !found.is_empty() {
+                choices = choices.child(row().flex_wrap().gap_2().children(
+                    found.iter().take(12).enumerate().map(|(index, candidate)| {
+                        let candidate_id = candidate.id.clone();
+                        let p = provider.to_owned();
+                        compact_button(("model-candidate", index))
+                            .label(candidate.id.clone())
+                            .tooltip(format!(
+                                "{} {}",
+                                candidate.display_name,
+                                candidate.launch_stage.as_deref().unwrap_or("")
+                            ))
+                            .disabled(frozen)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.model_change(&p, purpose, "modelId", &candidate_id, cx)
+                            }))
+                    }),
+                ));
+            }
+            if found.is_empty() {
+                choices = choices.child(muted(self.t(
+                    "一致する候補がありません。",
+                    "No matching candidates.",
+                    cx,
+                )));
             }
             if found.len() > 12 {
                 choices = choices.child(muted(self.t(
@@ -552,7 +598,7 @@ impl SettingsView {
         if !audio {
             let p = provider.to_owned();
             model_section=model_section.child(self.model_input((provider,purpose),"maxOutputTokens",self.t("1要求の出力トークン上限","Maximum output tokens per request",cx),Some(self.t("小さすぎると回答が途中で切れます。大きい値は最大費用の見積もりを増やします。","A small limit can truncate an answer. A large limit increases the maximum cost estimate.",cx)),window,cx))
-                .child(button("model-standard-tokens").label(format!("{} ({})",self.t("標準に戻す","Use standard limit",cx),forms::recommended_tokens(purpose))).disabled(frozen)
+                .child(button("model-standard-tokens").self_start().label(format!("{} ({})",self.t("標準に戻す","Use standard limit",cx),forms::recommended_tokens(purpose))).disabled(frozen)
                     .on_click(cx.listener(move|this,_,_,cx|this.model_change(&p,purpose,"standardTokens","",cx))));
         }
         if provider == "vertex" {
@@ -678,8 +724,13 @@ impl SettingsView {
                 })),
         );
         model_section=model_section.child(prices).child(muted(if let Some(price)=&model.price{
-            if audio {format!("{}: ${:.6} / min",self.t("設定済み","Configured",cx),price.audio_microusd_per_minute.unwrap_or(0) as f64/1_000_000.)}
-            else {format!("{}: ${:.6} / ${:.6} (1M tokens)",price.source,price.input_microusd_per_million as f64/1_000_000.,price.output_microusd_per_million as f64/1_000_000.)}
+            let source = if price.source == "user" {
+                self.t("ユーザー指定", "User-defined", cx)
+            } else {
+                self.t("公式プリセット", "Official preset", cx)
+            };
+            if audio {format!("{source}: ${:.6} / min",price.audio_microusd_per_minute.unwrap_or(0) as f64/1_000_000.)}
+            else {format!("{source}: ${:.6} / ${:.6} (1M tokens)",price.input_microusd_per_million as f64/1_000_000.,price.output_microusd_per_million as f64/1_000_000.)}
         }else{self.t("料金未設定です。送信範囲を承認して利用できますが、金額上限は算定できません。","Pricing is unset. You can approve a request scope, but a dollar limit cannot be calculated.",cx)}));
         if provider == "openai" {
             model_section=model_section.child(muted(self.t("OpenAI APIから料金は取得できません。公式料金を確認して入力してください。","The OpenAI API does not provide pricing. Check official prices and enter rates manually.",cx)));
@@ -692,6 +743,7 @@ impl SettingsView {
             .child(self.budget_panel(window, cx))
             .child(
                 button("settings-paused-jobs")
+                    .self_start()
                     .label(self.t("保留中の依頼を確認", "Review pending requests", cx))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.session

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::*;
-use gpui_kit::component::{Icon, popover::Popover};
+use gpui_kit::component::{popover::Popover, switch::Switch};
 use gpui_kit::{WeakEntity, size};
 use std::{future::Future, pin::Pin};
 
@@ -354,6 +354,9 @@ impl StudyView {
             .target
             .unwrap_or(self.session.read(cx).player.volume);
         let target = (current + step * 5.).clamp(0., 100.);
+        if target > 0. {
+            self.last_nonzero_volume = target;
+        }
         self.volume
             .update(cx, |volume, cx| volume.set_value(target as f32, window, cx));
         self.control("volume", Some(target), cx);
@@ -375,6 +378,8 @@ impl StudyView {
             t("一時停止", "Pause")
         };
         let shown_position = self.seek_target.unwrap_or(player.position_ms);
+        let current_volume = self.volume_control.target.unwrap_or(player.volume);
+        let muted_volume = current_volume <= 0.5;
         let time_width = timestamp(player.duration_ms.max(shown_position));
         let time_reservation = format!("{time_width} / {time_width}");
         column()
@@ -413,7 +418,8 @@ impl StudyView {
                                     .label(t("5秒", "5s"))
                                     .tooltip(t("5 秒戻る (←)", "Back 5 seconds (Left)"))
                                     .disabled(disabled)
-                                    .on_click(cx.listener(|this, _, _, cx| {
+                                    .on_click(cx.listener(|this, event, window, cx| {
+                                        this.restore_surface_focus_on_mouse(event, window, cx);
                                         let position = this
                                             .session
                                             .read(cx)
@@ -442,7 +448,8 @@ impl StudyView {
                                     })
                                     .accessibility_id("play-toggle")
                                     .disabled(disabled)
-                                    .on_click(cx.listener(|this, _, _, cx| {
+                                    .on_click(cx.listener(|this, event, window, cx| {
+                                        this.restore_surface_focus_on_mouse(event, window, cx);
                                         this.control("toggle-pause", None, cx)
                                     })),
                             )
@@ -453,7 +460,8 @@ impl StudyView {
                                     .label(t("5秒", "5s"))
                                     .tooltip(t("5 秒進む (→)", "Forward 5 seconds (Right)"))
                                     .disabled(disabled)
-                                    .on_click(cx.listener(|this, _, _, cx| {
+                                    .on_click(cx.listener(|this, event, window, cx| {
+                                        this.restore_surface_focus_on_mouse(event, window, cx);
                                         let position = this
                                             .session
                                             .read(cx)
@@ -493,9 +501,44 @@ impl StudyView {
                                         this.scroll_volume(event, window, cx)
                                     }))
                                     .child(
-                                        Icon::new(IconName::Volume2)
-                                            .size(px(16.))
-                                            .text_color(cx.theme().muted_foreground),
+                                        icon_button(
+                                            "volume-mute",
+                                            if muted_volume {
+                                                IconName::VolumeX
+                                            } else {
+                                                IconName::Volume2
+                                            },
+                                            if muted_volume {
+                                                t("ミュート解除", "Unmute")
+                                            } else {
+                                                t("ミュート", "Mute")
+                                            },
+                                        )
+                                        .w(px(28.))
+                                        .h(px(28.))
+                                        .disabled(disabled)
+                                        .on_click(
+                                            cx.listener(|this, event, window, cx| {
+                                                this.restore_surface_focus_on_mouse(
+                                                    event, window, cx,
+                                                );
+                                                let current = this
+                                                    .volume_control
+                                                    .target
+                                                    .unwrap_or(this.session.read(cx).player.volume);
+                                                let target = if current <= 0.5 {
+                                                    this.last_nonzero_volume.clamp(5., 100.)
+                                                } else {
+                                                    this.last_nonzero_volume = current;
+                                                    0.
+                                                };
+                                                this.volume.update(cx, |volume, cx| {
+                                                    volume.set_value(target as f32, window, cx)
+                                                });
+                                                this.control("volume", Some(target), cx);
+                                                cx.notify();
+                                            }),
+                                        ),
                                     )
                                     .child(
                                         Slider::new(&self.volume)
@@ -512,10 +555,7 @@ impl StudyView {
                                             .text_size(px(12.))
                                             .font_features(tabular_numbers())
                                             .w(px(34.))
-                                            .child(format!(
-                                                "{:.0}%",
-                                                self.volume_control.target.unwrap_or(player.volume)
-                                            )),
+                                            .child(format!("{:.0}%", current_volume)),
                                     ),
                             )
                             .child(
@@ -550,7 +590,12 @@ impl StudyView {
                                     cx.theme().muted_foreground
                                 })
                                 .disabled(disabled)
-                                .on_click(cx.listener(|this, _, _, cx| this.loop_selection(cx))),
+                                .on_click(cx.listener(
+                                    |this, event, window, cx| {
+                                        this.restore_surface_focus_on_mouse(event, window, cx);
+                                        this.loop_selection(cx);
+                                    },
+                                )),
                             )
                             .child(
                                 icon_button(
@@ -567,7 +612,10 @@ impl StudyView {
                                 .accessibility_id("player-fullscreen")
                                 .disabled(disabled)
                                 .on_click(cx.listener(
-                                    |this, _, _, cx| this.control("fullscreen", None, cx),
+                                    |this, event, window, cx| {
+                                        this.restore_surface_focus_on_mouse(event, window, cx);
+                                        this.control("fullscreen", None, cx);
+                                    },
                                 )),
                             ),
                     ),
@@ -595,15 +643,21 @@ impl StudyView {
                     }
                 });
             })
-            .trigger(
+            .trigger({
+                let current_rate = self.rate.read(cx).value().end();
                 compact_button("playback-rate-trigger")
                     .ghost()
                     .icon(IconName::Gauge)
-                    .label(format!("{}×", self.rate.read(cx).value()))
+                    .accessibility_label(format!("{current_rate:.2}×"))
+                    .child(
+                        div()
+                            .font_features(tabular_numbers())
+                            .child(state_label(format!("{current_rate:.2}×"), &["3.00×"])),
+                    )
                     .tooltip(t("再生速度 ([ / ])", "Playback speed ([ / ])"))
                     .w(px(86.))
-                    .disabled(disabled),
-            )
+                    .disabled(disabled)
+            })
             .content(move |_, _, cx| {
                 let value = rate.read(cx).value().end();
                 let measured = footprint.clone();
@@ -869,44 +923,37 @@ impl Render for PlaybackSettings {
             .and_then(|view| view.fields.get("captionGapMode"))
             .map(String::as_str)
             .unwrap_or("review");
-        let current_mode = mode.to_owned();
         let mode_ready = editing.is_some_and(|view| view.ready) && !self.editors.read(cx).frozen();
         let mode_error = editing.and_then(|view| view.error.clone());
         let editor = self.editors.clone();
         let mode_key = key.clone();
-        let mode_selector = button("caption-gap-mode")
-            .w_full()
-            .icon(IconName::ChevronDown)
-            .label(if mode == "preview" {
-                t("次の字幕を予習", "Preview next caption")
-            } else {
-                t("直前の字幕を復習", "Review previous caption")
-            })
+        let mode_selector = SegmentedControl::new("caption-gap-mode")
+            .options([
+                SegmentedOption::new(
+                    "caption-gap-review",
+                    t("直前の字幕を復習", "Review previous caption"),
+                ),
+                SegmentedOption::new(
+                    "caption-gap-preview",
+                    t("次の字幕を予習", "Preview next caption"),
+                ),
+            ])
+            .selected_index(Some(usize::from(mode == "preview")))
             .disabled(!mode_ready)
-            .dropdown_menu(move |mut menu, _, _| {
-                for (value, label) in [
-                    ("review", t("直前の字幕を復習", "Review previous caption")),
-                    ("preview", t("次の字幕を予習", "Preview next caption")),
-                ] {
-                    let selected = current_mode == value;
-                    let editor = editor.clone();
-                    let key = mode_key.clone();
-                    menu = menu.item(PopupMenuItem::new(label).checked(selected).on_click(
-                        move |_, _, cx| {
-                            if let Some(key) = &key
-                                && let Some(view) = editor.read(cx).view(key)
-                            {
-                                let mut fields = view.fields.clone();
-                                fields.insert("captionGapMode".into(), value.into());
-                                editor.update(cx, |registry, cx| {
-                                    registry.change(key, fields, cx);
-                                    registry.blur(key, cx);
-                                });
-                            }
-                        },
-                    ));
+            .self_start()
+            .accessibility_label(t("字幕のない間", "Between captions"))
+            .on_select(move |ix, _, cx| {
+                let value = if ix == 1 { "preview" } else { "review" };
+                if let Some(key) = &mode_key
+                    && let Some(view) = editor.read(cx).view(key)
+                {
+                    let mut fields = view.fields.clone();
+                    fields.insert("captionGapMode".into(), value.into());
+                    editor.update(cx, |registry, cx| {
+                        registry.change(key, fields, cx);
+                        registry.blur(key, cx);
+                    });
                 }
-                menu
             });
         // A settings window for an old Study entity never displays the replacement
         // media's tracks or acquires command authority over it.
@@ -945,7 +992,7 @@ impl Render for PlaybackSettings {
             .child(column().gap_2().child(div().text_size(px(14.)).child(t("字幕のない間","Between captions"))).child(mode_selector))
             .when_some(mode_error,|body,error|body.child(column().gap_2().p_3().bg(cx.theme().button_warning)
                 .child(div().text_color(cx.theme().button_warning_foreground).child(error))
-                .child(compact_button("retry-caption-gap").label(t("再試行","Retry")).disabled(!mode_ready)
+                .child(compact_button("retry-caption-gap").self_start().label(t("再試行","Retry")).disabled(!mode_ready)
                     .on_click(cx.listener(move|this,_,_,cx|{if let Some(key)=&key{this.editors.update(cx,|registry,cx|{registry.blur(key,cx);});}})))))
             .children([("audio",t("学習する音声","Study audio")),("sub",t("学習用の字幕ソース","Study subtitle source"))].into_iter().filter_map(|(kind,label)|{
                 let matching=tracks.iter().filter(|track|track.kind==kind).cloned().collect::<Vec<_>>();
@@ -969,7 +1016,7 @@ impl Render for PlaybackSettings {
                         }))
                     .when(kind=="sub",|body|body.child(muted(t("字幕はプレイヤーの下に表示します。埋め込み字幕はここから学習用に取り込めます。","Captions appear below the player. You can import embedded captions here for study.")))))
             }))
-            .when_some(selected_embedded,|body,stream_index|body.child(button("use-embedded-study-captions").label(t("この字幕を学習に使う","Use these captions for study")).disabled(!ready||frozen)
+            .when_some(selected_embedded,|body,stream_index|body.child(button("use-embedded-study-captions").self_start().label(t("この字幕を学習に使う","Use these captions for study")).disabled(!ready||frozen)
                 .on_click(cx.listener(move|this,_,window,cx|{
                     let Some(owner)=this.owner.upgrade()else{return;};
                     if !owner.read(cx).playback_ready(cx)||owner.read(cx).sources.read(cx).frozen(){return;}
@@ -977,14 +1024,161 @@ impl Render for PlaybackSettings {
                     let session=this.session.clone();
                     crate::desktop::dialog::close_then(window,cx,move|cx|{session.update(cx,|_,cx|cx.emit(UiEvent::ManageSubtitles{media_id,stream_index}));});
                 }))))
-            .child(button("sentence-pause").ghost().icon(if sentence_pause{IconName::SquareCheck}else{IconName::Square})
-                .role(gpui_kit::accesskit::Role::CheckBox).toggled(sentence_pause)
-                .label(t("字幕グループの終わりで一時停止","Pause at the end of a caption group")).disabled(!ready||frozen)
-                .on_click(cx.listener(move|this,_,_,cx|{let _=this.owner.update(cx,|owner,cx|owner.control("sentence-pause",Some(if sentence_pause{0.}else{1.}),cx));})))
+            .child(
+                Switch::new("sentence-pause")
+                    .self_start()
+                    .label(t(
+                        "字幕グループの終わりで一時停止",
+                        "Pause at the end of a caption group",
+                    ))
+                    .checked(sentence_pause)
+                    .disabled(!ready || frozen)
+                    .on_change(cx.listener(move |this, checked: &bool, _, cx| {
+                        let _ = this.owner.update(cx, |owner, cx| {
+                            owner.control("sentence-pause", Some(if *checked { 1. } else { 0. }), cx)
+                        });
+                    })),
+            )
             .child(muted(t("句読点や字幕の間隔を目安に、字幕の終端で止まります。選択区間の再生・リピートを優先します。","Stops at subtitle ends, using punctuation and gaps to group sentences. Selected ranges and repeat take priority.")))
-            .when_some(native_error,|body,error|body.child(div().p_3().text_color(cx.theme().danger).child(error)))
+            .child(
+                column()
+                    .id("playback-shortcuts-reference")
+                    .test_support()
+                    .pt_4()
+                    .border_t_1()
+                    .border_color(cx.theme().border)
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_size(px(14.))
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .child(t("キーボード・ホイール操作", "Keyboard and wheel shortcuts")),
+                    )
+                    .children(
+                        [
+                            (
+                                ShortcutLegend::Keys(&["space"]),
+                                t("再生 / 一時停止", "Play / Pause"),
+                            ),
+                            (
+                                ShortcutLegend::Keys(&["left", "right"]),
+                                t("5 秒戻る / 進む", "Back / forward 5 seconds"),
+                            ),
+                            (
+                                ShortcutLegend::Keys(&["p", "n", "r"]),
+                                t(
+                                    "前の字幕 / 次の字幕 / もう一度",
+                                    "Previous / next / replay subtitle",
+                                ),
+                            ),
+                            (
+                                ShortcutLegend::Keys(&["l"]),
+                                t("選択字幕を繰り返す", "Loop selected subtitles"),
+                            ),
+                            (
+                                ShortcutLegend::Keys(&["t"]),
+                                t("訳の表示を切り替え", "Toggle translation"),
+                            ),
+                            (
+                                ShortcutLegend::Keys(&["m", "s"]),
+                                t(
+                                    "意味を調べる / フレーズを保存",
+                                    "Explore meaning / save phrase",
+                                ),
+                            ),
+                            (
+                                ShortcutLegend::Keys(&["[", "]"]),
+                                t("再生速度を下げる / 上げる", "Slower / faster playback"),
+                            ),
+                            (
+                                ShortcutLegend::Keys(&["f", "escape"]),
+                                t("全画面切り替え / 解除", "Toggle / exit fullscreen"),
+                            ),
+                            (
+                                ShortcutLegend::Pointer(t("ホイール (映像)", "Wheel (video)")),
+                                t("5 秒シーク", "Seek 5 seconds"),
+                            ),
+                            (
+                                ShortcutLegend::Pointer(t("ホイール (音量)", "Wheel (volume)")),
+                                t("音量を調整", "Adjust volume"),
+                            ),
+                            (
+                                ShortcutLegend::Chord("shift", t("クリック", "Click")),
+                                t("字幕一覧の範囲選択", "Select range in transcript"),
+                            ),
+                        ]
+                        .into_iter()
+                        .map(|(legend, desc)| {
+                            row()
+                                .justify_between()
+                                .gap_3()
+                                .child(render_shortcut_legend(legend, cx))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .text_right()
+                                        .text_size(px(13.))
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(desc),
+                                )
+                        }),
+                    ),
+            )
+            .when_some(native_error, |body, error| {
+                body.child(Alert::error("playback-native-error", error).small())
+            })
     }
 }
+enum ShortcutLegend {
+    Keys(&'static [&'static str]),
+    Chord(&'static str, &'static str),
+    Pointer(&'static str),
+}
+
+fn render_shortcut_legend(legend: ShortcutLegend, cx: &gpui_kit::App) -> gpui_kit::Div {
+    let pointer_chip = |label: &'static str| {
+        div()
+            .px_1p5()
+            .py_0p5()
+            .rounded(px(4.))
+            .border_1()
+            .border_color(cx.theme().border)
+            .bg(cx.theme().background)
+            .text_size(px(12.))
+            .line_height(gpui_kit::relative(1.))
+            .text_color(cx.theme().muted_foreground)
+            .child(label)
+    };
+    match legend {
+        ShortcutLegend::Keys(keys) => {
+            let mut group = row().gap_1();
+            for (index, key) in keys.iter().enumerate() {
+                if index > 0 {
+                    group = group.child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(cx.theme().muted_foreground)
+                            .child("/"),
+                    );
+                }
+                group = group.child(kbd_chip(key));
+            }
+            group
+        }
+        ShortcutLegend::Chord(key, action) => row()
+            .gap_1()
+            .child(kbd_chip(key))
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(cx.theme().muted_foreground)
+                    .child("+"),
+            )
+            .child(pointer_chip(action)),
+        ShortcutLegend::Pointer(label) => row().gap_1().child(pointer_chip(label)),
+    }
+}
+
 fn track_label(track: &crate::player::Track) -> String {
     let title = if track.title.is_empty() {
         format!("{} {}", track.kind, track.id)

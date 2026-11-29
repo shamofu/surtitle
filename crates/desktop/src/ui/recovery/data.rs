@@ -62,23 +62,38 @@ impl RecoveryItem {
             });
         format!("{title} · {time}")
     }
-    pub fn text(&self) -> String {
+    pub fn text(&self, ja: bool) -> String {
+        let t = |ja_text: &'static str, en_text: &'static str| if ja { ja_text } else { en_text };
         match self {
             Self::Ui(draft) => {
                 let mut fields = draft.fields.clone();
                 fields.remove("baseRevision");
                 let recovery = fields.remove("recovery");
-                [
-                    (!fields.is_empty()).then(|| serde_json::to_string_pretty(&fields).unwrap()),
-                    recovery,
-                ]
-                .into_iter()
-                .flatten()
-                .collect::<Vec<_>>()
-                .join("\n\n")
+                let mut sections = Vec::new();
+                if !fields.is_empty() {
+                    sections.push(format_field_map(&fields, draft.kind.as_str(), ja));
+                }
+                if let Some(recovery) = recovery {
+                    let formatted = serde_json::from_str::<
+                        std::collections::BTreeMap<String, String>,
+                    >(&recovery)
+                    .map(|mut map| {
+                        map.remove("baseRevision");
+                        format_field_map(&map, draft.kind.as_str(), ja)
+                    })
+                    .unwrap_or(recovery);
+                    sections.push(format!(
+                        "{}:\n{}",
+                        t("以前の入力（バックアップ）", "Previous input (backup)"),
+                        formatted
+                    ));
+                }
+                sections.join("\n\n")
             }
-            Self::Source(draft) => serde_json::to_string_pretty(&draft.draft.fields).unwrap(),
-            Self::Ai(value) => serde_json::to_string_pretty(value).unwrap(),
+            Self::Source(draft) => {
+                format_field_map(&draft.draft.fields, draft.draft.kind.as_str(), ja)
+            }
+            Self::Ai(value) => format_ai_continuation(value, ja),
         }
     }
     pub fn status(&self, ja: bool) -> &'static str {
@@ -137,8 +152,19 @@ pub(super) fn load(state: &AppState) -> Result<Vec<RecoveryItem>, String> {
 /// Root retains its full flush/freeze gate through this future, then retires the
 /// matching UI/source writer before resuming edits. The captured revision is CAS.
 pub(crate) async fn discard(backend: Backend, item: RecoveryItem) -> Result<(), String> {
+    let ja = backend
+        .state
+        .settings()
+        .map(|settings| settings.locale == "ja")
+        .unwrap_or(false);
+    let t = move |ja_text: &'static str, en_text: &'static str| {
+        if ja { ja_text } else { en_text }.to_owned()
+    };
     if !backend.exclusive.load(Ordering::Acquire) {
-        return Err("Save and freeze input before discarding a draft".into());
+        return Err(t(
+            "下書きを破棄する前に、入力を保存して一時停止してください。",
+            "Save and freeze input before discarding a draft",
+        ));
     }
     let generation = backend.generation.load(Ordering::Acquire);
     let runtime = backend.host.runtime().clone();
@@ -147,7 +173,10 @@ pub(crate) async fn discard(backend: Backend, item: RecoveryItem) -> Result<(), 
             if !backend.exclusive.load(Ordering::Acquire)
                 || backend.generation.load(Ordering::Acquire) != generation
             {
-                return Err("The workspace changed before discarding".into());
+                return Err(t(
+                    "破棄する前にワークスペースが変更されました。",
+                    "The workspace changed before discarding",
+                ));
             }
             match item {
                 RecoveryItem::Ui(draft) if draft.archive_id.is_none() => {
@@ -165,13 +194,136 @@ pub(crate) async fn discard(backend: Backend, item: RecoveryItem) -> Result<(), 
                         version: draft.draft.version,
                     },
                 ),
-                _ => Err(
-                    "Archived input is copy-only; manage AI requests in their own editor".into(),
-                ),
+                _ => Err(t(
+                    "保存済みの記録はコピーのみ可能です。AI 依頼は専用のエディターで管理してください。",
+                    "Archived input is copy-only; manage AI requests in their own editor",
+                )),
             }
         })
         .await
         .map_err(|error| error.to_string())?
+}
+
+fn field_label(key: &str, ja: bool) -> &str {
+    let t = |ja_text: &'static str, en_text: &'static str| if ja { ja_text } else { en_text };
+    match key {
+        "learningLanguage" => t("学習する言語", "Learning language"),
+        "explanationLanguage" => t("説明・翻訳の言語", "Explanation language"),
+        "locale" => t("表示言語", "Display language"),
+        "theme" => t("テーマ", "Theme"),
+        "targetRetention" | "retentionInput" => t("目標記憶率", "Target retention"),
+        "newPerDay" | "newCardsPerDay" => t("1日の新規カード数", "New cards per day"),
+        "activeProvider" => t("AI サービス", "AI provider"),
+        "aiMonthlyLimitUsd" => t("Vertex 月間上限 (USD)", "Vertex monthly limit (USD)"),
+        "openaiMonthlyLimitUsd" => t("OpenAI 月間上限 (USD)", "OpenAI monthly limit (USD)"),
+        "vertexProjectId" => t("Vertex プロジェクト ID", "Vertex project ID"),
+        "vertexLocation" => t("Vertex リージョン", "Vertex location"),
+        "term" => t("フレーズ", "Phrase"),
+        "meaning" => t("意味", "Meaning"),
+        "example" => t("例文", "Example"),
+        "translation" => t("翻訳", "Translation"),
+        "explanation" => t("解説・メモ", "Explanation"),
+        "text" => t("テキスト", "Text"),
+        "start" => t("開始時刻", "Start"),
+        "end" => t("終了時刻", "End"),
+        "rows" => t("ファイル一覧", "Files"),
+        "paths" => t("ファイルパス", "File paths"),
+        _ => key,
+    }
+}
+
+fn format_field_map(
+    fields: &std::collections::BTreeMap<String, String>,
+    kind: &str,
+    ja: bool,
+) -> String {
+    let t = |ja_text: &'static str, en_text: &'static str| if ja { ja_text } else { en_text };
+    fields
+        .iter()
+        .map(|(key, value)| {
+            if kind == "import"
+                && key == "rows"
+                && let Ok(rows) = serde_json::from_str::<Vec<serde_json::Value>>(value)
+            {
+                let formatted_rows = rows
+                    .iter()
+                    .enumerate()
+                    .map(|(index, row)| {
+                        let path = row.get("inputPath").and_then(|v| v.as_str()).unwrap_or("");
+                        let title = row
+                            .get("title")
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.trim().is_empty());
+                        let error = row
+                            .get("error")
+                            .and_then(|v| v.as_str())
+                            .map(|err| crate::ui::import::error_text(err, ja));
+                        let mut parts = vec![format!("  {}. {}", index + 1, path)];
+                        if let Some(title) = title {
+                            parts.push(format!("     {}: {}", t("タイトル", "Title"), title));
+                        }
+                        if let Some(error) = error {
+                            parts.push(format!("     {}: {}", t("状態", "Status"), error));
+                        }
+                        parts.join("\n")
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                return if formatted_rows.is_empty() {
+                    format!("{}: {}", field_label(key, ja), t("なし", "None"))
+                } else {
+                    format!("{}:\n{}", field_label(key, ja), formatted_rows)
+                };
+            }
+            format!("{}: {}", field_label(key, ja), value)
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn format_ai_continuation(value: &AiContinuation, ja: bool) -> String {
+    let t = |ja_text: &'static str, en_text: &'static str| if ja { ja_text } else { en_text };
+    let purpose = match value.kind.as_str() {
+        "transcribe" => t("文字起こし", "Transcription"),
+        "translate" => t("翻訳", "Translation"),
+        "vocabulary" => t("語彙・解説", "Vocabulary & explanation"),
+        other => other,
+    };
+    let provider = match value.provider {
+        surtitle_core::AiProvider::Vertex => "Vertex AI",
+        surtitle_core::AiProvider::Openai => "OpenAI",
+    };
+    let mut lines = vec![
+        format!("{}: {}", t("処理内容", "Task"), purpose),
+        format!("{}: {}", t("AI サービス", "AI provider"), provider),
+        if value.whole_media {
+            format!("{}: {}", t("範囲", "Range"), t("全編", "Whole media"))
+        } else {
+            format!("{}: {} – {}", t("範囲", "Range"), value.start, value.end)
+        },
+    ];
+    if !value.focus_term.is_empty() {
+        lines.push(format!(
+            "{}: {}",
+            t("対象の言葉", "Focus phrase"),
+            value.focus_term
+        ));
+    }
+    if !value.source_cue_ids.is_empty() {
+        lines.push(format!(
+            "{}: {}",
+            t("対象の字幕行数", "Selected subtitles"),
+            value.source_cue_ids.len()
+        ));
+    }
+    if let Some(time) = chrono::DateTime::from_timestamp_millis(value.updated_at_ms) {
+        lines.push(format!(
+            "{}: {}",
+            t("更新日時", "Updated"),
+            time.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M")
+        ));
+    }
+    lines.join("\n")
 }
 
 #[cfg(test)]

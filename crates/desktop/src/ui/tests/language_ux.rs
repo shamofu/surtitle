@@ -305,7 +305,9 @@ fn transcript_drag_preserves_selection_cue_save_opens_directly_and_shift_click_s
                     .is_some_and(|node| node.visible())
         },
     );
+    cx.simulate_window_resize(dialog, size(px(640.), px(980.)));
     cx.update_window(dialog, |_, window, app| {
+        window.render_frame(app);
         click_textarea_by_label(window, "Example and original context", app);
         let focused = window
             .focused_input(app)
@@ -579,18 +581,10 @@ fn source_form_focus_quick_fill_and_ctrl_enter_respects_ime(cx: &mut TestAppCont
         window.press("ctrl-enter", app);
     })
     .unwrap();
-    harness.wait_window(
+    harness.wait(
         cx,
-        sub_dialog,
-        "subtitle SourceForm finishes saving and enables Close",
-        |window| {
-            window
-                .try_find("save-source")
-                .is_some_and(|node| node.disabled() == Some(true))
-                && window.try_find("close-source").is_some_and(|node| {
-                    node.disabled() != Some(true) && node.label() == Some("Close")
-                })
-        },
+        "clean subtitle SourceForm save closes dialog",
+        |_, app| app.windows().len() == 1,
     );
     let updated_c1 = commands::subtitles::list_segments(&harness.state, "ui-media".into())
         .unwrap()
@@ -602,14 +596,72 @@ fn source_form_focus_quick_fill_and_ctrl_enter_respects_ime(cx: &mut TestAppCont
         "expected updated c1 text, got {:?}",
         updated_c1.text
     );
-    cx.update_window(sub_dialog, |_, window, app| {
-        window.render_frame(app);
-        window.click("close-source", app);
-    })
-    .unwrap();
-    harness.wait(cx, "subtitle SourceForm closed", |_, app| {
-        app.windows().len() == 1
-    });
+    harness.close(cx);
+}
+
+#[gpui_kit::test]
+fn review_and_cards_source_jumps_record_study_target(cx: &mut TestAppContext) {
+    let harness = Harness::open(cx);
+    let backend = cx.read(|app| harness.view.read(app).session.read(app).backend.clone());
+
+    for review_mode in [false, true] {
+        let session =
+            cx.update(|app| app.new(|cx| super::super::session::Session::new(backend.clone(), cx)));
+        let editors = cx.update(|app| {
+            app.new(|cx| super::super::editors::EditorRegistry::new(backend.clone(), cx))
+        });
+        let window = cx.update(|app| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: Default::default(),
+                        size: size(px(1280.), px(900.)),
+                    })),
+                    ..Default::default()
+                },
+                app,
+                |window, app| {
+                    let s = session.clone();
+                    let e = editors.clone();
+                    app.new(|cx| super::super::cards::CardsView::new(s, e, review_mode, window, cx))
+                },
+            )
+            .unwrap()
+            .0
+        });
+        if review_mode {
+            harness.wait_window(cx, window, "review-source visible", |window| {
+                window
+                    .try_find("review-source")
+                    .is_some_and(|node| node.visible() && node.disabled() != Some(true))
+            });
+            cx.update_window(window, |_, window, app| window.click("review-source", app))
+                .unwrap();
+        } else {
+            harness.wait_window(cx, window, "card-source visible", |window| {
+                window
+                    .try_find(("card-source", 0usize))
+                    .is_some_and(|node| node.visible() && node.disabled() != Some(true))
+            });
+            cx.update_window(window, |_, window, app| {
+                window.click(("card-source", 0usize), app)
+            })
+            .unwrap();
+        }
+        cx.run_until_parked();
+        let target = cx.read(|app| session.read(app).pending_study_target.clone());
+        assert_eq!(
+            target,
+            Some(super::super::session::StudyTarget {
+                media_id: "ui-media".into(),
+                cue_id: Some("ui-cue".into()),
+                position_ms: Some(0),
+            })
+        );
+        cx.update_window(window, |_, window, _| window.remove_window())
+            .unwrap();
+    }
+
     harness.close(cx);
 }
 

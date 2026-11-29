@@ -178,37 +178,231 @@ fn button_paints_scaled_surface_retargets_and_releases_outside(cx: &mut TestAppC
         window.render_frame(app);
         bounds
     });
-    visual.executor().advance_clock(Duration::from_millis(200));
+    visual
+        .executor()
+        .advance_clock(crate::ui::motion::CONTROL_HOVER);
     visual.update(|window, app| {
         window.render_frame(app);
-        assert!((painted_surface_width(window) - 123.).abs() < 0.1);
+        let sf = window.scale_factor();
+        let dx = (120_f32 * (1.01 - 1.)).clamp(-4., 2.);
+        let expected_hover = (((120. + dx * 0.5) * sf).round() - (-dx * 0.5 * sf).round()) / sf;
+        assert!(
+            (painted_surface_width(window) - expected_hover).abs() < 0.15,
+            "actual painted hover width: {} vs {expected_hover}",
+            painted_surface_width(window)
+        );
         window.pointer_down(original.center(), gpui_kit::MouseButton::Left, app);
         window.render_frame(app);
         assert!(
-            (painted_surface_width(window) - 123.).abs() < 0.1,
+            (painted_surface_width(window) - expected_hover).abs() < 0.15,
             "press retargets the actual hover pose"
         );
     });
-    visual.executor().advance_clock(Duration::from_millis(100));
+    visual
+        .executor()
+        .advance_clock(crate::ui::motion::CONTROL_PRESS);
     visual.update(|window, app| {
         window.render_frame(app);
+        let sf = window.scale_factor();
+        let dx = (120_f32 * (0.97 - 1.)).clamp(-4., 2.);
+        let expected_press = (((120. + dx * 0.5) * sf).round() - (-dx * 0.5 * sf).round()) / sf;
         assert!(
-            (painted_surface_width(window)
-                - (112.8 * window.scale_factor()).round() / window.scale_factor())
-            .abs()
-                < 0.1,
-            "actual painted press width: {}",
+            (painted_surface_width(window) - expected_press).abs() < 0.15,
+            "actual painted press width: {} vs {expected_press}",
             painted_surface_width(window)
         );
         assert_eq!(window.find("motion-button").bounds(), original);
         window.pointer_up(point(px(300.), px(300.)), gpui_kit::MouseButton::Left, app);
         window.render_frame(app);
     });
-    visual.executor().advance_clock(Duration::from_millis(240));
+    visual
+        .executor()
+        .advance_clock(crate::ui::motion::CONTROL_RELEASE);
     visual.update(|window, app| {
         window.render_frame(app);
         assert!((painted_surface_width(window) - 120.).abs() < 0.1);
         assert_eq!(window.find("motion-button").bounds(), original);
     });
     assert_eq!(calls.get(), 0);
+}
+
+struct SurfaceSizing {
+    flat: bool,
+    width: f32,
+}
+impl Render for SurfaceSizing {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let mut button = style::button("sized-button")
+            .label("Action")
+            .w(px(self.width));
+        if self.flat {
+            button = button.flat_surface();
+        }
+        div().size_full().child(button)
+    }
+}
+
+#[gpui_kit::test]
+fn flat_surface_keeps_exact_bounds_on_hover_and_press(cx: &mut TestAppContext) {
+    cx.update(|app| {
+        gpui_kit::component::init(app);
+        style::init(app);
+        app.set_reduce_motion(false);
+    });
+    let (_, visual) = cx.add_window_view(|window, cx| {
+        let view = cx.new(|_| SurfaceSizing {
+            flat: true,
+            width: 120.,
+        });
+        Root::new(view, window, cx)
+    });
+    let original = visual.update(|window, app| {
+        window.render_frame(app);
+        let bounds = window.find("sized-button").bounds();
+        window.pointer_move(bounds.center(), None, app);
+        window.render_frame(app);
+        bounds
+    });
+    visual.executor().advance_clock(Duration::from_millis(200));
+    visual.update(|window, app| {
+        window.render_frame(app);
+        assert!((painted_surface_width(window) - 120.).abs() < 0.05);
+        window.pointer_down(original.center(), gpui_kit::MouseButton::Left, app);
+        window.render_frame(app);
+    });
+    visual.executor().advance_clock(Duration::from_millis(100));
+    visual.update(|window, app| {
+        window.render_frame(app);
+        assert!((painted_surface_width(window) - 120.).abs() < 0.05);
+        assert_eq!(window.find("sized-button").bounds(), original);
+        window.pointer_up(point(px(300.), px(300.)), gpui_kit::MouseButton::Left, app);
+        window.render_frame(app);
+    });
+    visual.executor().advance_clock(Duration::from_millis(240));
+    visual.update(|window, app| {
+        window.render_frame(app);
+        assert!((painted_surface_width(window) - 120.).abs() < 0.05);
+    });
+}
+
+#[gpui_kit::test]
+fn wide_button_surface_scale_is_pixel_bounded(cx: &mut TestAppContext) {
+    cx.update(|app| {
+        gpui_kit::component::init(app);
+        style::init(app);
+        app.set_reduce_motion(false);
+    });
+    let (_, visual) = cx.add_window_view(|window, cx| {
+        let view = cx.new(|_| SurfaceSizing {
+            flat: false,
+            width: 500.,
+        });
+        Root::new(view, window, cx)
+    });
+    let original = visual.update(|window, app| {
+        window.render_frame(app);
+        let bounds = window.find("sized-button").bounds();
+        assert_eq!(bounds.size.width, px(500.));
+        window.pointer_move(bounds.center(), None, app);
+        window.render_frame(app);
+        bounds
+    });
+    visual
+        .executor()
+        .advance_clock(crate::ui::motion::CONTROL_HOVER);
+    visual.update(|window, app| {
+        window.render_frame(app);
+        assert!(
+            (painted_surface_width(window) - 502.).abs() < 0.1,
+            "wide hover surface must clamp at +2px: {}",
+            painted_surface_width(window)
+        );
+        window.pointer_down(original.center(), gpui_kit::MouseButton::Left, app);
+        window.render_frame(app);
+    });
+    visual
+        .executor()
+        .advance_clock(crate::ui::motion::CONTROL_PRESS);
+    visual.update(|window, app| {
+        window.render_frame(app);
+        assert!(
+            (painted_surface_width(window) - 496.).abs() < 0.1,
+            "wide press surface must clamp at -4px: {}",
+            painted_surface_width(window)
+        );
+        assert_eq!(window.find("sized-button").bounds(), original);
+    });
+}
+
+struct WipeView {
+    progress: f32,
+    reverse: bool,
+}
+impl Render for WipeView {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .w(px(200.))
+            .h(px(40.))
+            .child(super::super::motion_controls::wipe_direction(
+                div()
+                    .size_full()
+                    .bg(gpui_kit::rgb(0x00ff00))
+                    .into_any_element(),
+                Some(
+                    div()
+                        .size_full()
+                        .bg(gpui_kit::rgb(0xff0000))
+                        .into_any_element(),
+                ),
+                self.progress,
+                self.reverse,
+            ))
+    }
+}
+
+#[gpui_kit::test]
+fn wipe_direction_sweeps_forward_and_reverse(cx: &mut TestAppContext) {
+    cx.update(|app| {
+        gpui_kit::init(app);
+        style::init(app);
+    });
+    for (reverse, outgoing_range, current_range) in [
+        (false, (50., 200.), (0., 50.)),
+        (true, (0., 150.), (150., 200.)),
+    ] {
+        let (_, visual) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|_| WipeView {
+                progress: 0.25,
+                reverse,
+            });
+            Root::new(view, window, cx)
+        });
+        visual.update(|window, app| {
+            window.render_frame(app);
+            let outgoing_color: gpui_kit::Hsla = gpui_kit::rgb(0xff0000).into();
+            let current_color: gpui_kit::Hsla = gpui_kit::rgb(0x00ff00).into();
+            let clip_for = |color: gpui_kit::Hsla| {
+                let quad = window
+                    .painted_quads()
+                    .into_iter()
+                    .find(|quad| quad.background.as_solid() == Some(color))
+                    .expect("wipe quad painted");
+                let visible = quad.bounds.intersect(&quad.content_mask.bounds);
+                (
+                    visible.left().0 / window.scale_factor(),
+                    visible.right().0 / window.scale_factor(),
+                )
+            };
+            let out = clip_for(outgoing_color);
+            let cur = clip_for(current_color);
+            assert!(
+                (out.0 - outgoing_range.0).abs() < 0.1 && (out.1 - outgoing_range.1).abs() < 0.1,
+                "reverse={reverse}: outgoing={out:?}"
+            );
+            assert!(
+                (cur.0 - current_range.0).abs() < 0.1 && (cur.1 - current_range.1).abs() < 0.1,
+                "reverse={reverse}: current={cur:?}"
+            );
+        });
+    }
 }

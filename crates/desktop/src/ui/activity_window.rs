@@ -5,12 +5,12 @@ use gpui_kit::assets::IconName;
 use gpui_kit::base::Disableable;
 use gpui_kit::component::ActiveTheme;
 use gpui_kit::{
-    AnyWindowHandle, Context, Entity, FocusHandle, KeyDownEvent, Subscription, Window, div,
-    prelude::*, px,
+    AnyWindowHandle, Context, Entity, FocusHandle, Subscription, Window, div, prelude::*, px,
 };
 
 pub(super) struct ActivityStatus {
     pub running: usize,
+    pub attention: usize,
     pub problem: Option<String>,
 }
 
@@ -42,8 +42,20 @@ impl ActivityStatus {
             .flatten()
             .filter(|job| job.status == "running")
             .count();
+        let attention = jobs
+            .into_iter()
+            .flatten()
+            .filter(|job| {
+                job.status != "running"
+                    && (job.needs_attention
+                        || job.status == "paused"
+                        || job.pending_results > 0
+                        || job.transcript_review)
+            })
+            .count();
         Self {
             running: local + ai,
+            attention,
             problem: session.error.clone(),
         }
     }
@@ -55,6 +67,15 @@ impl ActivityStatus {
                 format!("。{} 件の処理を実行中。", self.running)
             } else {
                 format!(". {} operations running.", self.running)
+            });
+        }
+        if self.attention > 0 {
+            label.push_str(&if session.text("ja", "en") == "ja" {
+                let prefix = if self.running > 0 { "" } else { "。" };
+                format!("{prefix}{} 件の確認が必要です。", self.attention)
+            } else {
+                let prefix = if self.running > 0 { " " } else { ". " };
+                format!("{prefix}{} items need attention.", self.attention)
             });
         }
         if self.problem.is_some() {
@@ -142,15 +163,6 @@ impl Render for ActivityWindow {
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
             .track_focus(&self.focus)
-            .on_key_down(cx.listener(|_, event: &KeyDownEvent, window, cx| {
-                if event.keystroke.key == "escape"
-                    && !event.prefer_character_input
-                    && event.keystroke.modifiers == Default::default()
-                {
-                    cx.stop_propagation();
-                    crate::desktop::dialog::request_close(window, cx);
-                }
-            }))
             .child(
                 style::row()
                     .flex_shrink_0()

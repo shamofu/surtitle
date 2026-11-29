@@ -204,3 +204,37 @@ fn study_fullscreen_popup_dismisses_before_exit_and_slider_can_exit(cx: &mut Tes
     );
     harness.close(cx);
 }
+
+#[gpui_kit::test]
+fn study_fullscreen_hides_companion_chrome_buttons_and_restores_them_on_exit(
+    cx: &mut TestAppContext,
+) {
+    let harness = Harness::open(cx);
+    open_study(&harness, cx);
+    cx.update_window(harness.window, |_, window, app| {
+        window.render_frame(app);
+        assert!(window.find("study-back").visible());
+        assert!(window.find("player-metadata").visible());
+        assert!(window.find("study-activity-rail").visible());
+        assert!(window.find("study-rail-transcript").visible());
+        assert!(window.find("study-rail-transcription").visible());
+        assert!(window.find("study-rail-suggestions").visible());
+        assert!(window.find("study-rail-tools").visible());
+        window.toggle_fullscreen();
+        window.render_frame(app);
+        assert!(window.is_fullscreen());
+        assert!(window.find("study-back").visible());
+        assert!(window.find("player-metadata").visible());
+        assert!(window.try_find("study-activity-rail").is_none());
+        assert!(window.try_find("study-rail-transcript").is_none());
+        assert!(window.try_find("study-rail-tools").is_none());
+        window.toggle_fullscreen();
+        window.render_frame(app);
+        assert!(!window.is_fullscreen());
+        assert!(window.find("study-activity-rail").visible());
+        assert!(window.find("study-rail-transcript").visible());
+        assert!(window.find("study-rail-tools").visible());
+    })
+    .unwrap();
+    harness.close(cx);
+}

@@ -1,12 +1,19 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 pub(crate) use super::motion_controls::Button;
 use gpui_kit::assets::IconName;
-use gpui_kit::component::{ActiveTheme, Theme, ThemeConfig, ThemeMode};
-use gpui_kit::component::{Icon, button::ButtonVariants};
+use gpui_kit::base::TestSupportExt;
+use gpui_kit::component::{
+    ActiveTheme, Icon, Sizable, Size, Theme, ThemeConfig, ThemeMode,
+    button::ButtonVariants,
+    kbd::Kbd,
+    tab::{Tab, TabBar},
+    tag::Tag,
+};
 use gpui_kit::{
-    App, Context, Div, ElementId, FontFallbacks, FontWeight, Global, IntoElement, ParentElement,
-    Refineable, Render, SharedString, Stateful, StyleRefinement, Styled, Window, div, font, px,
-    relative,
+    App, Context, Div, ElementId, FocusHandle, FontFallbacks, FontWeight, Global,
+    InteractiveElement, IntoElement, KeyDownEvent, Keystroke, ParentElement, Pixels, Refineable,
+    Render, RenderOnce, SharedString, Stateful, StatefulInteractiveElement, StyleRefinement,
+    Styled, Window, div, font, prelude::FluentBuilder as _, px, relative,
 };
 use std::rc::Rc;
 
@@ -163,16 +170,18 @@ pub(crate) fn init(cx: &mut App) {
         };
         theme.apply_config(&current);
         theme.motion.duration_fast = super::motion::CONTROL_HOVER;
-        theme.motion.duration_normal = super::motion::PANEL;
-        theme.motion.duration_slow = super::motion::DISCLOSE_ENTER;
+        theme.motion.duration_normal = super::motion::PROGRESS;
+        theme.motion.duration_slow = super::motion::PANEL;
         theme.motion.easing_enter = super::motion::entering_easing();
         theme.motion.easing_exit = super::motion::exiting_easing();
         theme.motion.easing_move = super::motion::resizing_easing();
         theme.motion.spring_control =
-            gpui_kit::base::motion::Spring::new(super::motion::CONTROL_HOVER);
-        theme.motion.spring_move = gpui_kit::base::motion::Spring::new(super::motion::SELECTION)
-            .with_damping(0.85)
-            .with_epsilon(0.1);
+            gpui_kit::base::motion::Spring::new(super::motion::SPRING_CONTROL)
+                .with_damping(0.96)
+                .with_epsilon(0.01);
+        theme.motion.spring_move = gpui_kit::base::motion::Spring::new(super::motion::SPRING_MOVE)
+            .with_damping(0.95)
+            .with_epsilon(0.01);
     });
     cx.set_global(InstalledStyle {
         fallbacks: FontFallbacks::from_fonts(sans),
@@ -352,6 +361,246 @@ pub(crate) fn icon_button(
         .accessibility_label(label.clone())
         .tooltip(label)
 }
+
+pub(crate) struct SegmentedOption {
+    pub id: SharedString,
+    pub label: SharedString,
+    pub disabled: bool,
+}
+
+impl SegmentedOption {
+    pub(crate) fn new(id: impl Into<SharedString>, label: impl Into<SharedString>) -> Self {
+        Self {
+            id: id.into(),
+            label: label.into(),
+            disabled: false,
+        }
+    }
+}
+
+type SegmentedSelectHandler = Rc<dyn Fn(usize, &mut Window, &mut App) + 'static>;
+
+/// Segmented selector built on `gpui-component`'s `TabBar::segmented()` with
+/// roving keyboard focus (ArrowLeft/ArrowRight/Home/End/Enter/Space) and
+/// test-support identity on both the container and each option.
+#[derive(gpui_kit::IntoElement)]
+pub(crate) struct SegmentedControl {
+    id: ElementId,
+    style: StyleRefinement,
+    options: Vec<SegmentedOption>,
+    selected_index: Option<usize>,
+    disabled: bool,
+    fill: bool,
+    size: Size,
+    text_size: Pixels,
+    accessibility_label: Option<SharedString>,
+    on_select: Option<SegmentedSelectHandler>,
+}
+
+impl SegmentedControl {
+    pub(crate) fn new(id: impl Into<ElementId>) -> Self {
+        Self {
+            id: id.into(),
+            style: StyleRefinement::default(),
+            options: Vec::new(),
+            selected_index: None,
+            disabled: false,
+            fill: false,
+            size: Size::Large,
+            text_size: px(13.),
+            accessibility_label: None,
+            on_select: None,
+        }
+    }
+
+    pub(crate) fn options(mut self, options: impl IntoIterator<Item = SegmentedOption>) -> Self {
+        self.options.extend(options);
+        self
+    }
+
+    pub(crate) fn selected_index(mut self, index: Option<usize>) -> Self {
+        self.selected_index = index;
+        self
+    }
+
+    pub(crate) fn disabled(mut self, disabled: bool) -> Self {
+        self.disabled = disabled;
+        self
+    }
+
+    pub(crate) fn fill(mut self) -> Self {
+        self.fill = true;
+        self.text_size = px(14.);
+        self
+    }
+
+    pub(crate) fn accessibility_label(mut self, label: impl Into<SharedString>) -> Self {
+        self.accessibility_label = Some(label.into());
+        self
+    }
+
+    pub(crate) fn on_select(
+        mut self,
+        handler: impl Fn(usize, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_select = Some(Rc::new(handler));
+        self
+    }
+}
+
+impl Styled for SegmentedControl {
+    fn style(&mut self) -> &mut StyleRefinement {
+        &mut self.style
+    }
+}
+
+impl RenderOnce for SegmentedControl {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let count = self.options.len();
+        let enabled: Vec<bool> = self
+            .options
+            .iter()
+            .map(|opt| !self.disabled && !opt.disabled)
+            .collect();
+        let handles: Vec<FocusHandle> = (0..count)
+            .map(|ix| {
+                window
+                    .use_keyed_state(
+                        (
+                            self.id.clone(),
+                            SharedString::from(format!("seg-focus-{ix}")),
+                        ),
+                        cx,
+                        |_, cx| cx.focus_handle(),
+                    )
+                    .read(cx)
+                    .clone()
+            })
+            .collect();
+        let roving_ix = self
+            .selected_index
+            .filter(|&ix| enabled.get(ix).copied().unwrap_or(false))
+            .or_else(|| enabled.iter().position(|&ok| ok));
+        let ring = cx.theme().ring;
+        let fill = self.fill;
+        let text_size = self.text_size;
+        let on_select = self.on_select.clone();
+        let bar_enabled = enabled.clone();
+        let mut bar = TabBar::new((self.id.clone(), "bar"))
+            .segmented()
+            .with_size(self.size)
+            .when(fill, |bar| bar.w_full())
+            .when_some(self.selected_index, |bar, ix| bar.selected_index(ix));
+        if let Some(callback) = on_select.clone() {
+            bar = bar.on_click(move |ix, window, cx| {
+                if bar_enabled.get(*ix).copied().unwrap_or(false) {
+                    callback(*ix, window, cx);
+                }
+            });
+        }
+        for (ix, opt) in self.options.into_iter().enumerate() {
+            let opt_disabled = !enabled[ix];
+            let handle = handles[ix].clone();
+            let key_handles = handles.clone();
+            let key_enabled = enabled.clone();
+            let key_select = on_select.clone();
+            let tab = Tab::new()
+                .aria_label(opt.label.clone())
+                .disabled(opt_disabled)
+                .text_size(text_size)
+                .when(fill, |tab| tab.flex_grow(1.).w_full())
+                .when(!opt_disabled, |tab| {
+                    tab.track_focus(&handle.tab_stop(roving_ix == Some(ix)))
+                        .focus_visible(move |style| style.border_1().border_color(ring))
+                        .on_key_down(move |event: &KeyDownEvent, window, cx| {
+                            if event.keystroke.modifiers != Default::default() {
+                                return;
+                            }
+                            let key = event.keystroke.key.as_str();
+                            let target = match key {
+                                "enter" | "space" => Some(ix),
+                                "right" | "arrowright" => (1..=key_enabled.len())
+                                    .map(|step| (ix + step) % key_enabled.len())
+                                    .find(|&next| key_enabled[next]),
+                                "left" | "arrowleft" => (1..=key_enabled.len())
+                                    .map(|step| (ix + key_enabled.len() - step) % key_enabled.len())
+                                    .find(|&next| key_enabled[next]),
+                                "home" => key_enabled.iter().position(|&ok| ok),
+                                "end" => key_enabled.iter().rposition(|&ok| ok),
+                                _ => None,
+                            };
+                            if let Some(next) = target {
+                                if next != ix {
+                                    key_handles[next].focus(window, cx);
+                                }
+                                if let Some(callback) = &key_select {
+                                    callback(next, window, cx);
+                                }
+                                cx.stop_propagation();
+                            }
+                        })
+                })
+                .child(div().id(opt.id).test_support().child(opt.label));
+            bar = bar.child(tab);
+        }
+        let mut root = div()
+            .id(self.id)
+            .test_support()
+            .when_some(self.accessibility_label, |el, label| el.aria_label(label))
+            .when(fill, |el| el.w_full())
+            .child(bar);
+        root.style().refine(&self.style);
+        root
+    }
+}
+
+pub(crate) fn kbd_chip(stroke: &'static str) -> Kbd {
+    Kbd::new(Keystroke::parse(stroke).expect("valid static shortcut keystroke")).outline()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StatusTone {
+    Neutral,
+    Accent,
+    Success,
+    Warning,
+    Danger,
+}
+
+pub(crate) fn status_tag(label: impl Into<SharedString>, tone: StatusTone, cx: &App) -> Tag {
+    let theme = cx.theme();
+    let tag = match tone {
+        StatusTone::Neutral => Tag::secondary(),
+        StatusTone::Accent => Tag::custom(theme.accent, theme.primary, theme.primary.opacity(0.35)),
+        StatusTone::Success => Tag::success().outline(),
+        StatusTone::Warning => Tag::custom(
+            theme.button_warning,
+            theme.warning,
+            theme.warning.opacity(0.45),
+        ),
+        StatusTone::Danger => Tag::custom(
+            theme.button_danger,
+            theme.danger,
+            theme.danger.opacity(0.45),
+        ),
+    };
+    tag.small().child(label.into())
+}
+
+pub(crate) fn count_tag(label: impl Into<SharedString>, cx: &App) -> Tag {
+    status_tag(label, StatusTone::Neutral, cx).font_features(tabular_numbers())
+}
+
+pub(crate) fn job_status_tone(status: &str) -> StatusTone {
+    match status {
+        "completed" => StatusTone::Success,
+        "running" => StatusTone::Accent,
+        "queued" | "cancelled" => StatusTone::Neutral,
+        "failed" => StatusTone::Danger,
+        _ => StatusTone::Warning,
+    }
+}
+
 /// Read Windows' current animation preference, including switching back from an
 /// explicit app override. GPUI's base helper intentionally retains overrides.
 pub fn system_reduced_motion() -> Option<bool> {
@@ -376,5 +625,20 @@ pub fn system_reduced_motion() -> Option<bool> {
         // Fake-platform tests control App's preference directly. Reading the
         // real desktop here would overwrite it whenever a snapshot arrives.
         None
+    }
+}
+
+#[cfg(test)]
+mod kbd_tests {
+    use super::*;
+
+    #[test]
+    fn static_shortcut_keystrokes_parse_cleanly() {
+        for key in [
+            "space", "left", "right", "p", "n", "r", "l", "t", "m", "s", "[", "]", "f", "escape",
+            "shift", "e", "z",
+        ] {
+            let _ = kbd_chip(key);
+        }
     }
 }

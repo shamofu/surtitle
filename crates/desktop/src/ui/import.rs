@@ -15,6 +15,7 @@ mod dialog;
 mod languages;
 mod workspace;
 pub(super) use dialog::ImportDialog;
+pub(in crate::ui) use dialog::error_text;
 use workspace::{ImportStore, Task, Workspace};
 pub(super) use workspace::{Status, View};
 
@@ -156,19 +157,44 @@ impl ImportWorkspace {
         self.shared.view()
     }
     pub fn flush(&self) -> FlushFuture {
-        self.shared.flush()
+        let ja = self
+            .backend
+            .state
+            .settings()
+            .map(|settings| settings.locale == "ja")
+            .unwrap_or(false);
+        let task = self.shared.flush();
+        Box::pin(async move { task.await.map_err(|error| dialog::error_text(&error, ja)) })
     }
     pub fn freeze(&self, frozen: bool, cx: &mut Context<Self>) {
         self.shared.freeze(frozen);
         cx.notify();
     }
     pub fn invalidate_after_restore(&self, cx: &mut Context<Self>) -> Result<(), String> {
-        let result = self.shared.invalidate_after_restore();
+        let ja = self
+            .backend
+            .state
+            .settings()
+            .map(|settings| settings.locale == "ja")
+            .unwrap_or(false);
+        let result = self
+            .shared
+            .invalidate_after_restore()
+            .map_err(|error| dialog::error_text(&error, ja));
         cx.notify();
         result
     }
     pub fn reload_after_discard(&self, cx: &mut Context<Self>) -> Result<(), String> {
-        let result = self.shared.reload_after_discard();
+        let ja = self
+            .backend
+            .state
+            .settings()
+            .map(|settings| settings.locale == "ja")
+            .unwrap_or(false);
+        let result = self
+            .shared
+            .reload_after_discard()
+            .map_err(|error| dialog::error_text(&error, ja));
         cx.notify();
         result
     }
@@ -225,10 +251,13 @@ pub(super) fn open(
     workspace: Entity<ImportWorkspace>,
     cx: &mut gpui_kit::App,
 ) -> anyhow::Result<gpui_kit::AnyWindowHandle> {
+    let title = session
+        .read(cx)
+        .text("Surtitle · 作品を追加", "Surtitle · Add media");
     crate::desktop::dialog::open_window(
         gpui_kit::WindowOptions {
             titlebar: Some(gpui_kit::TitlebarOptions {
-                title: Some("Surtitle · 作品を追加 / Add media".into()),
+                title: Some(title.into()),
                 ..Default::default()
             }),
             ..crate::desktop::dialog::options(

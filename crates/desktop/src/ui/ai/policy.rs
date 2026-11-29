@@ -23,7 +23,10 @@ pub(super) fn rebind_request_source(
                 || !surtitle_core::model::is_usable_subtitle_status(&cue.status)
         })
     {
-        return Err("Select usable source subtitles from the original media".into());
+        return Err(
+            "元の教材から有効な字幕を選択してください。 / Select usable source subtitles from the original media."
+                .into(),
+        );
     }
     let start = cues.iter().map(|cue| cue.start_ms).min().unwrap();
     let end = cues.iter().map(|cue| cue.end_ms).max().unwrap();
@@ -150,16 +153,18 @@ pub(super) fn manual(
         return if silence {
             Ok(ManualTranscriptContent::ConfirmedNoSpeech)
         } else {
-            Err("Confirm no speech explicitly, or add subtitle rows".into())
+            Err("発話なしを明示確認するか、字幕行を追加してください。 / Confirm no speech explicitly, or add subtitle rows.".into())
         };
     }
     if rows.len() > 200 {
-        return Err("At most 200 subtitle rows can be edited at once".into());
+        return Err("一度に編集できる字幕行は200行までです。 / At most 200 subtitle rows can be edited at once.".into());
     }
     let mut segments: Vec<ReviewText> = vec![];
     for row in rows {
-        let a = parse_time(&row.start).ok_or("Enter a complete start timestamp")?;
-        let b = parse_time(&row.end).ok_or("Enter a complete end timestamp")?;
+        let a = parse_time(&row.start)
+            .ok_or("開始時刻を正しく入力してください。 / Enter a complete start timestamp.")?;
+        let b = parse_time(&row.end)
+            .ok_or("終了時刻を正しく入力してください。 / Enter a complete end timestamp.")?;
         if a < start
             || b > end
             || a >= b
@@ -167,7 +172,7 @@ pub(super) fn manual(
             || row.text.len() > 16000
             || segments.last().is_some_and(|last| a < last.start_ms)
         {
-            return Err("Use ordered, nonempty subtitles inside the displayed audio range".into());
+            return Err("表示中の音声範囲内で、時刻順・空欄なしの字幕を入力してください。 / Use ordered, nonempty subtitles inside the displayed audio range.".into());
         }
         segments.push(ReviewText {
             start_ms: a,
@@ -188,23 +193,29 @@ pub(super) fn approval_error(
     if !quote.is_retry
         && (quote.provider != provider || quote.ai_configuration_generation != generation)
     {
-        return Some("AI settings changed. Prepare a new estimate".into());
+        return Some(
+            "AI設定が変更されました。新しい見積もりを作成してください。 / AI settings changed. Prepare a new estimate."
+                .into(),
+        );
     }
     if chrono::DateTime::parse_from_rfc3339(&quote.expires_at)
         .map_or(true, |expiry| expiry.timestamp_millis() <= now)
     {
-        return Some("This estimate expired. Refresh it before approving".into());
-    }
-    if !quote.can_approve {
         return Some(
-            quote
-                .blocked_reason
-                .clone()
-                .unwrap_or_else(|| "This estimate cannot be approved".into()),
+            "見積もりの有効期限が切れました。更新してから承認してください。 / This estimate expired. Refresh it before approving."
+                .into(),
         );
     }
+    if !quote.can_approve {
+        return Some(quote.blocked_reason.clone().unwrap_or_else(|| {
+            "この見積もりは承認できません。 / This estimate cannot be approved.".into()
+        }));
+    }
     if quote.digest.is_empty() {
-        return Some("This estimate has no approval digest".into());
+        return Some(
+            "この見積もりの承認情報が不足しています。再見積もりしてください。 / This estimate has no approval digest."
+                .into(),
+        );
     }
     None
 }

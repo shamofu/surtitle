@@ -1,10 +1,9 @@
-use super::{ImportWorkspace, Status, languages};
-use crate::ui::style::Button;
+use super::{ImportWorkspace, Status, languages, workspace};
 use crate::ui::{
     session::{Route, Session, UiEvent},
     style::*,
 };
-use gpui_kit::base::{Disableable, StyledExt, TestSupportExt};
+use gpui_kit::base::{Disableable, Selectable, StyledExt, TestSupportExt};
 use gpui_kit::component::{
     ActiveTheme,
     button::ButtonVariants,
@@ -48,12 +47,12 @@ impl ImportDialog {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let learning = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("言語名またはコード / Language or code")
-        });
-        let explanation = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("言語名またはコード / Language or code")
-        });
+        let language_placeholder = session
+            .read(cx)
+            .text("言語名またはコード", "Language or code");
+        let learning = cx.new(|cx| InputState::new(window, cx).placeholder(language_placeholder));
+        let explanation =
+            cx.new(|cx| InputState::new(window, cx).placeholder(language_placeholder));
         let mut subscriptions = vec![];
         subscriptions.push(
             cx.subscribe(&learning, |this, _, event: &InputEditsEvent, cx| {
@@ -83,7 +82,34 @@ impl ImportDialog {
             this.sync(window, cx);
             cx.notify();
         }));
-        subscriptions.push(cx.subscribe(&session, |_, _, _: &UiEvent, cx| cx.notify()));
+        subscriptions.push(cx.subscribe_in(
+            &session,
+            window,
+            |this, _, event: &UiEvent, window, cx| {
+                if matches!(event, UiEvent::Snapshot) {
+                    let language_placeholder = this
+                        .session
+                        .read(cx)
+                        .text("言語名またはコード", "Language or code");
+                    let title_placeholder = this
+                        .session
+                        .read(cx)
+                        .text("タイトル（省略可）", "Optional title");
+                    this.learning.state.update(cx, |input, cx| {
+                        input.set_placeholder(language_placeholder, window, cx)
+                    });
+                    this.explanation.state.update(cx, |input, cx| {
+                        input.set_placeholder(language_placeholder, window, cx)
+                    });
+                    for binding in this.titles.values() {
+                        binding.state.update(cx, |input, cx| {
+                            input.set_placeholder(title_placeholder, window, cx)
+                        });
+                    }
+                }
+                cx.notify();
+            },
+        ));
         let mut this = Self {
             session,
             workspace,
@@ -107,11 +133,13 @@ impl ImportDialog {
         self.explanation.sync(&view.explanation, window, cx);
         self.titles
             .retain(|id, _| view.rows.iter().any(|row| row.id == *id));
+        let title_placeholder = self
+            .session
+            .read(cx)
+            .text("タイトル（省略可）", "Optional title");
         for row in view.rows {
             if !self.titles.contains_key(&row.id) {
-                let input = cx.new(|cx| {
-                    InputState::new(window, cx).placeholder("タイトル（省略可） / Optional title")
-                });
+                let input = cx.new(|cx| InputState::new(window, cx).placeholder(title_placeholder));
                 let id = row.id;
                 self.subscriptions.push(cx.subscribe(
                     &input,
@@ -158,6 +186,7 @@ impl Render for ImportDialog {
         let t = move |j: &'static str, e: &'static str| if ja { j } else { e };
         let disabled = view.frozen;
         let busy = view.busy;
+        let has_ready = view.rows.iter().any(|row| row.status == Status::Ready);
         let failed = view
             .rows
             .iter()
@@ -175,25 +204,29 @@ impl Render for ImportDialog {
             })
             .count();
         column().id("import-dialog").size_full().p_5().bg(cx.theme().background).text_color(cx.theme().foreground)
+            .border_2().border_color(cx.theme().transparent)
+            .drag_over::<ExternalPaths>(|style, _, _, cx| style.border_2().border_color(cx.theme().primary))
             .on_drop(cx.listener(|this,paths:&ExternalPaths,_,cx|{this.workspace.update(cx,|workspace,cx|workspace.add(paths.paths().iter().map(|path|path.to_string_lossy().into_owned()).collect(),true,cx));}))
             .child(title(t("作品を追加","Add video or audio")))
             .child(muted(t("取り込みだけでは AI を実行しません。画面を閉じても取り込みと入力の保存は続きます。","Importing does not run AI. Work and autosave continue when this dialog closes.")))
             .child(row().items_start()
                 .children([("learning",t("学習する言語","Learning language"),self.learning.state.clone(),view.learning.clone()),("explanation",t("説明・翻訳の言語","Explanation language"),self.explanation.state.clone(),view.explanation.clone())].into_iter().map(|(kind,label,input,raw)|{
+                    let resolved = languages::resolve(&raw);
                     column().flex_1().min_w_0().gap_1().child(muted(label))
                         .child(Input::new(&input).accessibility_id(format!("import-{kind}-language")).aria_label(label).disabled(disabled))
-                        .child(div().id(gpui_kit::SharedString::from(format!("import-{kind}-suggestions"))).h(px(64.)).w_full().overflow_y_scroll()
+                        .child(div().id(gpui_kit::SharedString::from(format!("import-{kind}-suggestions"))).h(px(80.)).w_full().overflow_y_scroll()
                           .child(row().flex_wrap().gap_1().children(languages::matches(&raw).into_iter().map(|(code,japanese,english)|{
-                            Button::new(gpui_kit::SharedString::from(format!("import-language-{kind}-{code}"))).label(format!("{} · {code}",if ja{japanese}else{english})).accessibility_id(format!("import-{kind}-{code}")).disabled(disabled)
+                            let selected = !raw.trim().is_empty() && resolved.eq_ignore_ascii_case(code);
+                            compact_button(gpui_kit::SharedString::from(format!("import-language-{kind}-{code}"))).label(format!("{} · {code}",if ja{japanese}else{english})).accessibility_id(format!("import-{kind}-{code}")).selected(selected).disabled(disabled)
                                 .on_click(cx.listener(move|this,_,_,cx|{this.workspace.update(cx,|workspace,cx|workspace.languages((kind=="learning").then(||code.into()),(kind=="explanation").then(||code.into()),cx));}))
                         }))))
                 })))
             .child(row().flex_wrap()
-                .child(Button::new("import-pick").primary().label(t("動画・音声を選んで追加","Choose and add files")).accessibility_id("import-pick").disabled(disabled||view.picking||!view.ready)
+                .child(button("import-pick").primary().label(t("動画・音声を選んで追加","Choose and add files")).accessibility_id("import-pick").disabled(disabled||view.picking||!view.ready)
                     .on_click(cx.listener(|this,_,_,cx|{this.workspace.update(cx,|workspace,cx|workspace.pick(true,cx));})))
-                .child(Button::new("import-review-files").label(t("タイトルを確認して追加","Review titles first")).accessibility_id("import-review-files").disabled(disabled||view.picking||!view.ready)
+                .child(button("import-review-files").label(t("タイトルを確認して追加","Review titles first")).accessibility_id("import-review-files").disabled(disabled||view.picking||!view.ready)
                     .on_click(cx.listener(|this,_,_,cx|{this.workspace.update(cx,|workspace,cx|workspace.pick(false,cx));})))
-                .child(Button::new("import-clear").label(t("一覧をクリア","Clear list")).accessibility_id("import-clear").disabled(disabled||busy)
+                .child(button("import-clear").label(t("一覧をクリア","Clear list")).accessibility_id("import-clear").disabled(disabled||busy)
                     .on_click(cx.listener(|this,_,_,cx|{this.workspace.update(cx,|workspace,cx|workspace.clear(cx));}))))
             .child(muted(t("MP4 · MKV · WEBM · MOV · AVI · MP3 · WAV · FLAC — ファイルをここへドロップできます。","MP4 · MKV · WEBM · MOV · AVI · MP3 · WAV · FLAC — Drop files anywhere in this dialog.")))
             .child(column().id("import-rows").flex_1().min_h(px(0.)).overflow_y_scroll().gap_2()
@@ -203,26 +236,36 @@ impl Render for ImportDialog {
                     let media=item.media_id.clone();let title_input=self.titles.get(&id).map(|binding|binding.state.clone());
                     column().id(("import-row",id as usize)).test_support().flex_shrink_0().p_3().gap_1().bg(cx.theme().background).border_1().border_color(cx.theme().border)
                         .child(row().justify_between().child(div().font_semibold().child(file_name(&item.input_path)))
-                            .child(Button::new(("remove-import",id as usize)).label(t("一覧から外す","Remove from list")).accessibility_id(format!("import-remove-{id}")).disabled(disabled||busy)
+                            .child(compact_button(("remove-import",id as usize)).label(t("一覧から外す","Remove from list")).accessibility_id(format!("import-remove-{id}")).disabled(disabled||busy)
                                 .on_click(cx.listener(move|this,_,_,cx|{this.workspace.update(cx,|workspace,cx|workspace.remove(id,cx));}))))
                         .child(muted(item.input_path.clone()))
                         .when_some(title_input,|body,input|body.child(Input::new(&input).accessibility_id(format!("import-title-{id}")).aria_label(t("作品のタイトル","Media title")).disabled(disabled||!item.editable())))
                         .child(column().id(("import-row-status",id as usize)).h(px(48.)).overflow_y_scroll().gap_1()
                             .child(muted(format!("{status}{}",item.reason.as_ref().map(|reason|format!(" · {}",reason_text(reason,ja))).unwrap_or_default())))
-                            .when_some(item.error.clone(),|body,error|body.child(div().text_color(cx.theme().danger).child(error))))
-                        .child(div().h(px(30.)).children(media.map(|media|Button::new(("open-import",id as usize)).label(t("開く","Open")).accessibility_id(format!("import-open-{id}")).disabled(disabled)
+                            .when_some(item.error.as_deref(),|body,error|body.child(div().text_color(cx.theme().danger).child(error_text(error, ja)))))
+                        .child(div().h(px(36.)).children(media.map(|media|compact_button(("open-import",id as usize)).label(t("開く","Open")).accessibility_id(format!("import-open-{id}")).disabled(disabled)
                             .on_click(cx.listener(move|this,_,window,cx|{let session=this.session.clone();let media=media.clone();crate::desktop::dialog::close_then(window,cx,move|cx|{session.update(cx,|session,cx|session.navigate(Route::Study(media),cx));});})))))
                 })))
-            .child(muted(if busy{format!("{}  {completed} / {}",t("ファイルを追加中","Adding files"),view.rows.len())}else{format!("{} / {}",completed,view.rows.len())}))
+            .when(!view.rows.is_empty(), |body| {
+                body.child(muted(if busy {
+                    format!("{}  {completed} / {}", t("ファイルを追加中", "Adding files"), view.rows.len())
+                } else {
+                    format!("{completed} / {}", view.rows.len())
+                }))
+            })
             .child(div().id("import-error").h(px(36.)).flex_shrink_0().overflow_y_scroll()
-                .children(view.error.clone().map(|error|div().text_color(cx.theme().danger).child(error))))
+                .children(view.error.as_deref().map(|error|div().text_color(cx.theme().danger).child(error_text(error, ja)))))
             .child(row().justify_between()
-                .child(Button::new("close-import").label(t("閉じる","Close")).accessibility_id("import-close").on_click(|_,window,cx| { crate::desktop::dialog::request_close(window,cx); }))
+                .child(button("close-import").label(t("閉じる","Close")).accessibility_id("import-close").on_click(|_,window,cx| { crate::desktop::dialog::request_close(window,cx); }))
                 .child(row()
-                    .child(Button::new("retry-import").label(t("保存・失敗したファイルを再試行","Retry saving or failed files")).accessibility_id("import-retry").disabled(!view.retryable)
-                        .on_click(cx.listener(move|this,_,_,cx|{this.workspace.update(cx,|workspace,cx|workspace.retry(Some(failed.clone()),true,cx));})))
-                    .child(Button::new("submit-import").primary().label(t("確認したファイルを追加","Add reviewed files")).accessibility_id("import-submit").disabled(disabled||!view.rows.iter().any(|row|row.status==Status::Ready))
-                        .on_click(cx.listener(|this,_,_,cx|{this.workspace.update(cx,|workspace,cx|workspace.submit(cx));})))))
+                    .when(view.retryable, |actions| {
+                        actions.child(button("retry-import").label(t("保存・失敗したファイルを再試行","Retry saving or failed files")).accessibility_id("import-retry")
+                            .on_click(cx.listener(move|this,_,_,cx|{this.workspace.update(cx,|workspace,cx|workspace.retry(Some(failed.clone()),true,cx));})))
+                    })
+                    .when(has_ready, |actions| {
+                        actions.child(button("submit-import").primary().label(t("確認したファイルを追加","Add reviewed files")).accessibility_id("import-submit").disabled(disabled)
+                            .on_click(cx.listener(|this,_,_,cx|{this.workspace.update(cx,|workspace,cx|workspace.submit(cx));})))
+                    })))
     }
 }
 fn file_name(path: &str) -> String {
@@ -246,5 +289,69 @@ fn reason_text(reason: &str, ja: bool) -> &str {
         ("unsupported", false) => "This file type is not supported",
         ("unreadable", false) => "The file could not be read",
         _ => reason,
+    }
+}
+
+pub(in crate::ui) fn error_text(error: &str, ja: bool) -> String {
+    let t = |ja_text: &'static str, en_text: &'static str| {
+        if ja { ja_text } else { en_text }.to_owned()
+    };
+    if let Some(detail) = error.strip_prefix(workspace::ERR_UNREADABLE_DRAFT_PREFIX) {
+        return if ja {
+            format!("未完了の取り込みファイルを読み込めませんでした: {detail}")
+        } else {
+            format!("Could not read unfinished import files: {detail}")
+        };
+    }
+    match error {
+        workspace::ERR_MISSING_LANGUAGES | "Enter both languages before retrying this file" => t(
+            "再試行する前に、学習言語と説明言語の両方を入力してください。",
+            "Enter both languages before retrying this file",
+        ),
+        workspace::ERR_WORKSPACE_CHANGED
+        | "The workspace changed while import work was still running. Reopen imports." => t(
+            "取り込み処理の途中でデータが変更されました。取り込み画面を開き直してください。",
+            "The workspace changed while import work was still running. Reopen imports.",
+        ),
+        workspace::ERR_REVALIDATE | "Workspace changed; validate again" => t(
+            "データが変更されたため、もう一度確認してください。",
+            "Workspace changed; validate again",
+        ),
+        workspace::ERR_LOAD_FAILED | "Could not load unfinished imports" => t(
+            "未完了の取り込みを読み込めませんでした。",
+            "Could not load unfinished imports",
+        ),
+        workspace::ERR_RESTORE_FREEZE | "Restore requires imports to be frozen and fully saved" => {
+            t(
+                "復元する前に取り込みを一時停止して保存を完了してください。",
+                "Restore requires imports to be frozen and fully saved",
+            )
+        }
+        workspace::ERR_DISCARD_FREEZE
+        | "Flush and freeze imports before discarding their draft" => t(
+            "下書きを破棄する前に取り込みを保存完了・一時停止してください。",
+            "Flush and freeze imports before discarding their draft",
+        ),
+        workspace::ERR_RESTORED | "A backup was restored; validate the original file again" => t(
+            "バックアップが復元されたため、元のファイルをもう一度確認してください。",
+            "A backup was restored; validate the original file again",
+        ),
+        workspace::ERR_CONFLICT_ARCHIVED
+        | "Another window changed unfinished imports. This input was kept as a recovered draft." => {
+            t(
+                "別のウィンドウで未完了の取り込みが変更されたため、この入力は回復用の下書きとして保存しました。",
+                "Another window changed unfinished imports. This input was kept as a recovered draft.",
+            )
+        }
+        workspace::ERR_CONFLICT_RETRY
+        | "Unfinished input changed in another window; retry explicitly" => t(
+            "別のウィンドウで未完了の入力が変更されたため、明示的に再試行してください。",
+            "Unfinished input changed in another window; retry explicitly",
+        ),
+        workspace::ERR_INTERRUPTED | "Interrupted; retry to continue" => t(
+            "中断されました。再試行して続行できます。",
+            "Interrupted; retry to continue",
+        ),
+        _ => error.to_owned(),
     }
 }

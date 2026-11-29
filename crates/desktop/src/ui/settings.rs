@@ -38,11 +38,21 @@ struct InputBinding {
     delivered: String,
 }
 
+struct InputField<'a> {
+    name: &'a str,
+    label: String,
+    hint: Option<String>,
+    value: String,
+    disabled: bool,
+    trailing: Option<AnyElement>,
+}
+
 pub(crate) struct SettingsView {
     session: Entity<Session>,
     editors: Entity<EditorRegistry>,
     key: Option<EditorKey>,
     category: &'static str,
+    scroll: gpui_kit::ScrollHandle,
     inputs: BTreeMap<String, InputBinding>,
     monthly_anchor: BTreeMap<String, f64>,
     budget_provider: Option<String>,
@@ -84,6 +94,12 @@ impl SettingsView {
                 this.ensure_editor(cx);
                 cx.notify();
             }
+            if let UiEvent::OpenSettings(category) = event {
+                this.blur(cx);
+                this.category = category;
+                this.scroll.set_offset(gpui_kit::point(px(0.), px(0.)));
+                cx.notify();
+            }
             if matches!(event,UiEvent::Changed(change) if change.domain==ChangeDomain::Operations) {
                 this.load_operations(cx);
             }
@@ -93,6 +109,7 @@ impl SettingsView {
             editors,
             key,
             category: "learning",
+            scroll: gpui_kit::ScrollHandle::new(),
             inputs: BTreeMap::new(),
             monthly_anchor: BTreeMap::new(),
             budget_provider: None,
@@ -310,6 +327,9 @@ impl SettingsView {
             }
             patch
         } else {
+            if name == "activeProvider" {
+                self.budget_provider = Some(raw.into());
+            }
             EditFields::from([(name.into(), raw.into())])
         };
         self.change(patch, cx);
@@ -324,10 +344,90 @@ impl SettingsView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let (label, hint) = label;
+        self.input_field(
+            InputField {
+                name,
+                label,
+                hint,
+                value,
+                disabled,
+                trailing: None,
+            },
+            window,
+            cx,
+        )
+    }
+    fn input_field(
+        &mut self,
+        field: InputField<'_>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let InputField {
+            name,
+            label,
+            hint,
+            value,
+            disabled,
+            trailing,
+        } = field;
         let state = self.ensure_input(name, &value, name == "apiKey", window, cx);
         let owner = cx.entity().downgrade();
         let language_key = name.to_owned();
         let picker_label = self.t("言語を選ぶ", "Choose a language", cx);
+        let field_input = Input::new(&state)
+            .id(gpui_kit::SharedString::from(format!("settings-{name}")))
+            .accessibility_id(format!("settings-{name}"))
+            .aria_label(label.clone())
+            .disabled(disabled)
+            .h(px(42.))
+            .when(
+                matches!(name, "learningLanguage" | "explanationLanguage"),
+                |input| {
+                    input.suffix(
+                        compact_button(gpui_kit::SharedString::from(format!(
+                            "language-options-{language_key}"
+                        )))
+                        .ghost()
+                        .icon(IconName::ChevronDown)
+                        .accessibility_label(picker_label)
+                        .disabled(disabled)
+                        .w(px(30.))
+                        .p_0()
+                        .dropdown_menu(move |mut menu, _, _| {
+                            for (code, label) in [
+                                ("en", "English"),
+                                ("ja", "日本語"),
+                                ("es", "Español"),
+                                ("fr", "Français"),
+                                ("de", "Deutsch"),
+                                ("ko", "한국어"),
+                                ("zh", "中文"),
+                            ] {
+                                let owner = owner.clone();
+                                let key = language_key.clone();
+                                menu = menu.item(PopupMenuItem::new(label).on_click(
+                                    move |_, _, cx| {
+                                        let _ = owner.update(cx, |this, cx| {
+                                            this.input_changed(&key, code, cx)
+                                        });
+                                    },
+                                ));
+                            }
+                            menu
+                        }),
+                    )
+                },
+            );
+        let field_row = match trailing {
+            Some(action) => row()
+                .gap_2()
+                .items_center()
+                .child(field_input.flex_1().min_w(px(0.)))
+                .child(action)
+                .into_any_element(),
+            None => field_input.w_full().into_any_element(),
+        };
         column()
             .gap_1()
             .min_w(px(0.))
@@ -335,57 +435,9 @@ impl SettingsView {
                 div()
                     .text_size(px(14.))
                     .font_weight(gpui_kit::FontWeight::MEDIUM)
-                    .child(label.clone()),
+                    .child(label),
             )
-            .child(
-                Input::new(&state)
-                    .id(gpui_kit::SharedString::from(format!("settings-{name}")))
-                    .accessibility_id(format!("settings-{name}"))
-                    .aria_label(label)
-                    .disabled(disabled)
-                    .h(px(42.))
-                    .when(
-                        matches!(name, "learningLanguage" | "explanationLanguage"),
-                        |input| {
-                            input.suffix(
-                                compact_button(gpui_kit::SharedString::from(format!(
-                                    "language-options-{language_key}"
-                                )))
-                                .ghost()
-                                .icon(IconName::ChevronDown)
-                                .accessibility_label(picker_label)
-                                .disabled(disabled)
-                                .w(px(30.))
-                                .p_0()
-                                .dropdown_menu(
-                                    move |mut menu, _, _| {
-                                        for (code, label) in [
-                                            ("en", "English"),
-                                            ("ja", "日本語"),
-                                            ("es", "Español"),
-                                            ("fr", "Français"),
-                                            ("de", "Deutsch"),
-                                            ("ko", "한국어"),
-                                            ("zh", "中文"),
-                                        ] {
-                                            let owner = owner.clone();
-                                            let key = language_key.clone();
-                                            menu = menu.item(PopupMenuItem::new(label).on_click(
-                                                move |_, _, cx| {
-                                                    let _ = owner.update(cx, |this, cx| {
-                                                        this.input_changed(&key, code, cx)
-                                                    });
-                                                },
-                                            ));
-                                        }
-                                        menu
-                                    },
-                                ),
-                            )
-                        },
-                    )
-                    .w_full(),
-            )
+            .child(field_row)
             .when_some(hint, |view, hint| view.child(muted(hint)))
             .into_any_element()
     }
@@ -418,6 +470,83 @@ impl SettingsView {
             })
             .into_any_element()
     }
+    fn select_choice(
+        &mut self,
+        key: &str,
+        value: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .fields(cx)
+            .get(key)
+            .is_some_and(|current| current == value)
+        {
+            return;
+        }
+        if key == "activeProvider" {
+            self.budget_provider = Some(value.into());
+            if let Some(binding) = self.inputs.get_mut("apiKey") {
+                binding
+                    .state
+                    .update(cx, |input, cx| input.set_value("", window, cx));
+                binding.delivered.clear();
+            }
+        }
+        if key == "retentionInput" && value == "custom" {
+            self.retention_details = true;
+            cx.notify();
+        } else {
+            self.input_changed(key, value, cx);
+        }
+    }
+    fn segmented_choices(
+        &self,
+        name: &str,
+        label: String,
+        choices: Vec<(&'static str, String)>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let current = self.fields(cx).get(name).cloned().unwrap_or_default();
+        let disabled = self.frozen(cx)
+            || (name == "activeProvider"
+                && (self.pending.contains("credential") || self.editing(cx).saving));
+        let selected_index = choices.iter().position(|(value, _)| *value == current);
+        let values: Vec<&'static str> = choices.iter().map(|(value, _)| *value).collect();
+        let options: Vec<SegmentedOption> = choices
+            .into_iter()
+            .map(|(value, text)| SegmentedOption::new(format!("setting-{name}-{value}"), text))
+            .collect();
+        let key = name.to_owned();
+        let owner = cx.entity().downgrade();
+        let control =
+            SegmentedControl::new(gpui_kit::SharedString::from(format!("setting-{name}")))
+                .options(options)
+                .selected_index(selected_index)
+                .disabled(disabled)
+                .self_start()
+                .accessibility_label(label.clone())
+                .on_select(move |ix, window, cx| {
+                    if let Some(&value) = values.get(ix) {
+                        let _ = owner.update(cx, |this, cx| {
+                            this.select_choice(&key, value, window, cx);
+                        });
+                    }
+                });
+        column()
+            .gap_2()
+            .min_w(px(0.))
+            .when(!label.is_empty(), |body| {
+                body.child(
+                    div()
+                        .text_size(px(14.))
+                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                        .child(label),
+                )
+            })
+            .child(control)
+            .into_any_element()
+    }
     fn choices(
         &self,
         name: &str,
@@ -436,6 +565,7 @@ impl SettingsView {
         let key = name.to_owned();
         let owner = cx.entity().downgrade();
         let menu = button(gpui_kit::SharedString::from(format!("setting-{name}")))
+            .flat_surface()
             .label(selected)
             .icon(IconName::ChevronDown)
             .accessibility_id(format!("setting-{name}"))
@@ -453,27 +583,7 @@ impl SettingsView {
                             .checked(value == current)
                             .on_click(move |_, window, cx| {
                                 let _ = owner.update(cx, |this, cx| {
-                                    if this
-                                        .fields(cx)
-                                        .get(&key)
-                                        .is_some_and(|current| current == value)
-                                    {
-                                        return;
-                                    }
-                                    if key == "activeProvider"
-                                        && let Some(binding) = this.inputs.get_mut("apiKey")
-                                    {
-                                        binding.state.update(cx, |input, cx| {
-                                            input.set_value("", window, cx)
-                                        });
-                                        binding.delivered.clear();
-                                    }
-                                    if key == "retentionInput" && value == "custom" {
-                                        this.retention_details = true;
-                                        cx.notify();
-                                    } else {
-                                        this.input_changed(&key, value, cx);
-                                    }
+                                    this.select_choice(&key, value, window, cx);
                                 });
                             }),
                     );

@@ -32,7 +32,10 @@ use editors::{EditorRegistry, FlushPurpose};
 use gpui_kit::assets::IconName;
 use gpui_kit::base::TestSupportExt;
 use gpui_kit::component::button::{ButtonCustomVariant, ButtonVariants};
-use gpui_kit::component::{ActiveTheme, Icon, Sizable, Theme, ThemeMode, spinner::Spinner};
+use gpui_kit::component::{
+    ActiveTheme, Icon, Sizable, Theme, ThemeMode, WindowExt, alert::Alert, badge::Badge,
+    spinner::Spinner,
+};
 use gpui_kit::{
     AppContext, Context, Entity, FontWeight, Subscription, Window, div, prelude::*, px,
 };
@@ -51,6 +54,8 @@ pub(crate) struct DesktopView {
     settings: Entity<settings::SettingsView>,
     ai: Entity<ai::AiView>,
     route: Route,
+    last_study_media: Option<String>,
+    last_nav_index: usize,
     page_motion: Option<motion::pages::Pages>,
     motion_viewport: Option<gpui_kit::Size<gpui_kit::Pixels>>,
     navigation_focus: [gpui_kit::FocusHandle; 4],
@@ -93,6 +98,13 @@ impl DesktopView {
             cx.subscribe_in(&session, window, |this, _, event: &UiEvent, window, cx| {
                 if let UiEvent::Navigate(route) = event {
                     this.navigate(route.clone(), window, cx);
+                }
+                if let UiEvent::OpenSettings(_category) = event {
+                    this.navigate(Route::Settings, window, cx);
+                }
+                if matches!(event, UiEvent::ClearReviewScope) {
+                    this.review
+                        .update(cx, |review, cx| review.set_scope(None, None, cx));
                 }
                 if let UiEvent::StartReview { language, media_id } = event {
                     let target_language = language.clone();
@@ -243,6 +255,8 @@ impl DesktopView {
             settings,
             ai,
             route: Route::Library,
+            last_study_media: None,
+            last_nav_index: 0,
             page_motion: Some(motion::pages::Pages::new(0)),
             motion_viewport: None,
             navigation_focus: std::array::from_fn(|_| cx.focus_handle()),
@@ -259,6 +273,29 @@ impl DesktopView {
             _root: root,
             _subscriptions: vec![subscription, appearance, activation, activity_errors],
         }
+    }
+    fn exit_fullscreen(&mut self, cx: &mut Context<Self>) {
+        let backend = self.session.read(cx).backend.clone();
+        let state = backend.state.clone();
+        let host = backend.host.clone();
+        let request = crate::player::Control {
+            action: "fullscreen".into(),
+            value: Some(0.),
+            start_ms: None,
+            end_ms: None,
+            bounds: None,
+            track_kind: None,
+        };
+        session::run(
+            &backend,
+            cx,
+            async move { crate::commands::playback::player_control(host, &state, request).await },
+            |this, result, _| {
+                if let Err(error) = result {
+                    this.error = Some(error);
+                }
+            },
+        );
     }
     fn navigate(&mut self, route: Route, window: &mut Window, cx: &mut Context<Self>) {
         if self.editors.read(cx).frozen() {
@@ -288,7 +325,18 @@ impl DesktopView {
                 return;
             }
         }
+        self.error = None;
+        if !matches!(route, Route::Study(_)) && window.is_fullscreen() {
+            self.exit_fullscreen(cx);
+        }
+        if route == Route::Review && self.route != Route::Review {
+            let previous = self.route.clone();
+            self.session.update(cx, |session, _| {
+                session.review_return_route = Some(previous);
+            });
+        }
         if let Route::Study(media) = &route {
+            self.last_study_media = Some(media.clone());
             if self
                 .study
                 .as_ref()
@@ -403,10 +451,24 @@ impl DesktopView {
     }
     fn flush_all(&mut self, purpose: FlushPurpose, cx: &mut Context<Self>) -> editors::FlushFuture {
         if self.editors.read(cx).frozen() {
-            return Box::pin(async {
-                Err("Another save or data operation is still running".into())
-            });
+            let error = self
+                .session
+                .read(cx)
+                .text(
+                    "別の保存またはデータ処理が実行中です",
+                    "Another save or data operation is still running",
+                )
+                .to_owned();
+            return Box::pin(async move { Err(error) });
         }
+        let closed_before_save = self
+            .session
+            .read(cx)
+            .text(
+                "入力が保存される前にアプリケーションが終了しました",
+                "The application closed before input was saved",
+            )
+            .to_owned();
         self.session
             .read(cx)
             .backend
@@ -448,11 +510,7 @@ impl DesktopView {
         })
         .detach();
         cx.notify();
-        Box::pin(async move {
-            receiver
-                .await
-                .map_err(|_| "The application closed before input was saved".to_string())?
-        })
+        Box::pin(async move { receiver.await.map_err(|_| closed_before_save)? })
     }
     fn resume(&mut self, cx: &mut Context<Self>) {
         self.session
@@ -643,6 +701,15 @@ impl DesktopView {
                 .update(cx, |editors, cx| editors.recover(&key, cx));
         }
     }
+    fn busy_operation_error(&self, cx: &gpui_kit::App) -> String {
+        self.session
+            .read(cx)
+            .text(
+                "別のデータ処理が実行中です",
+                "Another data operation is still running",
+            )
+            .into()
+    }
     fn discard_draft(
         &mut self,
         item: recovery::RecoveryItem,
@@ -650,9 +717,8 @@ impl DesktopView {
         cx: &mut Context<Self>,
     ) {
         if self.transfer_pending || self.close_pending || self.editors.read(cx).frozen() {
-            let _ = view.update(cx, |view, cx| {
-                view.finish(Err("Another data operation is still running".into()), cx)
-            });
+            let error = self.busy_operation_error(cx);
+            let _ = view.update(cx, |view, cx| view.finish(Err(error), cx));
             return;
         }
         let key = if let recovery::RecoveryItem::Ui(draft) = &item {
@@ -711,7 +777,7 @@ impl DesktopView {
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
         if self.transfer_pending || self.close_pending || self.editors.read(cx).frozen() {
-            return Err("Another data operation is still running".into());
+            return Err(self.busy_operation_error(cx));
         }
         self.transfer_pending = true;
         let purpose = match &request {
@@ -774,9 +840,17 @@ impl DesktopView {
     }
     fn prepare_candidate(&mut self, request: session::CandidateRequest, cx: &mut Context<Self>) {
         if self.transfer_pending || self.close_pending || self.editors.read(cx).frozen() {
-            request.finish(Err("Another data operation is still running".into()));
+            request.finish(Err(self.busy_operation_error(cx)));
             return;
         }
+        let closed_error = self
+            .session
+            .read(cx)
+            .text(
+                "アプリケーションのウィンドウが閉じました",
+                "The application window closed",
+            )
+            .to_owned();
         self.transfer_pending = true;
         let flush = self.flush_all(FlushPurpose::Export, cx);
         let backend = self.session.read(cx).backend.clone();
@@ -805,7 +879,7 @@ impl DesktopView {
                 })
                 .is_err()
             {
-                request.finish(Err("The application window closed".into()));
+                request.finish(Err(closed_error));
             }
         })
         .detach();
@@ -818,7 +892,7 @@ impl DesktopView {
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
         if self.transfer_pending || self.close_pending || self.editors.read(cx).frozen() {
-            return Err("Another data operation is still running".into());
+            return Err(self.busy_operation_error(cx));
         }
         self.transfer_pending = true;
         let flush = self.flush_all(FlushPurpose::Export, cx);
@@ -843,6 +917,9 @@ impl DesktopView {
                     result = this
                         .sources
                         .update(cx, |sources, cx| sources.retire_media(&id, cx));
+                    if this.last_study_media.as_deref() == Some(id.as_str()) {
+                        this.last_study_media = None;
+                    }
                     if matches!(&this.route,Route::Study(current) if current==&id) {
                         this.study.take();
                         this.route = Route::Library;
@@ -873,6 +950,8 @@ impl DesktopView {
         self.library
             .update(cx, |library, cx| library.invalidate_after_restore(cx))?;
         self.study.take();
+        self.last_study_media = None;
+        self.last_nav_index = 0;
         let _ = self.session.read(cx).backend.state.hide_player_surface();
         self.route = Route::Library;
         self.cards = cx.new(|cx| {
@@ -957,14 +1036,31 @@ impl Render for DesktopView {
                 _ => self.library.clone().into_any_element(),
             }
         };
+        if let Some(index) = route_index {
+            self.last_nav_index = index;
+        }
         let selection = gpui_kit::base::motion::transition(
             "main-selection",
-            route_index.unwrap_or(0) as f32,
+            self.last_nav_index as f32,
             motion::enter(if resized {
                 Duration::ZERO
             } else {
                 motion::SELECTION
             }),
+            window,
+            cx,
+        );
+        let indicator_reveal = motion::reveal(
+            "main-selection-reveal",
+            route_index.is_some(),
+            if resized {
+                Duration::ZERO
+            } else if route_index.is_some() {
+                motion::ENTER
+            } else {
+                motion::EXIT
+            },
+            motion::resizing_easing(),
             window,
             cx,
         );
@@ -987,6 +1083,19 @@ impl Render for DesktopView {
         let theme = cx.theme();
         let compact = window.viewport_size().width < px(1100.);
         let icon_navigation = window.viewport_size().width < px(850.);
+        let back_to_study = if !matches!(self.route, Route::Study(_)) && !icon_navigation {
+            self.last_study_media.as_ref().and_then(|id| {
+                session
+                    .snapshot
+                    .as_ref()?
+                    .media
+                    .iter()
+                    .find(|media| media.id == *id)
+                    .map(|media| (id.clone(), media.title.clone()))
+            })
+        } else {
+            None
+        };
         div()
             .track_focus(&self.page_focus)
             .size_full()
@@ -994,6 +1103,22 @@ impl Render for DesktopView {
             .flex_col()
             .text_color(cx.theme().foreground)
             .bg(cx.theme().background)
+            .on_key_down(
+                cx.listener(|this, event: &gpui_kit::KeyDownEvent, window, cx| {
+                    if window.is_fullscreen()
+                        && !matches!(this.route, Route::Study(_))
+                        && !event.is_held
+                        && event.keystroke.key == "escape"
+                        && event.keystroke.modifiers == Default::default()
+                        && !event.prefer_character_input
+                        && gpui_kit::base::active_focus_trap(window, cx).is_none()
+                        && window.focused_input(cx).is_none()
+                    {
+                        this.exit_fullscreen(cx);
+                        cx.stop_propagation();
+                    }
+                }),
+            )
             .when(!window.is_fullscreen(), |root| {
                 root.child(
                     style::row()
@@ -1089,6 +1214,7 @@ impl Render for DesktopView {
                                                 _ => unreachable!(),
                                             };
                                             Button::new(id)
+                                                .flat_surface()
                                                 .track_focus(&self.navigation_focus[focus_index])
                                                 .custom(
                                                     ButtonCustomVariant::new(cx)
@@ -1165,20 +1291,33 @@ impl Render for DesktopView {
                                                 .accessibility_id(format!("nav-{id}"))
                                                 .on_click(cx.listener(
                                                     move |this, _, window, cx| {
+                                                        if route == Route::Review {
+                                                            this.session.update(
+                                                                cx,
+                                                                |session, cx| {
+                                                                    session.clear_review_scope(cx);
+                                                                },
+                                                            );
+                                                        }
                                                         this.navigate(route.clone(), window, cx)
                                                     },
                                                 ))
                                         },
                                     ),
                                 )
-                                .when(route_index.is_some(), |navigation| {
+                                .when(indicator_reveal > 0., |navigation| {
                                     navigation.child(
                                         div()
+                                            .id("main-selection-indicator")
+                                            .test_support()
                                             .absolute()
                                             .bottom_0()
                                             .h(px(3.))
-                                            .left(gpui_kit::relative(selection / 4.))
-                                            .w(gpui_kit::relative(0.25))
+                                            .left(gpui_kit::relative(
+                                                (selection + 0.5 * (1. - indicator_reveal)) / 4.,
+                                            ))
+                                            .w(gpui_kit::relative(0.25 * indicator_reveal))
+                                            .opacity(indicator_reveal)
                                             .bg(theme.primary),
                                     )
                                 }),
@@ -1188,6 +1327,23 @@ impl Render for DesktopView {
                                 .flex_1()
                                 .justify_end()
                                 .gap(px(8.))
+                                .when_some(back_to_study, |row, (media_id, media_title)| {
+                                    row.child(
+                                        style::compact_button("back-to-study")
+                                            .ghost()
+                                            .px(px(8.))
+                                            .label(session.text("学習に戻る", "Back to Study"))
+                                            .tooltip(media_title)
+                                            .accessibility_id("back-to-study")
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.navigate(
+                                                    Route::Study(media_id.clone()),
+                                                    window,
+                                                    cx,
+                                                )
+                                            })),
+                                    )
+                                })
                                 .child(
                                     style::button("activity")
                                         .ghost()
@@ -1197,8 +1353,8 @@ impl Render for DesktopView {
                                         .child(
                                             style::row()
                                                 .gap(px(8.))
-                                                .child(
-                                                    if activity.running > 0
+                                                .child({
+                                                    let glyph = if activity.running > 0
                                                         && activity.problem.is_none()
                                                     {
                                                         Spinner::new()
@@ -1214,43 +1370,45 @@ impl Render for DesktopView {
                                                                     icon.text_color(theme.danger)
                                                                 },
                                                             )
+                                                            .when(
+                                                                activity.problem.is_none()
+                                                                    && activity.attention > 0,
+                                                                |icon| {
+                                                                    icon.text_color(theme.warning)
+                                                                },
+                                                            )
                                                             .into_any_element()
-                                                    },
-                                                )
+                                                    };
+                                                    let indicator_color =
+                                                        if activity.problem.is_some() {
+                                                            theme.danger
+                                                        } else if activity.attention > 0 {
+                                                            theme.warning
+                                                        } else {
+                                                            theme.primary
+                                                        };
+                                                    if activity.running > 0 {
+                                                        Badge::new()
+                                                            .count(activity.running)
+                                                            .max(99)
+                                                            .color(indicator_color)
+                                                            .child(glyph)
+                                                            .into_any_element()
+                                                    } else if activity.problem.is_some()
+                                                        || activity.attention > 0
+                                                    {
+                                                        Badge::new()
+                                                            .dot()
+                                                            .color(indicator_color)
+                                                            .child(glyph)
+                                                            .into_any_element()
+                                                    } else {
+                                                        glyph
+                                                    }
+                                                })
                                                 .when(!compact, |row| {
                                                     row.child(session.text("処理状況", "Activity"))
-                                                })
-                                                .child(
-                                                    div()
-                                                        .rounded(px(5.))
-                                                        .w(px(30.))
-                                                        .flex_shrink_0()
-                                                        .text_center()
-                                                        .text_size(px(12.))
-                                                        .font_features(style::tabular_numbers())
-                                                        .bg(theme.accent)
-                                                        .text_color(theme.primary)
-                                                        .when(activity.running == 0, |badge| {
-                                                            badge.invisible()
-                                                        })
-                                                        .child(if activity.running > 99 {
-                                                            "99+".into()
-                                                        } else {
-                                                            activity.running.to_string()
-                                                        }),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .w(px(8.))
-                                                        .flex_shrink_0()
-                                                        .text_center()
-                                                        .text_color(theme.danger)
-                                                        .font_weight(FontWeight::BOLD)
-                                                        .when(activity.problem.is_none(), |badge| {
-                                                            badge.invisible()
-                                                        })
-                                                        .child("!"),
-                                                ),
+                                                }),
                                         )
                                         .accessibility_id("nav-activity")
                                         .on_click(cx.listener(|this, _, window, cx| {
@@ -1312,13 +1470,41 @@ impl Render for DesktopView {
                         self.error.clone().or(session.error.clone()),
                         |body, error| {
                             body.child(
-                                div()
-                                    .p_3()
+                                style::row()
+                                    .justify_between()
+                                    .items_center()
+                                    .px_3()
+                                    .py_2()
+                                    .gap_2()
                                     .border_t_1()
                                     .border_color(cx.theme().danger)
                                     .bg(cx.theme().background)
-                                    .text_color(cx.theme().danger)
-                                    .child(error),
+                                    .child(
+                                        div().flex_1().min_w(px(0.)).child(
+                                            Alert::error("shell-error", error).banner().small(),
+                                        ),
+                                    )
+                                    .child(
+                                        style::icon_button(
+                                            "dismiss-error",
+                                            IconName::X,
+                                            session.text("エラーを閉じる", "Dismiss error"),
+                                        )
+                                        .h(px(28.))
+                                        .w(px(28.))
+                                        .flex_shrink_0()
+                                        .accessibility_id("dismiss-error")
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| {
+                                                this.error = None;
+                                                this.session.update(cx, |session, cx| {
+                                                    session.error = None;
+                                                    cx.notify();
+                                                });
+                                                cx.notify();
+                                            }),
+                                        ),
+                                    ),
                             )
                         },
                     ),

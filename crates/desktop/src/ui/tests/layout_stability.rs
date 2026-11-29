@@ -357,3 +357,221 @@ fn discard_confirmation_preserves_its_target_and_announces_the_current_action(
         harness.close(cx);
     }
 }
+
+#[gpui_kit::test]
+fn attention_indicator_and_error_dismiss_keep_header_controls_in_place(cx: &mut TestAppContext) {
+    let harness = Harness::open(cx);
+    let ids = [
+        "activity",
+        "locale-toggle",
+        "theme-toggle",
+        "library",
+        "review",
+    ];
+    let before = geometry(&harness, cx, &ids);
+    harness.update(cx, |root, _, cx| {
+        root.session.update(cx, |session, cx| {
+            let mut snapshot = commands::ai::get_app_snapshot(&harness.state).unwrap();
+            snapshot.jobs.push(crate::application::ai::JobSummary {
+                provider: surtitle_core::AiProvider::Vertex,
+                id: "attention-job".into(),
+                media_id: Some("ui-media".into()),
+                kind: "translate".into(),
+                status: "paused".into(),
+                progress: 0.5,
+                request_counts: Default::default(),
+                execution_outcome: None,
+                message: None,
+                created_at: "2026-01-01T00:00:00Z".into(),
+                pending_results: 2,
+                transcript_review: false,
+                has_transcript_result: false,
+                needs_attention: true,
+                result_state: "pending_review".into(),
+                issue: None,
+                automatic_transcript: false,
+                transcription_ranges: vec![],
+                retry: None,
+                pacing: None,
+            });
+            session.snapshot = Some(std::sync::Arc::new(snapshot));
+            let status = super::super::activity_window::ActivityStatus::read(session);
+            assert_eq!(status.attention, 1);
+            assert!(status.label(session).contains("1 items need attention"));
+            cx.notify();
+        });
+    });
+    assert_eq!(before, geometry(&harness, cx, &ids));
+
+    harness.update(cx, |root, _, cx| {
+        root.error = Some("Shell error".into());
+        root.session.update(cx, |session, cx| {
+            session.error = Some("Session error".into());
+            cx.notify();
+        });
+        cx.notify();
+    });
+    cx.update_window(harness.window, |_, window, app| {
+        window.render_frame(app);
+        window.click("dismiss-error", app);
+        window.render_frame(app);
+        assert!(window.try_find("dismiss-error").is_none());
+    })
+    .unwrap();
+    harness.update(cx, |root, window, cx| {
+        assert_eq!(root.error, None);
+        assert_eq!(root.session.read(cx).error, None);
+        root.error = Some("Cleared by navigate".into());
+        root.navigate(Route::Cards, window, cx);
+        assert_eq!(root.error, None);
+    });
+    harness.close(cx);
+}
+
+#[gpui_kit::test]
+fn back_to_study_appears_after_studying_and_clears_after_restore(cx: &mut TestAppContext) {
+    let harness = Harness::open(cx);
+    cx.update_window(harness.window, |_, window, app| {
+        window.render_frame(app);
+        assert!(window.try_find("back-to-study").is_none());
+    })
+    .unwrap();
+    harness.update(cx, |root, window, cx| {
+        root.navigate(Route::Study("ui-media".into()), window, cx);
+        root.navigate(Route::Cards, window, cx);
+    });
+    cx.update_window(harness.window, |_, window, app| {
+        window.render_frame(app);
+        assert!(window.find("back-to-study").visible());
+    })
+    .unwrap();
+    cx.simulate_window_resize(harness.window, size(px(720.), px(1000.)));
+    cx.update_window(harness.window, |_, window, app| {
+        window.render_frame(app);
+        assert!(window.try_find("back-to-study").is_none());
+    })
+    .unwrap();
+    cx.simulate_window_resize(harness.window, size(px(1600.), px(1000.)));
+    cx.update_window(harness.window, |_, window, app| {
+        window.render_frame(app);
+        window.click("back-to-study", app);
+    })
+    .unwrap();
+    let flush = harness.update(cx, |root, _, cx| {
+        assert_eq!(root.route, Route::Study("ui-media".into()));
+        root.flush_all(FlushPurpose::Restore, cx)
+    });
+    let flushed = std::rc::Rc::new(std::cell::Cell::new(false));
+    let flag = flushed.clone();
+    cx.spawn(async move |_| {
+        flush.await.unwrap();
+        flag.set(true);
+    })
+    .detach();
+    harness.wait(cx, "restore flush drained", |_, _| flushed.get());
+    harness.update(cx, |root, window, cx| {
+        drop(root.reset_after_restore(window, cx).unwrap());
+        root.resume(cx);
+    });
+    harness.wait(cx, "restored snapshot", |root, app| {
+        root.session.read(app).snapshot.is_some()
+    });
+    harness.update(cx, |root, window, cx| {
+        assert!(root.session.read(cx).pending_study_target.is_none());
+        assert!(root.session.read(cx).study_memo.is_none());
+        assert!(root.session.read(cx).review_return_route.is_none());
+        root.navigate(Route::Cards, window, cx);
+    });
+    cx.update_window(harness.window, |_, window, app| {
+        window.render_frame(app);
+        assert!(window.try_find("back-to-study").is_none());
+    })
+    .unwrap();
+    harness.close(cx);
+}
+
+#[gpui_kit::test]
+fn settings_controls_keep_intrinsic_widths_on_wide_viewport(cx: &mut TestAppContext) {
+    let harness = Harness::open(cx);
+    cx.simulate_window_resize(harness.window, size(px(1600.), px(1000.)));
+    harness.route(cx, "settings");
+    harness.wait_window(cx, harness.window, "settings learning controls", |window| {
+        window
+            .try_find("settings-review-autoplay-audio")
+            .is_some_and(|node| node.visible())
+    });
+    cx.update_window(harness.window, |_, window, app| {
+        window.render_frame(app);
+        assert!(
+            window.find("settings-review-autoplay-audio").bounds().size.width < px(420.),
+            "autoplay switch must not stretch full card width: {:?}",
+            window.find("settings-review-autoplay-audio").bounds()
+        );
+        assert!(
+            window.find("settings-sentence-pause").bounds().size.width < px(420.),
+            "sentence-pause switch must not stretch full card width: {:?}",
+            window.find("settings-sentence-pause").bounds()
+        );
+        assert!(
+            window.find("setting-captionGapMode").bounds().size.width < px(520.),
+            "captionGapMode segmented control must not stretch full card width: {:?}",
+            window.find("setting-captionGapMode").bounds()
+        );
+
+        window.click("settings-tab-appearance", app);
+        window.render_frame(app);
+        assert!(
+            window.find("setting-locale").bounds().size.width < px(320.),
+            "locale segmented control must keep intrinsic width: {:?}",
+            window.find("setting-locale").bounds()
+        );
+        assert!(
+            window.find("setting-theme").bounds().size.width < px(420.),
+            "theme segmented control must keep intrinsic width: {:?}",
+            window.find("setting-theme").bounds()
+        );
+        assert!(
+            window.find("setting-motionPreference").bounds().size.width < px(520.),
+            "motionPreference segmented control must keep intrinsic width: {:?}",
+            window.find("setting-motionPreference").bounds()
+        );
+
+        window.click("settings-tab-ai", app);
+        window.render_frame(app);
+        assert!(
+            window.find("setting-activeProvider").bounds().size.width < px(320.),
+            "activeProvider segmented control must keep intrinsic width: {:?}",
+            window.find("setting-activeProvider").bounds()
+        );
+        assert!(
+            window.find("vertex-credential-import").bounds().size.width < px(420.),
+            "vertex-credential-import button must keep intrinsic width: {:?}",
+            window.find("vertex-credential-import").bounds()
+        );
+        assert!(
+            window.find("vertex-recommended-models").bounds().size.width < px(460.),
+            "vertex-recommended-models button must keep intrinsic width: {:?}",
+            window.find("vertex-recommended-models").bounds()
+        );
+        assert!(
+            window.find("model-discovery").bounds().size.width < px(420.),
+            "model-discovery button must keep intrinsic width: {:?}",
+            window.find("model-discovery").bounds()
+        );
+
+        window.click("settings-tab-data", app);
+        window.render_frame(app);
+        let transfer = window.find("settings-transfer").bounds();
+        let recovery = window.find("settings-recovery").bounds();
+        assert!(
+            transfer.size.width < px(360.) && recovery.size.width < px(360.),
+            "data panel buttons must keep intrinsic widths: transfer={transfer:?}, recovery={recovery:?}"
+        );
+        assert!(
+            (transfer.origin.y - recovery.origin.y).abs() < px(2.),
+            "data panel buttons should sit on one action row on wide viewports: transfer={transfer:?}, recovery={recovery:?}"
+        );
+    })
+    .unwrap();
+    harness.close(cx);
+}

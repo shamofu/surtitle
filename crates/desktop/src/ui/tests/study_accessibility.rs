@@ -47,7 +47,7 @@ fn caption_and_transcript_expose_updated_text_and_only_visible_translations(
     open_study(&harness, cx);
     cx.update_window(harness.window, |_, window, app| {
         assert_caption_and_transcript(window, "Make yourself at home.", None);
-        window.click("transcript-translation", app);
+        window.click("caption-translation", app);
         assert_caption_and_transcript(
             window,
             "Make yourself at home.",

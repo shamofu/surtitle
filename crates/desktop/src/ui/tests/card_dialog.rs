@@ -61,6 +61,25 @@ fn playback_settings_escape_preserves_menu_priority_and_closes_the_owned_dialog(
             .try_find("playback-settings")
             .is_some_and(|button| button.visible())
     });
+    harness.update(cx, |root, _, cx| {
+        if let Some(study) = &root.study {
+            study.update(cx, |study, cx| study.mark_load_succeeded_for_test(cx));
+        }
+        root.session.update(cx, |session, cx| {
+            session.player.ready = true;
+            session.player.media_id = Some("ui-media".into());
+            session.player.tracks = vec![crate::player::Track {
+                id: 1,
+                kind: "audio".into(),
+                title: "Main".into(),
+                language: Some("en".into()),
+                selected: true,
+                ff_index: Some(0),
+                external: false,
+            }];
+            cx.notify();
+        });
+    });
     for nested_menu in [true, false] {
         cx.update_window(harness.window, |_, window, app| {
             window.click("playback-settings", app)
@@ -77,8 +96,9 @@ fn playback_settings_escape_preserves_menu_priority_and_closes_the_owned_dialog(
         });
         cx.update_window(dialog, |_, window, app| {
             window.render_frame(app);
+            assert!(window.find("caption-gap-mode").visible());
             if nested_menu {
-                window.click("caption-gap-mode", app);
+                window.click("playback-track-audio", app);
                 assert!(
                     !window
                         .find_all_by_role(gpui_kit::accesskit::Role::Menu)
@@ -288,6 +308,95 @@ fn card_dialog_keeps_unfinished_input_and_editor_owner_across_close_and_reopen(
             .card
             .term,
         "at home"
+    );
+    harness.close(cx);
+}
+
+#[gpui_kit::test]
+fn card_dialog_clean_delete_closes_without_error_and_suspend_updates_label(
+    cx: &mut TestAppContext,
+) {
+    let harness = Harness::open(cx);
+    harness.route(cx, "cards");
+    cx.update_window(harness.window, |_, window, app| {
+        window.click(("edit-card", 0usize), app);
+    })
+    .unwrap();
+    harness.wait(cx, "owned phrase editor dialog", |_, app| {
+        app.windows().len() == 2
+    });
+    let dialog = cx.read(|app| {
+        app.windows()
+            .into_iter()
+            .find(|window| *window != harness.window)
+            .unwrap()
+    });
+    harness.wait_window(cx, dialog, "card editor ready", |window| {
+        window.try_find("suspend-card").is_some_and(|btn| {
+            btn.disabled() != Some(true) && btn.label() == Some("Suspend review")
+        })
+    });
+    cx.update_window(dialog, |_, window, app| {
+        window.click("suspend-card", app);
+    })
+    .unwrap();
+    harness.wait_window(
+        cx,
+        dialog,
+        "suspend label flips to Resume review",
+        |window| {
+            window
+                .try_find("suspend-card")
+                .is_some_and(|btn| btn.label() == Some("Resume review"))
+        },
+    );
+
+    let form = cx.read(|app| {
+        harness
+            .view
+            .read(app)
+            .cards
+            .read(app)
+            .form("ui-card")
+            .unwrap()
+    });
+    cx.update(|app| {
+        form.update(app, |form, cx| form.delete_with(async { false }, cx));
+    });
+    harness.drain_callbacks(cx);
+    assert_eq!(cx.read(|app| app.windows().len()), 2);
+    assert_eq!(
+        cx.read(|app| harness
+            .view
+            .read(app)
+            .cards
+            .read(app)
+            .error()
+            .map(str::to_owned)),
+        None
+    );
+
+    cx.update(|app| {
+        form.update(app, |form, cx| form.delete_with(async { true }, cx));
+    });
+    harness.wait(cx, "confirmed delete closes card dialog", |_, app| {
+        app.windows().len() == 1
+    });
+    assert_eq!(
+        cx.read(|app| harness
+            .view
+            .read(app)
+            .cards
+            .read(app)
+            .error()
+            .map(str::to_owned)),
+        None
+    );
+    assert!(
+        commands::ai::get_app_snapshot(&harness.state)
+            .unwrap()
+            .cards
+            .is_empty()
     );
     harness.close(cx);
 }

@@ -114,10 +114,9 @@ async fn recovered_list_keeps_raw_orphan_input_readable_without_mutating_learnin
         .find(|row| matches!(row,RecoveryItem::Ui(draft) if draft.archive_id.is_none()))
         .unwrap();
     assert!(orphan.can_recover());
-    let copied: std::collections::BTreeMap<String, String> =
-        serde_json::from_str(&orphan.text()).unwrap();
-    assert_eq!(copied["term"], "  unfinished 日本語  ");
-    assert!(!copied.contains_key("baseRevision"));
+    let copied = orphan.text(false);
+    assert!(copied.contains("Phrase:   unfinished 日本語  "));
+    assert!(!copied.contains("baseRevision"));
     let archived = rows
         .iter()
         .find(|row| matches!(row,RecoveryItem::Ui(draft) if draft.archive_id==archived.archive_id))
@@ -182,4 +181,39 @@ async fn source_discard_rejects_a_changed_draft_without_touching_subtitles() {
             .is_empty()
     );
     assert_eq!(store.list_segments("media").unwrap()[0].text, "Original");
+}
+
+#[test]
+fn recovery_item_formats_readable_localized_fields_without_raw_json() {
+    let ai = RecoveryItem::Ai(AiContinuation {
+        provider: surtitle_core::AiProvider::Vertex,
+        ai_configuration_generation: 1,
+        id: "cont-1".into(),
+        media_id: "media-1".into(),
+        kind: "transcribe".into(),
+        start: "00:01".into(),
+        end: "00:05".into(),
+        whole_media: false,
+        focus_term: "example phrase".into(),
+        models: Default::default(),
+        model_inputs: Default::default(),
+        preparation_id: None,
+        quote_id: None,
+        source_cue_ids: vec!["c1".into(), "c2".into()],
+        source_revision: None,
+        source_media_signature: None,
+        updated_at_ms: 1_700_000_000_000,
+    });
+    let ja_text = ai.text(true);
+    assert!(ja_text.contains("処理内容: 文字起こし"));
+    assert!(ja_text.contains("AI サービス: Vertex AI"));
+    assert!(ja_text.contains("範囲: 00:01 – 00:05"));
+    assert!(ja_text.contains("対象の言葉: example phrase"));
+    assert!(!ja_text.contains('{'));
+
+    let en_text = ai.text(false);
+    assert!(en_text.contains("Task: Transcription"));
+    assert!(en_text.contains("Range: 00:01 – 00:05"));
+    assert!(en_text.contains("Selected subtitles: 2"));
+    assert!(!en_text.contains('{'));
 }

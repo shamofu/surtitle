@@ -91,6 +91,24 @@ pub(crate) fn run<V: 'static, T: Send + 'static>(
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct StudyTarget {
+    pub media_id: String,
+    pub cue_id: Option<String>,
+    pub position_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct StudyUiMemo {
+    pub media_id: String,
+    pub companion_open: bool,
+    pub companion_width: Option<u32>,
+    pub search: String,
+    pub marked_only: bool,
+    pub show_translation: bool,
+    pub follow: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Route {
     Library,
     Study(String),
@@ -107,6 +125,8 @@ pub(crate) enum UiEvent {
     Snapshot,
     Playback,
     Navigate(Route),
+    OpenSettings(&'static str),
+    ClearReviewScope,
     SurfaceClick,
     Transfer,
     Recovery,
@@ -162,6 +182,9 @@ pub(crate) struct Session {
     pub preparation: Option<surtitle_ai::PreparationProgress>,
     pub ai_runtime: Option<crate::application::ai::runtime::RuntimeSnapshot>,
     pub operations: Vec<crate::application::operations::OperationProgress>,
+    pub pending_study_target: Option<StudyTarget>,
+    pub study_memo: Option<StudyUiMemo>,
+    pub review_return_route: Option<Route>,
     checkpoint: Option<ChangeCheckpoint>,
     last_event: Option<(String, u64)>,
     refreshing: bool,
@@ -180,6 +203,9 @@ impl Session {
             preparation: None,
             ai_runtime: None,
             operations: vec![],
+            pending_study_target: None,
+            study_memo: None,
+            review_return_route: None,
             checkpoint: None,
             last_event: None,
             refreshing: false,
@@ -220,6 +246,18 @@ impl Session {
     }
     pub fn navigate(&mut self, route: Route, cx: &mut Context<Self>) {
         cx.emit(UiEvent::Navigate(route));
+    }
+    pub fn open_study_at(&mut self, target: StudyTarget, cx: &mut Context<Self>) {
+        let media_id = target.media_id.clone();
+        self.pending_study_target = Some(target);
+        cx.emit(UiEvent::Navigate(Route::Study(media_id)));
+        cx.notify();
+    }
+    pub fn open_settings(&mut self, category: &'static str, cx: &mut Context<Self>) {
+        cx.emit(UiEvent::OpenSettings(category));
+    }
+    pub fn clear_review_scope(&mut self, cx: &mut Context<Self>) {
+        cx.emit(UiEvent::ClearReviewScope);
     }
     pub fn start_review(
         &mut self,
@@ -290,6 +328,9 @@ impl Session {
         self.preparation = None;
         self.ai_runtime = None;
         self.operations.clear();
+        self.pending_study_target = None;
+        self.study_memo = None;
+        self.review_return_route = None;
         self.player = PlayerState::default();
         self.refresh(cx);
         cx.notify();

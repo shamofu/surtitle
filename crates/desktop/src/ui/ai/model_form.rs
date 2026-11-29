@@ -3,7 +3,7 @@
 //! are separate; an estimate uses only a fully validated preference snapshot.
 use super::persistence::Persistence;
 use super::{locale_format, localized};
-use crate::ui::style::Button;
+use crate::ui::style::{Button, SegmentedControl, SegmentedOption};
 use crate::{
     commands,
     ui::{
@@ -13,8 +13,10 @@ use crate::{
 };
 use gpui_kit::base::Disableable;
 use gpui_kit::component::{
-    ActiveTheme,
+    ActiveTheme, Sizable,
+    alert::Alert,
     input::{Input, InputEditsEvent, InputState},
+    switch::Switch,
 };
 use gpui_kit::{AppContext, Context, Entity, EventEmitter, Subscription, Window, prelude::*};
 use std::collections::{BTreeMap, HashMap};
@@ -167,7 +169,10 @@ impl ModelForm {
     }
     pub fn selected(&self, cx: &gpui_kit::App) -> Result<AiModelPreference, String> {
         if self.busy {
-            return Err("Wait for model or price lookup to finish".into());
+            return Err(
+                "モデルまたは料金の取得が完了するまでお待ちください。 / Wait for model or price lookup to finish."
+                    .into(),
+            );
         }
         let configured = self
             .session
@@ -191,8 +196,10 @@ impl ModelForm {
             .get(&self.key())
             .filter(|raw| raw.get("enabled").is_some_and(|v| v == "true"))
         else {
-            return base
-                .ok_or_else(|| "Choose a configured model or enable a request override".into());
+            return base.ok_or_else(|| {
+                "AI設定でモデルを選ぶか、この要求で上書きを有効にしてください。 / Choose a configured model or enable a request override."
+                    .into()
+            });
         };
         let base = base.unwrap_or(AiModelPreference {
             model_id: String::new(),
@@ -244,9 +251,7 @@ impl ModelForm {
         let raw = self.raw.entry(key.clone()).or_insert(defaults).clone();
         for name in [
             "modelId",
-            "transcriptionMode",
             "maxOutputTokens",
-            "thinkingLevel",
             "thinkingBudget",
             "inputPrice",
             "outputPrice",
@@ -376,13 +381,54 @@ impl ModelForm {
                         let mut model = model;
                         model.price = lookup.price;
                         this.models.insert(purpose, model);
-                        this.error=(!lookup.complete).then(||"Published price lookup is incomplete; review the candidates or set rates manually".into());
+                        this.error=(!lookup.complete).then(||"公開単価の取得が不完全です。候補を確認するか手動で設定してください。 / Published price lookup is incomplete; review the candidates or set rates manually.".into());
                         this.emit(cx);
                     }
                     Err(error) => this.error = Some(error),
                 }
             },
         );
+    }
+}
+
+struct SegmentedField<'a> {
+    id: &'static str,
+    field: &'static str,
+    label: String,
+    scope: &'a str,
+    current: &'a str,
+    choices: Vec<(&'static str, String)>,
+}
+
+impl ModelForm {
+    fn render_segmented_field(
+        &self,
+        spec: SegmentedField<'_>,
+        cx: &Context<Self>,
+    ) -> gpui_kit::Div {
+        let selected = spec.choices.iter().position(|(v, _)| *v == spec.current);
+        let values: Vec<&'static str> = spec.choices.iter().map(|(v, _)| *v).collect();
+        let owner = cx.entity().downgrade();
+        let id = spec.id;
+        let field = spec.field;
+        column().gap_1().child(spec.label.clone()).child(
+            SegmentedControl::new(id)
+                .self_start()
+                .options(spec.choices.into_iter().map(|(v, text)| {
+                    let suffix = if v.is_empty() { "default" } else { v };
+                    SegmentedOption::new(format!("{id}-{suffix}"), text)
+                }))
+                .selected_index(selected)
+                .disabled(self.frozen())
+                .accessibility_label(format!("{} · {}", spec.scope, spec.label))
+                .on_select(move |ix, _, cx| {
+                    if let Some(value) = values.get(ix) {
+                        let _ = owner.update(cx, |this, cx| {
+                            this.changed(field, (*value).into(), cx);
+                        });
+                    }
+                }),
+        )
     }
 }
 fn selection_base(
@@ -481,43 +527,56 @@ fn parse_model(
     let value = |key: &str| raw.get(key).map(String::as_str).unwrap_or("");
     let id = value("modelId").trim();
     if id.is_empty() {
-        return Err("Enter a model ID".into());
+        return Err("モデルIDを入力してください。 / Enter a model ID.".into());
     }
-    let tokens = integer(value("maxOutputTokens"), 1, 1_048_576)
-        .ok_or("Output tokens must be a complete integer between 1 and 1,048,576")?;
+    let tokens = integer(value("maxOutputTokens"), 1, 1_048_576).ok_or(
+        "出力上限トークンは1〜1,048,576の整数で入力してください。 / Output tokens must be a complete integer between 1 and 1,048,576.",
+    )?;
     let level = value("thinkingLevel").trim().to_ascii_uppercase();
     if !["", "MINIMAL", "LOW", "MEDIUM", "HIGH", "XHIGH"].contains(&level.as_str()) {
-        return Err("Thinking level must be empty, minimal, low, medium, high or xhigh".into());
+        return Err(
+            "思考レベルは空欄・minimal・low・medium・high・xhighのいずれかを指定してください。 / Thinking level must be empty, minimal, low, medium, high or xhigh."
+                .into(),
+        );
     }
     let budget = if value("thinkingBudget").is_empty() {
         None
     } else {
         Some(
-            integer(value("thinkingBudget"), 0, 65536)
-                .ok_or("Thinking budget must be an integer between 0 and 65,536")?
-                as i32,
+            integer(value("thinkingBudget"), 0, 65536).ok_or(
+                "思考トークン予算は0〜65,536の整数で入力してください。 / Thinking budget must be an integer between 0 and 65,536.",
+            )? as i32,
         )
     };
     if !level.is_empty() && budget.is_some() {
-        return Err("Choose a thinking level or a token budget, not both".into());
+        return Err(
+            "思考レベルと思考トークン予算はどちらか一方のみ指定してください。 / Choose a thinking level or a token budget, not both."
+                .into(),
+        );
     }
     let mode = value("transcriptionMode");
     if !["transcribe", "subtitles"].contains(&mode) {
-        return Err("Use a supported transcription mode".into());
+        return Err(
+            "対応している文字起こしモードを選択してください。 / Use a supported transcription mode."
+                .into(),
+        );
     }
     if provider == AiProvider::Openai && budget.is_some() {
-        return Err("OpenAI uses thinking levels, not a thinking token budget".into());
+        return Err(
+            "OpenAIでは思考トークン予算ではなく思考レベルを指定してください。 / OpenAI uses thinking levels, not a thinking token budget."
+                .into(),
+        );
     }
     if provider == AiProvider::Vertex && id.to_ascii_lowercase().starts_with("gemini-4-") {
         if budget.is_some() {
             return Err(
-                "Gemini 4 uses thinking levels (LOW, MEDIUM, HIGH, XHIGH), not a thinking token budget"
+                "Gemini 4では思考トークン予算ではなく思考レベル（LOW・MEDIUM・HIGH・XHIGH）を使用してください。 / Gemini 4 uses thinking levels (LOW, MEDIUM, HIGH, XHIGH), not a thinking token budget."
                     .into(),
             );
         }
         if level == "MINIMAL" {
             return Err(
-                "Gemini 4 does not support MINIMAL thinking level; use LOW, MEDIUM, HIGH, or XHIGH"
+                "Gemini 4はMINIMAL思考レベルに対応していません。LOW・MEDIUM・HIGH・XHIGHを指定してください。 / Gemini 4 does not support MINIMAL thinking level; use LOW, MEDIUM, HIGH, or XHIGH."
                     .into(),
             );
         }
@@ -539,25 +598,29 @@ fn parse_model(
         let input = if audio_only {
             0
         } else {
-            rate(value("inputPrice"))
-                .ok_or("Enter a complete nonnegative input price in USD per million tokens")?
+            rate(value("inputPrice")).ok_or(
+                "入力単価（USD / 100万トークン）を0以上の数値で入力してください。 / Enter a complete nonnegative input price in USD per million tokens.",
+            )?
         };
         let output = if audio_only {
             0
         } else {
-            rate(value("outputPrice"))
-                .ok_or("Enter a complete nonnegative output price in USD per million tokens")?
+            rate(value("outputPrice")).ok_or(
+                "出力単価（USD / 100万トークン）を0以上の数値で入力してください。 / Enter a complete nonnegative output price in USD per million tokens.",
+            )?
         };
         let audio = if value("audioPrice").is_empty() {
             None
         } else {
-            Some(
-                rate(value("audioPrice"))
-                    .ok_or("Enter a complete nonnegative audio price in USD per minute")?,
-            )
+            Some(rate(value("audioPrice")).ok_or(
+                "音声単価（USD / 分）を0以上の数値で入力してください。 / Enter a complete nonnegative audio price in USD per minute.",
+            )?)
         };
         if audio_only && audio.is_none() {
-            return Err("Enter the transcription price in USD per audio minute".into());
+            return Err(
+                "音声1分あたりの文字起こし単価（USD）を入力してください。 / Enter the transcription price in USD per audio minute."
+                    .into(),
+            );
         }
         model.price = Some(AiPricePreference {
             id: format!("request-user-{}", uuid::Uuid::new_v4()),
@@ -585,71 +648,118 @@ impl Render for ModelForm {
                 _ => "語彙提案 / Vocabulary suggestions",
             },
         );
-        let model_scope = format!("{} · {}", self.provider.as_str(), purpose);
+        let provider_label = super::provider_name(self.provider);
+        let model_scope = format!("{provider_label} · {purpose}");
         let enabled = raw.get("enabled").is_some_and(|v| v == "true");
         let manual = raw.get("manualPrice").is_some_and(|v| v == "true");
+        let is_gemini_4 = self.provider == AiProvider::Vertex
+            && raw
+                .get("modelId")
+                .is_some_and(|id| id.trim().to_ascii_lowercase().starts_with("gemini-4-"));
         let mut content = column()
             .p_3()
             .border_1()
             .border_color(theme.border)
             .child(locale_format!(
                 cx,
-                "この要求のモデル設定 · {} · {}",
-                "Model for this request · {} · {}",
-                self.provider.as_str(),
-                self.purpose
+                "この要求のモデル設定 · {provider_label} · {purpose}",
+                "Model for this request · {provider_label} · {purpose}"
             ))
             .child(
-                Button::new("override-request-model")
-                    .label(if enabled {
-                        localized(cx, "✓ この要求だけ上書き / Override this request")
-                    } else {
-                        localized(cx, "□ 設定済みモデルを使用 / Use configured model")
-                    })
+                Switch::new("override-request-model")
+                    .self_start()
+                    .label(localized(
+                        cx,
+                        "この要求だけモデル設定を上書き / Override model settings for this request",
+                    ))
+                    .checked(enabled)
                     .disabled(frozen)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.changed("enabled", (!enabled).to_string(), cx)
+                    .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                        this.changed("enabled", checked.to_string(), cx);
                     })),
             );
         if enabled {
-            for (name, label) in [
-                ("modelId", localized(cx, "モデルID / Model ID")),
-                (
-                    "transcriptionMode",
-                    localized(cx, "文字起こしモード / Transcription mode"),
+            let model_id_label = localized(cx, "モデルID / Model ID");
+            content = content.child(
+                column().child(model_id_label.clone()).child(
+                    Input::new(&self.inputs["modelId"])
+                        .aria_label(format!("{model_scope} · {model_id_label}"))
+                        .disabled(frozen),
                 ),
-                (
-                    "maxOutputTokens",
-                    localized(
-                        cx,
-                        "要求ごとの出力上限トークン / Maximum output tokens per request",
-                    ),
-                ),
-                (
-                    "thinkingLevel",
-                    localized(
-                        cx,
-                        "思考レベル（空欄・minimal・low・medium・high・xhigh） / Thinking level",
-                    ),
-                ),
-                (
-                    "thinkingBudget",
-                    localized(
-                        cx,
-                        "思考トークン予算（レベル指定と併用不可） / Thinking token budget",
-                    ),
-                ),
-            ] {
-                if name == "transcriptionMode" && self.purpose != "transcription" {
-                    continue;
-                }
-                if name == "thinkingBudget" && self.provider == AiProvider::Openai {
-                    continue;
-                }
+            );
+            if self.purpose == "transcription" {
                 content = content.child(
-                    column().child(label.clone()).child(
-                        Input::new(&self.inputs[name])
-                            .aria_label(format!("{model_scope} · {label}"))
+                    self.render_segmented_field(
+                        SegmentedField {
+                            id: "request-transcription-mode",
+                            field: "transcriptionMode",
+                            label: localized(cx, "文字起こしモード / Transcription mode"),
+                            scope: &model_scope,
+                            current: raw
+                                .get("transcriptionMode")
+                                .map(String::as_str)
+                                .unwrap_or("transcribe"),
+                            choices: vec![
+                                (
+                                    "transcribe",
+                                    localized(cx, "逐語・単語時刻 / Verbatim and word timing"),
+                                ),
+                                (
+                                    "subtitles",
+                                    localized(cx, "字幕区間を生成 / Generate timed cues"),
+                                ),
+                            ],
+                        },
+                        cx,
+                    ),
+                );
+            }
+            let max_tokens_label = localized(
+                cx,
+                "要求ごとの出力上限トークン / Maximum output tokens per request",
+            );
+            content = content.child(
+                column().child(max_tokens_label.clone()).child(
+                    Input::new(&self.inputs["maxOutputTokens"])
+                        .aria_label(format!("{model_scope} · {max_tokens_label}"))
+                        .disabled(frozen),
+                ),
+            );
+            let mut level_choices: Vec<(&'static str, String)> =
+                vec![("", localized(cx, "既定 / Default"))];
+            if !is_gemini_4 {
+                level_choices.push(("MINIMAL", "MINIMAL".into()));
+            }
+            level_choices.extend([
+                ("LOW", "LOW".into()),
+                ("MEDIUM", "MEDIUM".into()),
+                ("HIGH", "HIGH".into()),
+                ("XHIGH", "XHIGH".into()),
+            ]);
+            let current_level = raw
+                .get("thinkingLevel")
+                .map(|v| v.trim().to_ascii_uppercase())
+                .unwrap_or_default();
+            content = content.child(self.render_segmented_field(
+                SegmentedField {
+                    id: "request-thinking-level",
+                    field: "thinkingLevel",
+                    label: localized(cx, "思考レベル / Thinking level"),
+                    scope: &model_scope,
+                    current: &current_level,
+                    choices: level_choices,
+                },
+                cx,
+            ));
+            if self.provider != AiProvider::Openai && !is_gemini_4 {
+                let budget_label = localized(
+                    cx,
+                    "思考トークン予算（レベル指定と併用不可） / Thinking token budget",
+                );
+                content = content.child(
+                    column().child(budget_label.clone()).child(
+                        Input::new(&self.inputs["thinkingBudget"])
+                            .aria_label(format!("{model_scope} · {budget_label}"))
                             .disabled(frozen),
                     ),
                 );
@@ -669,29 +779,39 @@ impl Render for ModelForm {
                             .on_click(cx.listener(|this, _, _, cx| this.lookup(cx))),
                     ),
             );
-            for (index, model) in self.discovered.iter().take(100).enumerate() {
-                let id = model.id.clone();
+            if !self.discovered.is_empty() {
                 content = content.child(
-                    Button::new(("choose-request-model", index))
-                        .label(format!("{} · {}", model.id, model.display_name))
-                        .disabled(frozen)
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.inputs["modelId"]
-                                .update(cx, |input, cx| input.set_value(id.clone(), window, cx));
-                            this.changed("modelId", id.clone(), cx);
-                        })),
+                    row().flex_wrap().gap_2().children(
+                        self.discovered
+                            .iter()
+                            .take(100)
+                            .enumerate()
+                            .map(|(index, model)| {
+                                let id = model.id.clone();
+                                Button::new(("choose-request-model", index))
+                                    .label(format!("{} · {}", model.id, model.display_name))
+                                    .disabled(frozen)
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.inputs["modelId"].update(cx, |input, cx| {
+                                            input.set_value(id.clone(), window, cx)
+                                        });
+                                        this.changed("modelId", id.clone(), cx);
+                                    }))
+                            }),
+                    ),
                 );
             }
             content = content.child(
-                Button::new("request-manual-price")
-                    .label(if manual {
-                        localized(cx, "✓ この要求の単価を手動設定 / Manual rates")
-                    } else {
-                        localized(cx, "□ この要求の単価を手動設定 / Set rates manually")
-                    })
+                Switch::new("request-manual-price")
+                    .self_start()
+                    .label(localized(
+                        cx,
+                        "この要求の単価を手動設定 / Set rates manually for this request",
+                    ))
+                    .checked(manual)
                     .disabled(frozen)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.changed("manualPrice", (!manual).to_string(), cx)
+                    .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                        this.changed("manualPrice", checked.to_string(), cx);
                     })),
             );
             if manual {
@@ -731,17 +851,28 @@ impl Render for ModelForm {
                 }
             }
             if self.provider == AiProvider::Openai {
-                content=content.child(localized(cx, "OpenAIのモデルAPIは単価を返しません。公表料金を確認し、必要に応じて手動で設定してください。 / Model discovery does not provide OpenAI prices; review published rates and enter them manually."));
+                content = content.child(
+                    Alert::info(
+                        "model-form-openai-price-note",
+                        localized(
+                            cx,
+                            "OpenAIのモデルAPIは単価を返しません。公表料金を確認し、必要に応じて手動で設定してください。 / Model discovery does not provide OpenAI prices; review published rates and enter them manually.",
+                        ),
+                    )
+                    .small(),
+                );
             }
             for detail in &self.price_details {
                 content = content.child(detail.clone());
             }
             if let Err(error) = self.selected(cx) {
-                content = content.child(error);
+                content = content.child(
+                    Alert::error("model-form-validation-error", localized(cx, error)).small(),
+                );
             }
         }
         if let Some(error) = &self.error {
-            content = content.child(error.clone());
+            content = content.child(Alert::error("model-form-error", localized(cx, error)).small());
         }
         content
     }

@@ -95,7 +95,8 @@ fn review_long_answer_expands_opaque_clip_over_the_viewport_and_keeps_scroll_ran
             (reserved, prompt)
         })
         .unwrap();
-    cx.executor().advance_clock(Duration::from_millis(170));
+    let half_disclose = super::super::motion::DISCLOSE_ENTER / 2;
+    cx.executor().advance_clock(half_disclose);
     cx.update_window(harness.window, |_, window, app| {
         window.render_frame(app);
         let before_scroll = answer_surface_pose(window, app);
@@ -120,7 +121,7 @@ fn review_long_answer_expands_opaque_clip_over_the_viewport_and_keeps_scroll_ran
         assert!(window.find("review-meaning").bounds().top() < meaning_top);
     })
     .unwrap();
-    cx.executor().advance_clock(Duration::from_millis(170));
+    cx.executor().advance_clock(half_disclose);
     cx.update_window(harness.window, |_, window, app| {
         window.render_frame(app);
         let complete = answer_surface_pose(window, app);
@@ -376,4 +377,159 @@ fn review_surface_masks(window: &Window, app: &App) -> Vec<(f32, f32)> {
         .collect::<Vec<_>>();
     intervals.sort_by(|a, b| a.0.total_cmp(&b.0));
     intervals
+}
+
+#[gpui_kit::test]
+fn review_undo_wipes_in_reverse_across_completion_and_mid_session(cx: &mut TestAppContext) {
+    let harness = Harness::open(cx);
+    let store = Store::open(harness.root.path().join("learning.sqlite")).unwrap();
+    let mut second = commands::cards::get_card_edit_state(&harness.state, "ui-card".into())
+        .unwrap()
+        .card;
+    second.id = "undo-wipe-second".into();
+    second.term = "Second undo prompt".into();
+    second.due_at = "2001-01-01T00:00:00Z".into();
+    store.put_card(&second).unwrap();
+    harness
+        .state
+        .changes
+        .publish(ChangeDomain::Cards, Some(second.id));
+    harness.wait(cx, "two undo wipe cards", |root, app| {
+        root.session
+            .read(app)
+            .snapshot
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.cards.len() == 2)
+    });
+
+    harness.route(cx, "review");
+    cx.update(|app| app.set_reduce_motion(false));
+    cx.update_window(harness.window, |_, window, app| {
+        window.render_frame(app);
+        window.press("space", app);
+        window.press("3", app);
+    })
+    .unwrap();
+    wait_for_review_count(&harness, cx, 1);
+
+    // Mid-session undo: Card B (outgoing, left) -> Card A (incoming, right).
+    cx.executor().advance_clock(Duration::from_millis(500));
+    cx.update_window(harness.window, |_, window, app| {
+        window.render_frame(app);
+        window.press("z", app);
+    })
+    .unwrap();
+    wait_for_review_count(&harness, cx, 0);
+    cx.update_window(harness.window, |_, window, app| window.render_frame(app))
+        .unwrap();
+    cx.executor().advance_clock(Duration::from_millis(120));
+    cx.update_window(harness.window, |_, window, app| {
+        window.render_frame(app);
+        let masks = review_surface_masks(window, app);
+        assert_eq!(
+            masks.len(),
+            2,
+            "mid-session undo must wipe between both cards: {masks:?}"
+        );
+        assert!(
+            (masks[0].1 - masks[1].0).abs() < 1.1,
+            "reverse wipe masks must meet at shared edge: {masks:?}"
+        );
+        assert_eq!(window.find("review-prompt").focused(), Some(true));
+    })
+    .unwrap();
+
+    // Finish wipe and rate both cards to reach review-complete (Some -> None), then undo (None -> Some).
+    cx.executor().advance_clock(Duration::from_millis(500));
+    cx.update_window(harness.window, |_, window, app| {
+        window.render_frame(app);
+        window.press("space", app);
+        window.press("3", app);
+    })
+    .unwrap();
+    wait_for_review_count(&harness, cx, 1);
+    cx.executor().advance_clock(Duration::from_millis(500));
+    cx.update_window(harness.window, |_, window, app| {
+        window.render_frame(app);
+        window.press("space", app);
+        window.press("3", app);
+    })
+    .unwrap();
+    wait_for_review_count(&harness, cx, 2);
+    cx.executor().advance_clock(Duration::from_millis(500));
+    cx.update_window(harness.window, |_, window, app| {
+        window.render_frame(app);
+        assert_eq!(window.find("review-complete").focused(), Some(true));
+        window.press("z", app);
+    })
+    .unwrap();
+    wait_for_review_count(&harness, cx, 1);
+    cx.update_window(harness.window, |_, window, app| window.render_frame(app))
+        .unwrap();
+    cx.executor().advance_clock(Duration::from_millis(120));
+    cx.update_window(harness.window, |_, window, app| {
+        window.render_frame(app);
+        let masks = review_surface_masks(window, app);
+        assert_eq!(masks.len(), 1, "undo from review-complete reveals incoming card: {masks:?}");
+        let full_left = f32::from(window.find("review-progress").bounds().left());
+        let full_right = f32::from(window.find("review-progress").bounds().right());
+        assert!(
+            masks[0].0 > full_left + 10. && (masks[0].1 - full_right).abs() < 1.1,
+            "reverse wipe from review-complete must enter from the right edge: {masks:?} inside [{full_left}, {full_right}]"
+        );
+        assert_eq!(window.find("review-prompt").focused(), Some(true));
+    })
+    .unwrap();
+    harness.close(cx);
+}
+
+#[gpui_kit::test]
+fn review_ratings_reveal_stays_opaque_without_alpha_bleed(cx: &mut TestAppContext) {
+    let harness = Harness::open(cx);
+    harness.route(cx, "review");
+    cx.update(|app| app.set_reduce_motion(false));
+    cx.update_window(harness.window, |_, window, app| {
+        window.render_frame(app);
+        window.press("space", app);
+    })
+    .unwrap();
+    cx.executor()
+        .advance_clock(super::super::motion::DISCLOSE_ENTER / 2);
+    cx.update_window(harness.window, |_, window, app| {
+        window.render_frame(app);
+        let good = window.find("good").bounds();
+        let scale = window.scale_factor();
+        let button_quads: Vec<_> = window
+            .painted_quads()
+            .into_iter()
+            .filter(|quad| {
+                let left = quad.bounds.origin.x.0 / scale;
+                let top = quad.bounds.origin.y.0 / scale;
+                let width = quad.bounds.size.width.0 / scale;
+                let height = quad.bounds.size.height.0 / scale;
+                (left - f32::from(good.origin.x)).abs() < 4.
+                    && (top - f32::from(good.origin.y)).abs() < 4.
+                    && (width - f32::from(good.size.width)).abs() < 6.
+                    && (height - f32::from(good.size.height)).abs() < 6.
+                    && quad.background.as_solid().is_some_and(|c| c.a > 0.)
+            })
+            .collect();
+        assert!(
+            !button_quads.is_empty(),
+            "rating button surface must paint mid-reveal"
+        );
+        for quad in button_quads {
+            let color = quad.background.as_solid().unwrap();
+            assert_eq!(
+                color.a, 1.,
+                "rating surface must stay opaque inside reveal_vertical instead of non-composited opacity fade: {quad:?}"
+            );
+            assert!(
+                quad.content_mask.bounds.size.height.0 < f32::from(good.size.height) * scale,
+                "mid-reveal clip mask must still be expanding over the ratings row: {quad:?}"
+            );
+        }
+    })
+    .unwrap();
+    harness.close(cx);
 }

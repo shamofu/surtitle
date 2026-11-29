@@ -146,3 +146,199 @@ fn library_navigation_persists_the_latest_player_clock_before_refresh_and_resume
     assert_eq!(harness.state.player_state().unwrap().position_ms, 5000);
     harness.close(cx);
 }
+
+#[gpui_kit::test]
+fn library_row_manage_button_filters_and_error_dismiss_preserve_study_click(
+    cx: &mut TestAppContext,
+) {
+    let harness = Harness::open(cx);
+    let store = Store::open(harness.root.path().join("learning.sqlite")).unwrap();
+    let mut media = store.media("ui-media").unwrap();
+    media.duration_ms = 8000;
+    media.last_position_ms = 4000;
+    store.put_media(&media).unwrap();
+    harness.update(cx, |root, _, cx| {
+        root.session.update(cx, |session, cx| session.refresh(cx));
+    });
+    wait_for_library_playback(&harness, cx, 8000, 4000);
+    cx.update_window(harness.window, |_, window, app| {
+        window.render_frame(app);
+        assert!(window.find("library-resume-progress-ui-media").visible());
+        assert!(window.find("manage-media-ui-media").visible());
+        window.click("manage-media-ui-media", app);
+    })
+    .unwrap();
+    harness.wait(cx, "per-row manage opens media dialog", |root, app| {
+        root.route == Route::Library && app.windows().len() == 2
+    });
+    let dialog = cx.read(|app| {
+        app.windows()
+            .into_iter()
+            .find(|window| *window != harness.window)
+            .unwrap()
+    });
+    harness.wait_window(cx, dialog, "media management content", |window| {
+        window
+            .try_find("media-relink")
+            .is_some_and(|view| view.visible())
+    });
+    cx.update_window(dialog, |_, window, _| window.remove_window())
+        .unwrap();
+    harness.wait(cx, "media dialog closed", |_, app| app.windows().len() == 1);
+
+    harness.update(cx, |root, _, cx| {
+        root.library.update(cx, |library, cx| {
+            library.set_error(Some("Library error".into()), cx);
+        });
+    });
+    cx.update_window(harness.window, |_, window, app| {
+        window.render_frame(app);
+        assert!(
+            window.try_find("library-manage-media").is_none(),
+            "ambiguous top-level Manage media button is removed when media is healthy"
+        );
+        assert!(
+            window.try_find("library-broken-media-banner").is_none(),
+            "broken media warning alert stays hidden when all media is ready"
+        );
+        assert!(window.find("dismiss-library-error").visible());
+        window.click("dismiss-library-error", app);
+        window.render_frame(app);
+        assert!(window.try_find("dismiss-library-error").is_none());
+        window.click("audio", app);
+        window.render_frame(app);
+        assert!(window.find("library-empty-action").visible());
+        window.click("all", app);
+        window.render_frame(app);
+        window.click(("study", 0usize), app);
+    })
+    .unwrap();
+    harness.wait(cx, "study still opens after filter reset", |root, _| {
+        root.route == Route::Study("ui-media".into())
+    });
+    harness.close(cx);
+}
+
+#[gpui_kit::test]
+fn library_shows_contextual_alert_for_missing_media_and_segmented_controls_work_with_keyboard(
+    cx: &mut TestAppContext,
+) {
+    let harness = Harness::open(cx);
+    let store = Store::open(harness.root.path().join("learning.sqlite")).unwrap();
+    let mut media = store.media("ui-media").unwrap();
+    media.status = "missing".into();
+    store.put_media(&media).unwrap();
+    harness
+        .state
+        .changes
+        .publish(ChangeDomain::Media, Some("ui-media".into()));
+    harness.wait_window(
+        cx,
+        harness.window,
+        "missing media contextual alert",
+        |window| {
+            window
+                .try_find("library-broken-media-banner")
+                .is_some_and(|node| node.visible())
+                && window
+                    .try_find("library-fix-media")
+                    .is_some_and(|node| node.visible())
+        },
+    );
+    let focused_tab = |window: &Window, expected_label: &str| -> bool {
+        let json: serde_json::Value =
+            serde_json::from_str(&window.debug_a11y_tree_json().expect("a11y tree")).unwrap();
+        let Some(focus_key) = json["gpui_focus"].as_str() else {
+            return false;
+        };
+        let node = &json["nodes"][focus_key]["aria"];
+        node["role"].as_str() == Some("Tab") && node["label"].as_str() == Some(expected_label)
+    };
+    cx.update_window(harness.window, |_, window, app| {
+        window.activate_accessibility_for_test();
+        window.render_frame(app);
+        let a11y = window.debug_a11y_tree_json().expect("a11y tree");
+        assert!(
+            a11y.contains("\"Alert\""),
+            "missing media banner renders a semantic Alert in AccessKit: {a11y}"
+        );
+        // Roving keyboard focus: Shift+Tab from library search lands directly on the
+        // active Tab, ArrowRight/Home navigate and select, and Tab exits in one stop.
+        window.click("input-state", app);
+        window.press("shift-tab", app);
+        window.render_frame(app);
+        assert!(
+            focused_tab(window, "All"),
+            "Shift+Tab from library search must land on the active All tab: {:?}",
+            window.debug_a11y_tree_json()
+        );
+        window.press("right", app);
+        window.render_frame(app);
+        assert!(focused_tab(window, "Video"));
+        window.press("right", app);
+        window.render_frame(app);
+        assert!(focused_tab(window, "Audio"));
+        assert!(
+            window.find("library-empty-action").visible(),
+            "ArrowRight twice moves from All -> Video -> Audio and filters out video"
+        );
+        window.press("home", app);
+        window.render_frame(app);
+        assert!(focused_tab(window, "All"));
+        assert!(
+            window.try_find("library-empty-action").is_none(),
+            "Home returns to All"
+        );
+        window.press("tab", app);
+        window.render_frame(app);
+        assert_eq!(
+            window.find("input-state").focused(),
+            Some(true),
+            "SegmentedControl exposes a single roving Tab stop"
+        );
+        window.click("library-fix-media", app);
+    })
+    .unwrap();
+    harness.wait(cx, "fix media opens media dialog", |_, app| {
+        app.windows().len() == 2
+    });
+    let dialog = cx.read(|app| {
+        app.windows()
+            .into_iter()
+            .find(|window| *window != harness.window)
+            .unwrap()
+    });
+    cx.update_window(dialog, |_, window, _| window.remove_window())
+        .unwrap();
+    harness.wait(cx, "media dialog closed", |_, app| app.windows().len() == 1);
+
+    // Cards status filter bar works as a segmented control.
+    harness.route(cx, "cards");
+    cx.update_window(harness.window, |_, window, app| {
+        window.render_frame(app);
+        assert!(window.find("card-status").visible());
+        window.click("card-status-suspended", app);
+        window.render_frame(app);
+        assert!(window.try_find(("edit-card", 0usize)).is_none());
+        window.click("card-status-all", app);
+        window.render_frame(app);
+        assert!(window.find(("edit-card", 0usize)).visible());
+    })
+    .unwrap();
+
+    // Settings Appearance segmented controls and ButtonGroup presets render cleanly.
+    harness.route(cx, "settings");
+    cx.update_window(harness.window, |_, window, app| {
+        window.render_frame(app);
+        window.click("settings-tab-appearance", app);
+        window.render_frame(app);
+        assert!(window.find("setting-locale").visible());
+        assert!(window.find("setting-theme").visible());
+        assert!(window.find("setting-motionPreference").visible());
+        assert!(window.find("hd").visible());
+        assert!(window.find("standard").visible());
+        assert!(window.find("full-hd").visible());
+    })
+    .unwrap();
+    harness.close(cx);
+}

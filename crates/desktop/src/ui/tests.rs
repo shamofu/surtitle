@@ -1268,7 +1268,7 @@ fn study_export_opens_subtitle_formats_for_the_current_media(cx: &mut TestAppCon
     });
     cx.update_window(harness.window, |_, window, app| {
         window.render_frame(app);
-        window.click("study-tools", app);
+        window.click("study-rail-tools", app);
     })
     .unwrap();
     harness.wait_window(cx, harness.window, "Study export tools", |window| {
@@ -1292,12 +1292,24 @@ fn study_export_opens_subtitle_formats_for_the_current_media(cx: &mut TestAppCon
     });
     cx.update_window(dialog, |_, window, app| {
         window.render_frame(app);
-        assert_eq!(window.find("srt").label(), Some("✓ SRT · Subtitles"));
+        assert_eq!(window.find("srt").role(), Some(gpui_kit::Role::RadioButton));
+        assert_eq!(window.find("srt").label(), Some("SRT · Subtitles"));
+        assert_eq!(window.find("srt").checked(), Some(true));
+        assert_eq!(window.find("vtt").role(), Some(gpui_kit::Role::RadioButton));
+        assert_eq!(window.find("vtt").checked(), Some(false));
         assert!(window.find("srt").visible());
         assert!(window.find("vtt").visible());
         window.click("vtt", app);
-        assert_eq!(window.find("vtt").label(), Some("✓ WebVTT · Subtitles"));
-        assert_eq!(window.find("srt").label(), Some("SRT · Subtitles"));
+        window.render_frame(app);
+        assert_eq!(window.find("vtt").label(), Some("WebVTT · Subtitles"));
+        assert_eq!(window.find("vtt").checked(), Some(true));
+        assert_eq!(window.find("srt").checked(), Some(false));
+        window.click("restore-tab", app);
+        window.render_frame(app);
+        assert!(window.find("choose-backup").visible());
+        window.click("export-tab", app);
+        window.render_frame(app);
+        assert_eq!(window.find("vtt").checked(), Some(true));
         // Select formats only: exporting would open a real native file dialog.
     })
     .unwrap();

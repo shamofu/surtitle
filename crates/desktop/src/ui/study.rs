@@ -14,15 +14,23 @@ use gpui_kit::assets::IconName;
 use gpui_kit::base::motion::Presence;
 use gpui_kit::base::{Disableable, TestSupportExt};
 use gpui_kit::component::{
-    ActiveTheme,
+    ActiveTheme, Icon, InteractiveElementExt as _, Sizable,
+    alert::Alert,
     button::ButtonVariants,
+    checkbox::Checkbox,
+    empty::{
+        Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyMediaVariant,
+        EmptyTitle,
+    },
     input::{Input, InputEvent, InputState},
     menu::{DropdownMenu, PopupMenuItem},
+    progress::Progress,
+    resizable::{HandleEdge, resize_handle},
     slider::{SliderEvent, SliderState, SliderValue},
 };
 use gpui_kit::{
-    AppContext, Context, Entity, Subscription, Window, canvas, div, prelude::*, px, rgb,
-    uniform_list,
+    AppContext, Axis, Context, DragMoveEvent, Entity, Subscription, Window, canvas, div,
+    prelude::*, px, rgb, uniform_list,
 };
 use std::{collections::BTreeSet, sync::Arc};
 use surtitle_core::SubtitleSegment;
@@ -30,7 +38,21 @@ use surtitle_core::SubtitleSegment;
 mod controls;
 mod panels;
 use controls::{PendingControl, WheelSteps};
-use panels::{BoundCandidate, CompanionTab};
+use panels::{BoundCandidate, CompanionMotion, CompanionTab};
+
+const RAIL_OUTER_WIDTH: f32 = 52.;
+const COMPANION_MIN_WIDTH: f32 = 280.;
+const COMPANION_MAX_WIDTH: f32 = 560.;
+
+#[derive(Clone)]
+struct CompanionResize;
+
+struct CompanionResizeDrag;
+impl gpui_kit::Render for CompanionResizeDrag {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        gpui_kit::Empty
+    }
+}
 
 pub(crate) struct StudyView {
     pub media_id: String,
@@ -45,18 +67,21 @@ pub(crate) struct StudyView {
     show_translation: bool,
     loading: bool,
     reload: bool,
-    error: Option<String>,
+    pub(crate) error: Option<String>,
     seek: Entity<SliderState>,
     seek_target: Option<u64>,
     seek_control: PendingControl,
     volume: Entity<SliderState>,
     volume_control: PendingControl,
+    last_nonzero_volume: f64,
     video_wheel: WheelSteps,
     volume_wheel: WheelSteps,
     rate: Entity<SliderState>,
     focus: gpui_kit::FocusHandle,
+    companion_header_focus: gpui_kit::FocusHandle,
     companion_focus: [gpui_kit::FocusHandle; 5],
     companion_visible: bool,
+    pub(super) companion_custom_width: Option<f32>,
     looping: Option<(u64, u64)>,
     selection_source: Option<String>,
     retained_selection: Option<(String, String)>,
@@ -69,15 +94,18 @@ pub(crate) struct StudyView {
     search: Entity<InputState>,
     marked_only: bool,
     visible: Arc<Vec<usize>>,
+    segments_loaded: bool,
+    applied_scroll_target: Option<super::session::StudyTarget>,
     load_succeeded: bool,
     load_error: Option<String>,
+    dismissed_player_error: Option<String>,
     has_marked: bool,
     loop_source: Option<Vec<SubtitleSegment>>,
     loop_revision: u64,
     empty_issues: Vec<surtitle_core::TranscriptIssueRecord>,
     companion_open: bool,
     companion_tab: CompanionTab,
-    companion_motion: motion::pages::Pages<5>,
+    companion_motion: CompanionMotion,
     viewport_size: Option<gpui_kit::Size<gpui_kit::Pixels>>,
     candidates: Vec<BoundCandidate>,
     candidates_loading: bool,
@@ -106,8 +134,22 @@ impl StudyView {
     ) -> Self {
         let focus = cx.focus_handle();
         focus.focus(window, cx);
+        let memo = session
+            .read(cx)
+            .study_memo
+            .as_ref()
+            .filter(|memo| memo.media_id == media_id)
+            .cloned();
         let search_placeholder = session.read(cx).text("字幕を検索", "Search subtitles");
         let search = cx.new(|cx| InputState::new(window, cx).placeholder(search_placeholder));
+        if let Some(memo) = &memo
+            && !memo.search.is_empty()
+        {
+            let initial_search = memo.search.clone();
+            search.update(cx, |search, cx| {
+                search.set_value(initial_search, window, cx)
+            });
+        }
         let search_events = cx.subscribe_in(
             &search,
             window,
@@ -145,7 +187,11 @@ impl StudyView {
         });
         let volume_events = cx.subscribe(&volume, |this, _, event: &SliderEvent, cx| {
             if let SliderEvent::Change(SliderValue::Single(value)) = event {
-                this.control("volume", Some(f64::from(*value)), cx);
+                let value = f64::from(*value);
+                if value > 0. {
+                    this.last_nonzero_volume = value;
+                }
+                this.control("volume", Some(value), cx);
             }
         });
         let rate_events = cx.subscribe(&rate, |this, _, event: &SliderEvent, cx| {
@@ -184,6 +230,9 @@ impl StudyView {
                         let position = state.position_ms;
                         let duration = state.duration_ms;
                         let volume = this.volume_control.target.unwrap_or(state.volume);
+                        if volume > 0. {
+                            this.last_nonzero_volume = volume;
+                        }
                         let rate = state.rate;
                         if this
                             .seek_target
@@ -205,8 +254,11 @@ impl StudyView {
                             .update(cx, |slider, cx| slider.set_value(volume as f32, window, cx));
                         this.rate
                             .update(cx, |slider, cx| slider.set_value(rate as f32, window, cx));
+                        this.apply_pending_study_target(Some(window), cx);
                         let current = this.current_caption(cx);
                         if this.follow
+                            && this.seek_target.is_none()
+                            && this.session.read(cx).pending_study_target.is_none()
                             && current != this.last_caption
                             && let Some(index) =
                                 current.and_then(|index| this.visible.binary_search(&index).ok())
@@ -217,6 +269,9 @@ impl StudyView {
                         }
                         this.last_caption = current;
                         cx.notify();
+                    }
+                    UiEvent::Navigate(super::session::Route::Study(id)) if id == &this.media_id => {
+                        this.apply_pending_study_target(Some(window), cx);
                     }
                     UiEvent::SurfaceClick => {
                         this.surface_click(window, cx);
@@ -250,7 +305,7 @@ impl StudyView {
             selected: BTreeSet::new(),
             selection_anchor: None,
             escape_had_preedit: false,
-            show_translation: false,
+            show_translation: memo.as_ref().is_some_and(|memo| memo.show_translation),
             loading: false,
             reload: false,
             error: None,
@@ -259,33 +314,42 @@ impl StudyView {
             seek_control: Default::default(),
             volume,
             volume_control: Default::default(),
+            last_nonzero_volume: 80.,
             video_wheel: Default::default(),
             volume_wheel: Default::default(),
             rate,
             focus,
+            companion_header_focus: cx.focus_handle(),
             companion_focus: std::array::from_fn(|_| cx.focus_handle()),
-            companion_visible: true,
+            companion_visible: memo.as_ref().is_none_or(|memo| memo.companion_open),
+            companion_custom_width: memo
+                .as_ref()
+                .and_then(|memo| memo.companion_width)
+                .map(|width| width as f32),
             looping: None,
             selection_source: None,
             retained_selection: None,
             clear_retained_after_up: false,
-            follow: true,
+            follow: memo.as_ref().is_none_or(|memo| memo.follow),
             last_caption: None,
             list_scroll: gpui_kit::UniformListScrollHandle::new(),
             transcript_motion: Default::default(),
             rebind_request: None,
             search,
-            marked_only: false,
+            marked_only: memo.as_ref().is_some_and(|memo| memo.marked_only),
             visible: Arc::new(vec![]),
+            segments_loaded: false,
+            applied_scroll_target: None,
             load_succeeded: false,
             load_error: None,
+            dismissed_player_error: None,
             has_marked: false,
             loop_source: None,
             loop_revision: 0,
             empty_issues: vec![],
-            companion_open: true,
+            companion_open: memo.as_ref().is_none_or(|memo| memo.companion_open),
             companion_tab: CompanionTab::Transcript,
-            companion_motion: motion::pages::Pages::with_duration(0, motion::PANEL),
+            companion_motion: CompanionMotion::new(CompanionTab::Transcript),
             viewport_size: None,
             candidates: vec![],
             candidates_loading: false,
@@ -319,14 +383,16 @@ impl StudyView {
         self.seek_target = None;
         self.load_succeeded = false;
         self.load_error = None;
+        self.dismissed_player_error = None;
         let backend = self.session.read(cx).backend.clone();
         let state = backend.state.clone();
         let host = backend.host.clone();
         let media = self.media_id.clone();
         let task = commands::playback::load_media(host, &state, media);
-        run(&backend, cx, task, |this, result, _| {
+        run(&backend, cx, task, |this, result, cx| {
             this.load_succeeded = result.is_ok();
             this.load_error = result.err();
+            this.apply_pending_study_target(None, cx);
         });
     }
     fn refresh(&mut self, cx: &mut Context<Self>) {
@@ -395,8 +461,10 @@ impl StudyView {
                         this.captions = CaptionIndex::new(&segments);
                         this.has_marked = segments.iter().any(marked);
                         this.segments = Arc::new(segments);
+                        this.segments_loaded = true;
                         this.refresh_meaning_projection(cx);
                         this.filter(cx);
+                        this.apply_pending_study_target(None, cx);
                         this.error = None;
                     }
                     Err(error) => this.error = Some(error),
@@ -412,6 +480,11 @@ impl StudyView {
         self.load_succeeded
             && player.ready
             && player.media_id.as_deref() == Some(self.media_id.as_str())
+    }
+    #[cfg(test)]
+    pub(super) fn mark_load_succeeded_for_test(&mut self, cx: &mut Context<Self>) {
+        self.load_succeeded = true;
+        cx.notify();
     }
     fn projected_rows(&self, cx: &gpui_kit::App) -> Arc<Vec<usize>> {
         Arc::new(transcript_rows(
@@ -456,6 +529,7 @@ impl StudyView {
             .viewport(window.viewport_size(), scroll.base_handle.offset());
         drop(scroll);
         self.transcript_motion.filter_changed();
+        self.save_study_memo(cx);
         cx.notify();
     }
     fn follow_playback(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -473,7 +547,91 @@ impl StudyView {
             }
         }
         self.follow = true;
+        self.save_study_memo(cx);
         cx.notify();
+    }
+    fn save_study_memo(&self, cx: &mut Context<Self>) {
+        let memo = super::session::StudyUiMemo {
+            media_id: self.media_id.clone(),
+            companion_open: self.companion_open,
+            companion_width: self.companion_custom_width.map(|w| w.round() as u32),
+            search: self.search.read(cx).value().to_string(),
+            marked_only: self.marked_only,
+            show_translation: self.show_translation,
+            follow: self.follow,
+        };
+        self.session.update(cx, |session, _| {
+            session.study_memo = Some(memo);
+        });
+    }
+    fn apply_pending_study_target(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
+        let Some(target) = self.session.read(cx).pending_study_target.clone() else {
+            self.applied_scroll_target = None;
+            return;
+        };
+        if target.media_id != self.media_id || !self.segments_loaded {
+            return;
+        }
+        let cue_index = target
+            .cue_id
+            .as_ref()
+            .and_then(|id| self.segments.iter().position(|cue| &cue.id == id))
+            .or_else(|| {
+                target.position_ms.and_then(|pos| {
+                    let frame = self.captions.at(pos);
+                    frame.active.or(frame.next).or(frame.previous)
+                })
+            });
+        let seek_ms = target
+            .cue_id
+            .as_ref()
+            .and_then(|id| self.segments.iter().find(|cue| &cue.id == id))
+            .map(|cue| cue.start_ms)
+            .or(target.position_ms);
+        if self.applied_scroll_target.as_ref() != Some(&target) {
+            if let Some(index) = cue_index {
+                if self.visible.binary_search(&index).is_err() {
+                    if let Some(window) = window {
+                        self.marked_only = false;
+                        self.search
+                            .update(cx, |search, cx| search.set_value("", window, cx));
+                        self.filter(cx);
+                        self.save_study_memo(cx);
+                    } else {
+                        cx.notify();
+                        return;
+                    }
+                }
+                if let Ok(row) = self.visible.binary_search(&index) {
+                    self.transcript_motion.settle();
+                    self.list_scroll
+                        .scroll_to_item(row, gpui_kit::ScrollStrategy::Center);
+                }
+            }
+            self.applied_scroll_target = Some(target.clone());
+        }
+        if self.playback_ready(cx) {
+            if let Some(ms) = seek_ms {
+                self.control("seek", Some(ms as f64), cx);
+            }
+            self.session
+                .update(cx, |session, _| session.pending_study_target = None);
+            self.applied_scroll_target = None;
+        } else if self.load_error.is_some() {
+            self.session
+                .update(cx, |session, _| session.pending_study_target = None);
+            self.applied_scroll_target = None;
+        }
+    }
+    fn restore_surface_focus_on_mouse(
+        &self,
+        event: &gpui_kit::ClickEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if matches!(event, gpui_kit::ClickEvent::Mouse(_)) {
+            self.focus.focus(window, cx);
+        }
     }
     fn surface_click(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // Both native notifications and GPUI pointer routing leave an editor
@@ -564,7 +722,11 @@ impl StudyView {
                 .filter(|cue| cue.end_ms > cue.start_ms)
                 .collect();
             let Some(start) = cues.iter().map(|cue| cue.start_ms).min() else {
-                self.error = Some("繰り返す字幕を選んでください / Select subtitles to loop".into());
+                let message = self.session.read(cx).text(
+                    "繰り返す字幕を選んでください。",
+                    "Select subtitles to loop.",
+                );
+                self.error = Some(message.into());
                 cx.notify();
                 return;
             };
@@ -638,6 +800,12 @@ impl StudyView {
         if self.sources.read(cx).frozen() {
             return;
         }
+        if !self.segments.is_empty() {
+            let id = self.media_id.clone();
+            self.session
+                .update(cx, |session, cx| session.manage_media(id, cx));
+            return;
+        }
         let backend = self.session.read(cx).backend.clone();
         let state = backend.state.clone();
         let media = self.media_id.clone();
@@ -697,11 +865,15 @@ impl StudyView {
             .find(|cue| cue.id == source_id && cue.text.contains(&text))
             .map(|cue| (cue.clone(), text))
     }
-    fn select_text_source(&mut self, id: Option<String>, cx: &mut Context<Self>) {
+    fn begin_text_selection(&mut self, id: Option<String>) {
         self.selection_source = id;
         self.retained_selection = None;
         self.clear_retained_after_up = false;
+    }
+    fn select_text_source(&mut self, id: Option<String>, cx: &mut Context<Self>) {
+        self.begin_text_selection(id);
         self.follow = false;
+        self.save_study_memo(cx);
         self.control("pause", None, cx);
     }
     fn edit_source(&mut self, kind: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -823,10 +995,12 @@ impl StudyView {
 impl Render for StudyView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let viewport = window.viewport_size();
+        let compact_height = f32::from(viewport.height) < 800.;
         let resized = self
             .viewport_size
             .is_some_and(|previous| previous != viewport);
         self.viewport_size = Some(viewport);
+        self.apply_pending_study_target(Some(window), cx);
         let subtitle_panel = self.companion_open && !window.is_fullscreen();
         // Layout, rather than a transform on the video ancestor, owns this
         // reveal. The native canvas consequently receives its real bounds in
@@ -968,17 +1142,35 @@ impl Render for StudyView {
                 )
                 .size_full(),
             );
-        let caption_text = caption
-            .as_ref()
-            .map(|cue| cue.text.clone())
-            .unwrap_or_else(|| {
-                session
-                    .text(
-                        "字幕を追加すると、ここに表示します。",
-                        "Add subtitles to display them here.",
-                    )
-                    .to_owned()
-            });
+        let has_timed_cues = self.segments.iter().any(|cue| {
+            cue.timing_precision == "cue"
+                && surtitle_core::model::is_usable_subtitle_status(&cue.status)
+                && cue.start_ms < cue.end_ms
+        });
+        let all_source_block = !self.segments.is_empty()
+            && self
+                .segments
+                .iter()
+                .all(|cue| cue.timing_precision == "source_block");
+        let caption_text = if let Some(cue) = caption.as_ref() {
+            cue.text.clone()
+        } else if self.loading {
+            t("読み込み中…", "Loading…").to_owned()
+        } else if self.segments.is_empty() {
+            t(
+                "字幕を追加すると、ここに表示します。",
+                "Add subtitles to display them here.",
+            )
+            .to_owned()
+        } else if all_source_block || !has_timed_cues {
+            t(
+                "時間付き字幕はありません。右の字幕一覧で全文を確認できます。",
+                "No timed captions. Read the full text in Transcript.",
+            )
+            .to_owned()
+        } else {
+            String::new()
+        };
         let translation = caption
             .as_ref()
             .and_then(|cue| cue.translation.clone())
@@ -1004,348 +1196,418 @@ impl Render for StudyView {
         );
         self.transcript_motion.begin_layout();
         let row_motion = self.transcript_motion.clone();
-        let rows = uniform_list("subtitle-list", visible.len(), move |range, _, cx| {
+        let rows = uniform_list("subtitle-list", visible.len(), {
+            let visible = visible.clone();
+            move |range, _, cx| {
             range
                 .map(|visible_row| {
                     let index = visible[visible_row];
                     let cue = &segments[index];
                     let select_view = view.clone();
                     let play_view = view.clone();
+                    let time_play_view = view.clone();
                     let meaning_view = view.clone();
                     let inspect_view = view.clone();
                     let save_view = view.clone();
                     let selection_view = view.clone();
                     let id = cue.id.clone();
+                    let time_id = id.clone();
                     let selection_id = id.clone();
-                    row_motion.row(cue.id.clone(), row()
+                    let is_current = current == Some(index);
+                    let is_selected = selected.contains(&index);
+                    row_motion.row(cue.id.clone(), div()
                         .id(format!("cue-row-{}", cue.id))
                         .test_support()
                         .role(gpui_kit::Role::Group)
                         .w_full()
                         .min_w(px(0.))
-                        .h(px(132.))
-                        .items_start()
-                        .gap_3()
-                        .px_3()
-                        .py_4()
+                        .h(px(108.))
                         .border_b_1()
                         .border_color(cx.theme().border)
-                        .bg(if current == Some(index) || selected.contains(&index) {
+                        .bg(if is_selected {
                             cx.theme().accent
+                        } else if is_current {
+                            cx.theme().primary.opacity(0.08)
                         } else {
                             cx.theme().popover
                         })
                         .child(
-                            column()
-                                .w(px(44.))
-                                .flex_shrink_0()
-                                .gap_1()
-                                .items_center()
+                            row()
+                                .size_full()
+                                .items_start()
+                                .gap_3()
+                                .px_3()
+                                .py_2()
+                                .when(is_current, |this| {
+                                    this.border_l(px(3.)).border_color(cx.theme().primary)
+                                })
                                 .child(
-                                    icon_button(
-                                        format!("cue-play-{}", cue.id),
-                                        if current == Some(index) {
-                                            IconName::AudioLines
-                                        } else {
-                                            IconName::Play
-                                        },
-                                        t("再生", "Play"),
-                                    )
-                                    .accessibility_id(format!("cue-play-{}", cue.id))
-                                    .w(px(32.))
-                                    .h(px(28.))
-                                    .disabled(playback_disabled)
-                                    .on_click(
-                                        move |_, _, cx| {
-                                            let _ = play_view.update(cx, |this, cx| {
-                                                this.play_cues(vec![id.clone()], cx)
-                                            });
-                                        },
-                                    ),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(12.))
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child(timestamp(cue.start_ms)),
-                                ),
-                        )
-                        .child(
-                            column()
-                                .flex_1()
-                                .min_w(px(0.))
-                                .h(px(100.))
-                                .gap_1()
-                                .child(
-                                    div()
-                                        .id(format!("cue-scroll-{}", cue.id))
-                                        .test_support()
-                                        .role(gpui_kit::accesskit::Role::Group)
-                                        .accessibility_id(format!("cue-scroll-{}", cue.id))
-                                        .aria_label(t("字幕本文", "Subtitle text"))
-                                        .flex_1()
-                                        .min_h(px(0.))
-                                        .overflow_y_scroll()
-                                        .on_click(move |event, window, cx| {
-                                            let dragged = matches!(
-                                                event,
-                                                gpui_kit::ClickEvent::Mouse(mouse)
-                                                    if (f32::from(mouse.up.position.x)
-                                                        - f32::from(mouse.down.position.x))
-                                                    .hypot(
-                                                        f32::from(mouse.up.position.y)
-                                                            - f32::from(mouse.down.position.y),
-                                                    ) >= 3.0
-                                            );
-                                            let _ = inspect_view.update(cx, |this, cx| {
-                                                let live_selection =
-                                                    gpui_kit::base::TextSelection::selected_text(
-                                                        window, cx,
-                                                    );
-                                                let has_selection =
-                                                    !live_selection.trim().is_empty()
-                                                        && this.selection_source.as_deref()
-                                                            == this
-                                                                .segments
-                                                                .get(index)
-                                                                .map(|c| c.id.as_str());
-                                                this.selected.clear();
-                                                this.selected.insert(index);
-                                                this.selection_anchor = Some(index);
-                                                if dragged || has_selection {
-                                                    cx.notify();
-                                                } else {
-                                                    this.open_meaning(window, cx);
-                                                }
-                                            });
-                                        })
-                                        .capture_any_mouse_down(move |event, _, cx| {
-                                            if event.button == gpui_kit::MouseButton::Left {
-                                                let _ = selection_view.update(cx, |this, cx| {
-                                                    this.select_text_source(
-                                                        Some(selection_id.clone()),
-                                                        cx,
-                                                    )
-                                                });
-                                            }
-                                        })
+                                    column()
+                                        .w(px(46.))
+                                        .flex_shrink_0()
+                                        .gap_1()
+                                        .items_center()
                                         .child(
-                                            column()
-                                                .id(format!("cue-content-{}", cue.id))
+                                            icon_button(
+                                                format!("cue-play-{}", cue.id),
+                                                if is_current {
+                                                    IconName::AudioLines
+                                                } else {
+                                                    IconName::Play
+                                                },
+                                                t("再生", "Play"),
+                                            )
+                                            .accessibility_id(format!("cue-play-{}", cue.id))
+                                            .w(px(32.))
+                                            .h(px(28.))
+                                            .disabled(playback_disabled)
+                                            .on_click(
+                                                move |_, _, cx| {
+                                                    let _ = play_view.update(cx, |this, cx| {
+                                                        this.play_cues(vec![id.clone()], cx)
+                                                    });
+                                                },
+                                            ),
+                                        )
+                                        .child(
+                                            div()
+                                                .id(format!("cue-time-{}", cue.id))
                                                 .test_support()
-                                                .gap_2()
-                                                .child(
-                                                    div()
-                                                        .id(format!("cue-accessible-text-{}", cue.id))
-                                                        .test_support()
-                                                        .role(gpui_kit::accesskit::Role::Label)
-                                                        .accessibility_id(format!(
-                                                            "cue-accessible-text-{}",
-                                                            cue.id
-                                                        ))
-                                                        .aria_value(cue.text.clone())
-                                                        .text_size(px(16.))
-                                                        .line_height(gpui_kit::relative(1.7))
-                                                        .child(
-                                                            gpui_kit::base::SelectableText::new(
-                                                                format!("cue-text-{}", cue.id),
-                                                                cue.text.clone(),
-                                                            ),
-                                                        ),
-                                                )
-                                                .when(show_translations, |body| {
-                                                    body.when_some(
-                                                        cue.translation.clone(),
-                                                        |body, translation| {
-                                                            body.child(
-                                                                div()
-                                                                    .id(format!(
-                                                                        "cue-translation-{}",
-                                                                        cue.id
-                                                                    ))
-                                                                    .test_support()
-                                                                    .role(
-                                                                        gpui_kit::accesskit::Role::Label,
+                                                .px_1()
+                                                .rounded(px(4.))
+                                                .text_size(px(12.))
+                                                .text_color(cx.theme().muted_foreground)
+                                                .font_features(tabular_numbers())
+                                                .when(!playback_disabled, |this| {
+                                                    this.cursor_pointer()
+                                                        .hover(|style| {
+                                                            style.bg(cx.theme().secondary)
+                                                        })
+                                                        .on_click(move |_, _, cx| {
+                                                            let _ = time_play_view.update(
+                                                                cx,
+                                                                |this, cx| {
+                                                                    this.play_cues(
+                                                                        vec![time_id.clone()],
+                                                                        cx,
                                                                     )
-                                                                    .accessibility_id(format!(
-                                                                        "cue-translation-{}",
-                                                                        cue.id
-                                                                    ))
-                                                                    .aria_value(translation.clone())
-                                                                    .text_size(px(14.))
-                                                                    .line_height(
-                                                                        gpui_kit::relative(1.7),
-                                                                    )
-                                                                    .child(translation),
-                                                            )
-                                                        },
-                                                    )
-                                                }),
+                                                                },
+                                                            );
+                                                        })
+                                                })
+                                                .child(timestamp(cue.start_ms)),
                                         ),
                                 )
                                 .child(
-                                    row()
-                                        .justify_end()
+                                    column()
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .h(px(92.))
                                         .gap_1()
-                                        .when(marked(cue), |body| {
-                                            body.child(
-                                                div()
-                                                    .text_size(px(11.))
-                                                    .text_color(cx.theme().warning)
-                                                    .child(t("要確認", "Review")),
-                                            )
-                                        })
                                         .child(
-                                            icon_button(
-                                                format!("cue-select-{}", cue.id),
-                                                if selected.contains(&index) {
-                                                    IconName::SquareCheck
-                                                } else {
-                                                    IconName::Square
-                                                },
-                                                if selected.contains(&index) {
-                                                    t("選択解除", "Deselect")
-                                                } else {
-                                                    t("選択", "Select")
-                                                },
-                                            )
-                                            .accessibility_id(format!("cue-select-{}", cue.id))
-                                            .w(px(28.))
-                                            .h(px(28.))
-                                            .on_click(
-                                                move |event, _, cx| {
-                                                    let _ = select_view.update(cx, |this, cx| {
-                                                        if event.modifiers().shift
-                                                            && let Some(anchor) =
-                                                                this.selection_anchor
-                                                            && anchor < this.segments.len()
-                                                        {
-                                                            let (lo, hi) = if index >= anchor {
-                                                                (
-                                                                    index
-                                                                        .saturating_sub(63)
-                                                                        .max(anchor),
-                                                                    index,
-                                                                )
-                                                            } else {
-                                                                (
-                                                                    index,
-                                                                    anchor.min(
-                                                                        index.saturating_add(63),
-                                                                    ),
-                                                                )
-                                                            };
-                                                            this.selected.clear();
-                                                            for row in lo..=hi {
-                                                                this.selected.insert(row);
-                                                            }
-                                                        } else if !this.selected.remove(&index) {
-                                                            this.selected.insert(index);
-                                                            this.selection_anchor = Some(index);
-                                                        } else if this.selection_anchor
-                                                            == Some(index)
-                                                        {
-                                                            this.selection_anchor = this
-                                                                .selected
-                                                                .iter()
-                                                                .next_back()
-                                                                .copied();
-                                                        }
-                                                        cx.notify();
-                                                    });
-                                                },
-                                            ),
-                                        )
-                                        .child(
-                                            icon_button(
-                                                format!("cue-save-{}", cue.id),
-                                                IconName::BookmarkPlus,
-                                                t("フレーズを確認・保存", "Review and save phrase"),
-                                            )
-                                            .w(px(28.))
-                                            .h(px(28.))
-                                            .disabled(frozen)
-                                            .on_click(
-                                                move |_, window, cx| {
-                                                    let _ = save_view.update(cx, |this, cx| {
-                                                        if !this.selected.contains(&index) {
-                                                            this.selected.clear();
-                                                            this.selected.insert(index);
-                                                            this.selection_anchor = Some(index);
-                                                        }
-                                                        this.control("pause", None, cx);
-                                                        this.edit_source("phrase", window, cx);
-                                                    });
-                                                },
-                                            ),
-                                        )
-                                        .child(
-                                            icon_button(
-                                                format!("cue-more-{}", cue.id),
-                                                IconName::Ellipsis,
-                                                t("字幕の操作", "Subtitle actions"),
-                                            )
-                                            .w(px(28.))
-                                            .h(px(28.))
-                                            .dropdown_menu(move |menu, _, _| {
-                                                let edit_view = meaning_view.clone();
-                                                let replay_view = meaning_view.clone();
-                                                let inspect_view = meaning_view.clone();
-                                                menu.item(
-                                                    PopupMenuItem::new(t(
-                                                        "字幕を編集",
-                                                        "Edit subtitle",
-                                                    ))
-                                                    .on_click(move |_, window, cx| {
-                                                        let _ = edit_view.update(cx, |this, cx| {
-                                                            this.selected.clear();
-                                                            this.selected.insert(index);
-                                                            this.edit_source(
-                                                                "subtitle", window, cx,
+                                            div()
+                                                .id(format!("cue-scroll-{}", cue.id))
+                                                .test_support()
+                                                .role(gpui_kit::accesskit::Role::Group)
+                                                .accessibility_id(format!("cue-scroll-{}", cue.id))
+                                                .aria_label(t("字幕本文", "Subtitle text"))
+                                                .flex_1()
+                                                .min_h(px(0.))
+                                                .overflow_y_scroll()
+                                                .on_click(move |event, window, cx| {
+                                                    let dragged = matches!(
+                                                        event,
+                                                        gpui_kit::ClickEvent::Mouse(mouse)
+                                                            if (f32::from(mouse.up.position.x)
+                                                                - f32::from(mouse.down.position.x))
+                                                            .hypot(
+                                                                f32::from(mouse.up.position.y)
+                                                                    - f32::from(mouse.down.position.y),
+                                                            ) >= 3.0
+                                                    );
+                                                    let _ = inspect_view.update(cx, |this, cx| {
+                                                        let live_selection =
+                                                            gpui_kit::base::TextSelection::selected_text(
+                                                                window, cx,
                                                             );
+                                                        let has_selection =
+                                                            !live_selection.trim().is_empty()
+                                                                && this.selection_source.as_deref()
+                                                                    == this
+                                                                        .segments
+                                                                        .get(index)
+                                                                        .map(|c| c.id.as_str());
+                                                        this.selected.clear();
+                                                        this.selected.insert(index);
+                                                        this.selection_anchor = Some(index);
+                                                        if dragged || has_selection {
+                                                            this.follow = false;
+                                                            this.save_study_memo(cx);
+                                                            this.control("pause", None, cx);
+                                                            cx.notify();
+                                                        } else {
+                                                            this.open_meaning(window, cx);
+                                                        }
+                                                    });
+                                                })
+                                                .capture_any_mouse_down(move |event, _, cx| {
+                                                    if event.button == gpui_kit::MouseButton::Left {
+                                                        let _ = selection_view.update(cx, |this, _| {
+                                                            this.begin_text_selection(Some(
+                                                                selection_id.clone(),
+                                                            ));
+                                                        });
+                                                    }
+                                                })
+                                                .child(
+                                                    column()
+                                                        .id(format!("cue-content-{}", cue.id))
+                                                        .test_support()
+                                                        .gap_2()
+                                                        .child(
+                                                            div()
+                                                                .id(format!(
+                                                                    "cue-accessible-text-{}",
+                                                                    cue.id
+                                                                ))
+                                                                .test_support()
+                                                                .role(gpui_kit::accesskit::Role::Label)
+                                                                .accessibility_id(format!(
+                                                                    "cue-accessible-text-{}",
+                                                                    cue.id
+                                                                ))
+                                                                .aria_value(cue.text.clone())
+                                                                .text_size(px(16.))
+                                                                .line_height(gpui_kit::relative(1.7))
+                                                                .child(
+                                                                    gpui_kit::base::SelectableText::new(
+                                                                        format!("cue-text-{}", cue.id),
+                                                                        cue.text.clone(),
+                                                                    ),
+                                                                ),
+                                                        )
+                                                        .when(show_translations, |body| {
+                                                            body.when_some(
+                                                                cue.translation.clone(),
+                                                                |body, translation| {
+                                                                    body.child(
+                                                                        div()
+                                                                            .id(format!(
+                                                                                "cue-translation-{}",
+                                                                                cue.id
+                                                                            ))
+                                                                            .test_support()
+                                                                            .role(
+                                                                                gpui_kit::accesskit::Role::Label,
+                                                                            )
+                                                                            .accessibility_id(format!(
+                                                                                "cue-translation-{}",
+                                                                                cue.id
+                                                                            ))
+                                                                            .aria_value(translation.clone())
+                                                                            .text_size(px(14.))
+                                                                            .line_height(
+                                                                                gpui_kit::relative(1.7),
+                                                                            )
+                                                                            .child(translation),
+                                                                    )
+                                                                },
+                                                            )
+                                                        }),
+                                                ),
+                                        )
+                                        .child(
+                                            row()
+                                                .justify_end()
+                                                .gap_1()
+                                                .when(marked(cue), |body| {
+                                                    body.child(status_tag(
+                                                        t("要確認", "Review"),
+                                                        StatusTone::Warning,
+                                                        cx,
+                                                    ))
+                                                })
+                                                .child(
+                                                    icon_button(
+                                                        format!("cue-select-{}", cue.id),
+                                                        if is_selected {
+                                                            IconName::SquareCheck
+                                                        } else {
+                                                            IconName::Square
+                                                        },
+                                                        if is_selected {
+                                                            t("選択解除", "Deselect")
+                                                        } else {
+                                                            t("選択", "Select")
+                                                        },
+                                                    )
+                                                    .tooltip(if is_selected {
+                                                        t(
+                                                            "選択解除 (Shift+クリックで範囲選択)",
+                                                            "Deselect (Shift+Click for range)",
+                                                        )
+                                                    } else {
+                                                        t(
+                                                            "選択 (Shift+クリックで範囲選択)",
+                                                            "Select (Shift+Click for range)",
+                                                        )
+                                                    })
+                                                    .accessibility_id(format!(
+                                                        "cue-select-{}",
+                                                        cue.id
+                                                    ))
+                                                    .w(px(28.))
+                                                    .h(px(28.))
+                                                    .on_click(move |event, _, cx| {
+                                                        let _ = select_view.update(cx, |this, cx| {
+                                                            if event.modifiers().shift
+                                                                && let Some(anchor) =
+                                                                    this.selection_anchor
+                                                                && let Ok(anchor_row) =
+                                                                    this.visible.binary_search(&anchor)
+                                                            {
+                                                                let (lo, hi) = if visible_row
+                                                                    >= anchor_row
+                                                                {
+                                                                    (
+                                                                        visible_row
+                                                                            .saturating_sub(63)
+                                                                            .max(anchor_row),
+                                                                        visible_row,
+                                                                    )
+                                                                } else {
+                                                                    (
+                                                                        visible_row,
+                                                                        anchor_row.min(
+                                                                            visible_row
+                                                                                .saturating_add(63),
+                                                                        ),
+                                                                    )
+                                                                };
+                                                                this.selected.clear();
+                                                                for &seg_index in
+                                                                    &this.visible[lo..=hi]
+                                                                {
+                                                                    this.selected.insert(seg_index);
+                                                                }
+                                                            } else if !this.selected.remove(&index)
+                                                            {
+                                                                this.selected.insert(index);
+                                                                this.selection_anchor = Some(index);
+                                                            } else if this.selection_anchor
+                                                                == Some(index)
+                                                            {
+                                                                this.selection_anchor = this
+                                                                    .selected
+                                                                    .iter()
+                                                                    .next_back()
+                                                                    .copied();
+                                                            }
+                                                            cx.notify();
                                                         });
                                                     }),
                                                 )
-                                                .item(
-                                                    PopupMenuItem::new(t(
-                                                        "この字幕をもう一度",
-                                                        "Replay this subtitle",
-                                                    ))
-                                                    .on_click(move |_, _, cx| {
-                                                        let _ =
-                                                            replay_view.update(cx, |this, cx| {
-                                                                if let Some(cue) =
-                                                                    this.segments.get(index)
-                                                                {
-                                                                    this.play_cues(
-                                                                        vec![cue.id.clone()],
-                                                                        cx,
-                                                                    );
+                                                .child(
+                                                    icon_button(
+                                                        format!("cue-save-{}", cue.id),
+                                                        IconName::BookmarkPlus,
+                                                        t(
+                                                            "フレーズを確認・保存",
+                                                            "Review and save phrase",
+                                                        ),
+                                                    )
+                                                    .w(px(28.))
+                                                    .h(px(28.))
+                                                    .disabled(frozen)
+                                                    .on_click(
+                                                        move |_, window, cx| {
+                                                            let _ = save_view.update(cx, |this, cx| {
+                                                                if !this.selected.contains(&index) {
+                                                                    this.selected.clear();
+                                                                    this.selected.insert(index);
+                                                                    this.selection_anchor =
+                                                                        Some(index);
                                                                 }
+                                                                this.control("pause", None, cx);
+                                                                this.edit_source("phrase", window, cx);
                                                             });
-                                                    }),
+                                                        },
+                                                    ),
                                                 )
-                                                .item(
-                                                    PopupMenuItem::new(t(
-                                                        "意味とフレーズ",
-                                                        "Meaning and phrases",
-                                                    ))
-                                                    .on_click(move |_, window, cx| {
-                                                        let _ =
-                                                            inspect_view.update(cx, |this, cx| {
-                                                                this.selected.clear();
-                                                                this.selected.insert(index);
-                                                                this.open_meaning(window, cx);
-                                                            });
+                                                .child(
+                                                    icon_button(
+                                                        format!("cue-more-{}", cue.id),
+                                                        IconName::Ellipsis,
+                                                        t("字幕の操作", "Subtitle actions"),
+                                                    )
+                                                    .w(px(28.))
+                                                    .h(px(28.))
+                                                    .dropdown_menu(move |menu, _, _| {
+                                                        let edit_view = meaning_view.clone();
+                                                        let replay_view = meaning_view.clone();
+                                                        let inspect_view = meaning_view.clone();
+                                                        menu.item(
+                                                            PopupMenuItem::new(t(
+                                                                "字幕を編集",
+                                                                "Edit subtitle",
+                                                            ))
+                                                            .on_click(move |_, window, cx| {
+                                                                let _ = edit_view.update(cx, |this, cx| {
+                                                                    this.selected.clear();
+                                                                    this.selected.insert(index);
+                                                                    this.edit_source(
+                                                                        "subtitle", window, cx,
+                                                                    );
+                                                                });
+                                                            }),
+                                                        )
+                                                        .item(
+                                                            PopupMenuItem::new(t(
+                                                                "この字幕をもう一度",
+                                                                "Replay this subtitle",
+                                                            ))
+                                                            .on_click(move |_, _, cx| {
+                                                                let _ = replay_view.update(
+                                                                    cx,
+                                                                    |this, cx| {
+                                                                        if let Some(cue) =
+                                                                            this.segments.get(index)
+                                                                        {
+                                                                            this.play_cues(
+                                                                                vec![cue.id.clone()],
+                                                                                cx,
+                                                                            );
+                                                                        }
+                                                                    },
+                                                                );
+                                                            }),
+                                                        )
+                                                        .item(
+                                                            PopupMenuItem::new(t(
+                                                                "意味とフレーズ",
+                                                                "Meaning and phrases",
+                                                            ))
+                                                            .on_click(move |_, window, cx| {
+                                                                let _ = inspect_view.update(
+                                                                    cx,
+                                                                    |this, cx| {
+                                                                        this.selected.clear();
+                                                                        this.selected.insert(index);
+                                                                        this.open_meaning(
+                                                                            window, cx,
+                                                                        );
+                                                                    },
+                                                                );
+                                                            }),
+                                                        )
                                                     }),
-                                                )
-                                            }),
+                                                ),
                                         ),
                                 ),
                         ))
                 })
                 .collect::<Vec<_>>()
-        })
+        }})
         // A transcript wraps within its companion; the UniformList default
         // measures the widest row and would push actions beyond the window.
         .with_horizontal_sizing_behavior(gpui_kit::ListHorizontalSizingBehavior::FitList)
@@ -1359,112 +1621,95 @@ impl Render for StudyView {
             .min_h(px(0.))
             .gap_0()
             .child(
-                div().p_3().child(
-                    Input::new(&self.search)
-                        .id("subtitle-search")
-                        .aria_label(t("字幕を検索", "Search subtitles"))
-                        .prefix(gpui_kit::component::Icon::new(IconName::Search).size(px(16.)))
-                        .when(!query_empty, |input| {
-                            input.suffix(
-                                icon_button(
-                                    "clear-subtitle-search",
-                                    IconName::X,
-                                    t("検索をクリア", "Clear search"),
-                                )
-                                .w(px(30.))
-                                .h(px(30.))
-                                .on_click(cx.listener(
-                                    |this, _, window, cx| {
-                                        this.search.update(cx, |search, cx| {
-                                            search.set_value("", window, cx)
-                                        });
-                                        this.search.read(cx).focus_handle(cx).focus(window, cx);
-                                        this.filter_from_user(window, cx);
-                                    },
-                                )),
-                            )
-                        }),
-                ),
-            )
-            .child(
                 row()
                     .px_3()
+                    .pt_3()
                     .pb_2()
-                    .gap_1()
-                    .flex_wrap()
+                    .gap_2()
+                    .items_center()
                     .child(
-                        compact_button("import-subtitles")
-                            .ghost()
-                            .icon(IconName::Captions)
-                            .label(t("字幕を追加・切り替え", "Add or switch subtitles"))
-                            .on_click(cx.listener(|this, _, _, cx| this.import_subtitles(cx))),
+                        div().flex_1().min_w(px(0.)).child(
+                            Input::new(&self.search)
+                                .id("subtitle-search")
+                                .aria_label(t("字幕を検索", "Search subtitles"))
+                                .prefix(
+                                    gpui_kit::component::Icon::new(IconName::Search).size(px(16.)),
+                                )
+                                .when(!query_empty, |input| {
+                                    input.suffix(
+                                        icon_button(
+                                            "clear-subtitle-search",
+                                            IconName::X,
+                                            t("検索をクリア", "Clear search"),
+                                        )
+                                        .w(px(30.))
+                                        .h(px(30.))
+                                        .on_click(cx.listener(
+                                            |this, _, window, cx| {
+                                                this.search.update(cx, |search, cx| {
+                                                    search.set_value("", window, cx)
+                                                });
+                                                this.search
+                                                    .read(cx)
+                                                    .focus_handle(cx)
+                                                    .focus(window, cx);
+                                                this.filter_from_user(window, cx);
+                                            },
+                                        )),
+                                    )
+                                }),
+                        ),
                     )
                     .child(
-                        compact_button("transcript-translation")
-                            .ghost()
-                            .toggled(self.show_translation)
-                            .icon(IconName::Languages)
-                            .accessibility_label(if self.show_translation {
-                                t("訳を隠す", "Hide translations")
-                            } else {
-                                t("訳を表示", "Show translations")
-                            })
-                            .child(state_label(
-                                if self.show_translation {
-                                    t("訳を隠す", "Hide translations")
-                                } else {
-                                    t("訳を表示", "Show translations")
-                                },
-                                &[
-                                    t("訳を隠す", "Hide translations"),
-                                    t("訳を表示", "Show translations"),
-                                ],
-                            ))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.show_translation = !this.show_translation;
-                                cx.notify();
-                            })),
+                        icon_button(
+                            "import-subtitles",
+                            IconName::Captions,
+                            t("字幕を追加・切り替え", "Add or switch subtitles"),
+                        )
+                        .w(px(34.))
+                        .h(px(34.))
+                        .flex_shrink_0()
+                        .on_click(cx.listener(|this, _, _, cx| this.import_subtitles(cx))),
                     ),
             )
             .child(
                 row()
                     .px_3()
                     .pb_2()
+                    .h(px(28.))
                     .justify_between()
                     .items_center()
-                    .gap_1()
-                    .flex_wrap()
+                    .gap_2()
                     .child(
-                        compact_button("marked-subtitles")
-                            .ghost()
-                            .role(gpui_kit::accesskit::Role::CheckBox)
-                            .toggled(self.marked_only)
-                            .icon(if self.marked_only {
-                                IconName::SquareCheck
-                            } else {
-                                IconName::Square
-                            })
+                        Checkbox::new("marked-subtitles")
                             .label(t("注意のある箇所だけ表示", "Show marked passages only"))
-                            .text_size(px(12.))
+                            .checked(self.marked_only)
                             .disabled(!self.marked_only && !self.has_marked)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.marked_only = !this.marked_only;
+                            .text_size(px(12.))
+                            .on_change(cx.listener(|this, checked: &bool, window, cx| {
+                                this.marked_only = *checked;
                                 this.follow = false;
                                 this.filter_from_user(window, cx);
                             })),
                     )
-                    .child(
-                        compact_button("reset-subtitle-filters")
-                            .ghost()
-                            .label(t("絞り込みをリセット", "Reset filters"))
-                            .disabled(!self.marked_only && query_empty)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.marked_only = false;
-                                this.search
-                                    .update(cx, |search, cx| search.set_value("", window, cx));
-                                this.filter_from_user(window, cx);
-                            })),
-                    ),
+                    .when(self.marked_only || !query_empty, |bar| {
+                        bar.child(
+                            compact_button("reset-subtitle-filters")
+                                .ghost()
+                                .h(px(26.))
+                                .px(px(6.))
+                                .text_size(px(12.))
+                                .label(t("リセット", "Reset"))
+                                .accessibility_label(t("絞り込みをリセット", "Reset filters"))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.marked_only = false;
+                                    this.search.update(cx, |search, cx| {
+                                        search.set_value("", window, cx)
+                                    });
+                                    this.filter_from_user(window, cx);
+                                })),
+                        )
+                    }),
             )
             .when(!self.empty_issues.is_empty(), |body| {
                 body.child(
@@ -1503,7 +1748,178 @@ impl Render for StudyView {
                         })),
                 )
             })
-            .child(rows)
+            .when(visible.is_empty(), |body| {
+                if self.loading && self.segments.is_empty() {
+                    body.child(
+                        column()
+                            .id("transcript-loading-state")
+                            .flex_1()
+                            .min_h(px(0.))
+                            .p_4()
+                            .child(muted(t("読み込み中…", "Loading…"))),
+                    )
+                } else if self.segments.is_empty() {
+                    body.child(
+                        column()
+                            .id("transcript-empty-state")
+                            .test_support()
+                            .flex_1()
+                            .min_h(px(0.))
+                            .overflow_y_scroll()
+                            .child(
+                                Empty::new()
+                                    .p_4()
+                                    .header(
+                                        EmptyHeader::new()
+                                            .media(
+                                                EmptyMedia::new()
+                                                    .with_variant(EmptyMediaVariant::Icon)
+                                                    .child(Icon::new(IconName::Captions)),
+                                            )
+                                            .title(
+                                                EmptyTitle::new().text_size(px(16.)).child(t(
+                                                    "字幕がまだありません",
+                                                    "No subtitles yet",
+                                                )),
+                                            )
+                                            .description(EmptyDescription::new().child(t(
+                                                "SRT / VTT ファイルを取り込むか、教材の埋め込み字幕や AI 文字起こしから字幕を作成できます。",
+                                                "Import an SRT/VTT file, select embedded tracks in Manage media, or create subtitles with AI transcription.",
+                                            ))),
+                                    )
+                                    .content(
+                                        EmptyContent::new()
+                                            .max_w(px(260.))
+                                            .child(
+                                                button("empty-import-subtitles")
+                                                    .icon(IconName::Captions)
+                                                    .label(t(
+                                                        "SRT / VTT を読み込む",
+                                                        "Import SRT / VTT",
+                                                    ))
+                                                    .w_full()
+                                                    .flat_surface()
+                                                    .disabled(frozen)
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.import_subtitles(cx)
+                                                    })),
+                                            )
+                                            .child(
+                                                button("empty-manage-media")
+                                                    .icon(IconName::Settings2)
+                                                    .label(t(
+                                                        "教材の管理・埋め込み字幕",
+                                                        "Manage media / embedded tracks",
+                                                    ))
+                                                    .w_full()
+                                                    .flat_surface()
+                                                    .disabled(frozen)
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        let id = this.media_id.clone();
+                                                        this.session.update(cx, |session, cx| {
+                                                            session.manage_media(id, cx)
+                                                        });
+                                                    })),
+                                            )
+                                            .child(
+                                                button("empty-ai-transcription")
+                                                    .icon(IconName::AudioLines)
+                                                    .label(t(
+                                                        "AI で文字起こし",
+                                                        "Transcribe with AI",
+                                                    ))
+                                                    .w_full()
+                                                    .flat_surface()
+                                                    .disabled(frozen)
+                                                    .on_click(cx.listener(
+                                                        |this, _, window, cx| {
+                                                            this.request_ai(
+                                                                super::ai::AiKind::Transcription,
+                                                                window,
+                                                                cx,
+                                                            )
+                                                        },
+                                                    )),
+                                            ),
+                                    ),
+                            ),
+                    )
+                } else {
+                    body.child(
+                        column()
+                            .id("transcript-filter-empty")
+                            .test_support()
+                            .flex_1()
+                            .min_h(px(0.))
+                            .child(
+                                Empty::new()
+                                    .p_4()
+                                    .header(
+                                        EmptyHeader::new()
+                                            .media(
+                                                EmptyMedia::new()
+                                                    .with_variant(EmptyMediaVariant::Icon)
+                                                    .child(Icon::new(IconName::Search)),
+                                            )
+                                            .description(EmptyDescription::new().child(t(
+                                                "条件に一致する字幕はありません。",
+                                                "No subtitles match the current filter.",
+                                            ))),
+                                    )
+                                    .content(
+                                        EmptyContent::new().child(
+                                            compact_button("empty-reset-filters")
+                                                .label(t("条件をリセット", "Reset filters"))
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.marked_only = false;
+                                                    this.search.update(cx, |search, cx| {
+                                                        search.set_value("", window, cx)
+                                                    });
+                                                    this.filter_from_user(window, cx);
+                                                })),
+                                        ),
+                                    ),
+                            ),
+                    )
+                }
+            })
+            .when(!visible.is_empty(), |body| body.child(rows))
+            .when(!self.selected.is_empty(), |body| {
+                let count = self.selected.len();
+                body.child(
+                    row()
+                        .id("transcript-selection-bar")
+                        .test_support()
+                        .px_3()
+                        .py_1()
+                        .justify_between()
+                        .items_center()
+                        .border_t_1()
+                        .border_color(cx.theme().border)
+                        .bg(cx.theme().accent)
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .font_features(tabular_numbers())
+                                .child(if japanese {
+                                    format!("{count} 件選択中")
+                                } else {
+                                    format!("{count} selected")
+                                }),
+                        )
+                        .child(
+                            compact_button("clear-cue-selection")
+                                .ghost()
+                                .h(px(26.))
+                                .label(t("選択解除", "Clear selection"))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.selected.clear();
+                                    this.selection_anchor = None;
+                                    cx.notify();
+                                })),
+                        ),
+                )
+            })
             .child(
                 row()
                     .px_3()
@@ -1552,16 +1968,18 @@ impl Render for StudyView {
                             ),
                     ),
             );
-        let companion_width = if f32::from(window.viewport_size().width) >= 1400. {
-            360.
-        } else {
-            320.
-        };
-        // All displayed layers share one clock and keep their physical
-        // ordering across retargets. This prevents uncovered strips when a
-        // third destination interrupts an already moving pair of pages.
+        let viewport_w = f32::from(window.viewport_size().width);
+        let default_companion_width = if viewport_w >= 1400. { 360. } else { 320. };
+        let max_companion_width = (viewport_w - 560.).clamp(320., COMPANION_MAX_WIDTH);
+        let companion_width = self
+            .companion_custom_width
+            .map(|width| width.clamp(COMPANION_MIN_WIDTH, max_companion_width))
+            .unwrap_or(default_companion_width);
+        // Rail siblings use a short vertical micro-shift + fade aligned with the
+        // vertical Activity Rail, while Transcript <-> Meaning uses horizontal
+        // push/pop. All displayed layers share one clock across retargets.
         let page_frame = self.companion_motion.frame(
-            self.companion_tab.order(),
+            self.companion_tab,
             cx.background_executor().now(),
             cx.reduce_motion()
                 || resized
@@ -1574,21 +1992,15 @@ impl Render for StudyView {
         }
         let mut transcript = Some(transcript.into_any_element());
         let mut pages = Vec::new();
-        for (index, offset) in page_frame.layers {
+        for layer in page_frame.layers {
             if companion_progress <= 0. {
                 break;
             }
-            let tab = CompanionTab::ALL[index];
+            let tab = layer.tab;
+            let index = tab.order();
             // Match the travel distance to the content viewport inside the
             // fixed one-pixel border, rather than its outer width.
-            let x = offset * (companion_width - 2.);
-            let panel_heading = match tab {
-                CompanionTab::Meaning => t("意味とフレーズ", "Meaning and phrases"),
-                CompanionTab::Tools => t("処理・管理", "Activity & tools"),
-                CompanionTab::Transcription => t("文字起こし", "Transcription"),
-                CompanionTab::Suggestions => t("AI の提案", "AI suggestions"),
-                CompanionTab::Transcript => t("字幕", "Transcript"),
-            };
+            let x = layer.x_fraction * (companion_width - 2.);
             let panel = match tab {
                 CompanionTab::Transcript => transcript.take().unwrap(),
                 CompanionTab::Transcription => self.transcription_panel(cx).into_any_element(),
@@ -1597,63 +2009,34 @@ impl Render for StudyView {
                 CompanionTab::Tools => self.tools_panel(cx).into_any_element(),
             };
             let active = subtitle_panel && tab == self.companion_tab;
-            let close_id = if active {
-                "close-study-companion".to_owned()
-            } else {
-                format!("close-outgoing-{}", tab.key())
-            };
             let content = column()
                 .track_focus(&self.companion_focus[index])
                 .tab_group()
                 .size_full()
                 .min_h(px(0.))
                 .gap_0()
-                .child(
-                    row()
-                        .px_4()
-                        .py_3()
-                        .justify_between()
-                        .gap_2()
-                        .border_b_1()
-                        .border_color(cx.theme().border)
-                        .child(
-                            div()
-                                .text_size(px(16.))
-                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                .child(panel_heading),
-                        )
-                        .child(
-                            icon_button(close_id, IconName::X, t("閉じる", "Close"))
-                                .w(px(32.))
-                                .h(px(32.))
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.close_companion(window, cx)
-                                })),
-                        ),
-                )
-                .when(
-                    !matches!(tab, CompanionTab::Meaning | CompanionTab::Tools),
-                    |body| body.child(self.companion_tabs(cx)),
-                )
                 .child(panel);
-            pages.push(
-                div()
-                    .id(format!("study-page-{}", tab.key()))
-                    .test_support()
-                    .absolute()
-                    .top_0()
-                    .bottom_0()
-                    .left(px(x))
-                    .w(px(companion_width - 2.))
-                    .bg(cx.theme().popover)
-                    .occlude()
-                    .child(motion::interactive(content, active))
-                    .into_any_element(),
-            );
+            let page = div()
+                .id(format!("study-page-{}", tab.key()))
+                .test_support()
+                .absolute()
+                .top(px(layer.y_px))
+                .left(px(x))
+                .w(px(companion_width - 2.))
+                .h_full()
+                .bg(cx.theme().popover)
+                .occlude()
+                .child(motion::interactive(content, active));
+            pages.push(if layer.reveal < 1. {
+                super::motion_controls::reveal_vertical_edge(page, layer.reveal, layer.from_bottom)
+                    .into_any_element()
+            } else {
+                page.into_any_element()
+            });
         }
         let companion = div()
             .id("study-companion-reveal")
-            .w(px((companion_width + 16.) * companion_progress))
+            .w(px((companion_width + 12.) * companion_progress))
             .h_full()
             .flex_shrink_0()
             .min_h(px(0.))
@@ -1663,23 +2046,70 @@ impl Render for StudyView {
                     .id("subtitle-panel")
                     .test_support()
                     .relative()
-                    .ml(px(16. * companion_progress))
+                    .ml(px(12. * companion_progress))
                     .w(px(companion_width))
                     .h_full()
                     .flex_shrink_0()
                     .min_h(px(0.))
+                    .gap_0()
                     .rounded(px(12.))
                     .border_1()
                     .border_color(cx.theme().border)
                     .bg(cx.theme().popover)
                     .overflow_hidden()
-                    .children(pages),
+                    .child(motion::interactive(
+                        self.companion_header(cx),
+                        subtitle_panel,
+                    ))
+                    .child(
+                        div()
+                            .id("study-companion-body")
+                            .relative()
+                            .flex_1()
+                            .min_h(px(0.))
+                            .w_full()
+                            .overflow_hidden()
+                            .children(pages),
+                    )
+                    .when(subtitle_panel, |panel| {
+                        panel.child(
+                            resize_handle("study-companion-resize-handle", Axis::Horizontal)
+                                .inside(HandleEdge::Leading)
+                                .on_drag(CompanionResize, |_, _, _, cx| {
+                                    cx.new(|_| CompanionResizeDrag)
+                                })
+                                .on_double_click(cx.listener(|this, _, _, cx| {
+                                    this.companion_custom_width = None;
+                                    this.save_study_memo(cx);
+                                    cx.notify();
+                                })),
+                        )
+                    }),
             );
+        let caption_area_height = if compact_height { px(108.) } else { px(120.) };
         let content = row()
+            .id("study-main-content")
             .flex_1()
             .min_h(px(0.))
             .items_stretch()
             .gap_0()
+            .on_drag_move(cx.listener(
+                |this, event: &DragMoveEvent<CompanionResize>, window, cx| {
+                    let panel_right = f32::from(event.bounds.right()) - RAIL_OUTER_WIDTH;
+                    let max_width = (f32::from(window.viewport_size().width) - 560.)
+                        .clamp(320., COMPANION_MAX_WIDTH);
+                    let next = (panel_right - f32::from(event.event.position.x))
+                        .clamp(COMPANION_MIN_WIDTH, max_width);
+                    if this
+                        .companion_custom_width
+                        .is_none_or(|prev| (prev - next).abs() >= 0.5)
+                    {
+                        this.companion_custom_width = Some(next);
+                        this.save_study_memo(cx);
+                        cx.notify();
+                    }
+                },
+            ))
             .child(
                 column()
                     .flex_1()
@@ -1689,7 +2119,7 @@ impl Render for StudyView {
                     .child(
                         column()
                             .flex_1()
-                            .min_h(px(180.))
+                            .min_h(if compact_height { px(140.) } else { px(180.) })
                             .gap_0()
                             .rounded(px(8.))
                             .overflow_hidden()
@@ -1699,14 +2129,13 @@ impl Render for StudyView {
                     )
                     .child(
                         column()
-                            .h(px(180.))
                             .flex_shrink_0()
-                            .pt_4()
+                            .pt(if compact_height { px(8.) } else { px(12.) })
                             .gap_2()
                             .child(
                                 column()
-                                    .flex_1()
-                                    .min_h(px(0.))
+                                    .h(caption_area_height)
+                                    .flex_shrink_0()
                                     .gap(px(8. * translation_progress))
                                     .child(
                                         div()
@@ -1766,8 +2195,12 @@ impl Render for StudyView {
                                                         .overflow_y_scroll()
                                                         .px_1()
                                                         .pt(px(8. * translation_progress))
-                                                        .border_t(px(translation_progress))
-                                                        .border_color(cx.theme().border)
+                                                        .border_t_1()
+                                                        .border_color(
+                                                            cx.theme()
+                                                                .border
+                                                                .opacity(translation_progress),
+                                                        )
                                                         .text_size(px(15.))
                                                         .line_height(gpui_kit::relative(1.7))
                                                         .child(translation),
@@ -1811,9 +2244,13 @@ impl Render for StudyView {
                                                             t("訳を表示", "Show translation"),
                                                         ],
                                                     ))
-                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                    .on_click(cx.listener(|this, event, window, cx| {
+                                                        this.restore_surface_focus_on_mouse(
+                                                            event, window, cx,
+                                                        );
                                                         this.show_translation =
                                                             !this.show_translation;
+                                                        this.save_study_memo(cx);
                                                         cx.notify();
                                                     })),
                                             )
@@ -1887,7 +2324,10 @@ impl Render for StudyView {
                                                                     || frame.previous.is_none(),
                                                             )
                                                             .on_click(cx.listener(
-                                                                move |this, _, _, cx| {
+                                                                move |this, event, window, cx| {
+                                                                    this.restore_surface_focus_on_mouse(
+                                                                        event, window, cx,
+                                                                    );
                                                                     if let Some(cue) = frame
                                                                         .previous
                                                                         .and_then(|index| {
@@ -1918,7 +2358,10 @@ impl Render for StudyView {
                                                         playback_disabled || current.is_none(),
                                                     )
                                                     .on_click(cx.listener(
-                                                        move |this, _, _, cx| {
+                                                        move |this, event, window, cx| {
+                                                            this.restore_surface_focus_on_mouse(
+                                                                event, window, cx,
+                                                            );
                                                             if let Some(cue) =
                                                                 current.and_then(|index| {
                                                                     this.segments.get(index)
@@ -1959,7 +2402,10 @@ impl Render for StudyView {
                                                                     || frame.next.is_none(),
                                                             )
                                                             .on_click(cx.listener(
-                                                                move |this, _, _, cx| {
+                                                                move |this, event, window, cx| {
+                                                                    this.restore_surface_focus_on_mouse(
+                                                                        event, window, cx,
+                                                                    );
                                                                     if let Some(cue) = frame
                                                                         .next
                                                                         .and_then(|index| {
@@ -1979,7 +2425,10 @@ impl Render for StudyView {
                             ),
                     ),
             )
-            .when(companion_progress > 0., |body| body.child(companion));
+            .when(companion_progress > 0., |body| body.child(companion))
+            .when(!window.is_fullscreen(), |body| {
+                body.child(self.activity_rail(subtitle_panel, resized, window, cx))
+            });
         column().key_context("SurtitleStudy").track_focus(&self.focus).tab_group()
             .capture_key_down(cx.listener(|this, event: &gpui_kit::KeyDownEvent, window, cx| {
                 if this.clear_retained_after_up
@@ -2106,6 +2555,7 @@ impl Render for StudyView {
                         }
                         "t" if !event.is_held => {
                             this.show_translation = !this.show_translation;
+                            this.save_study_memo(cx);
                             cx.notify();
                         }
                         "m" if !event.is_held => {
@@ -2136,7 +2586,10 @@ impl Render for StudyView {
                     cx.stop_propagation();
                 }),
             )
-            .size_full().px_6().pt_3().pb_4().gap_4().bg(cx.theme().background)
+            .size_full()
+            .when(compact_height, |root| root.px_4().pt_2().pb_2().gap_2())
+            .when(!compact_height, |root| root.px_6().pt_3().pb_4().gap_4())
+            .bg(cx.theme().background)
             .child({
                 let entity = cx.entity().downgrade();
                 canvas(
@@ -2172,10 +2625,19 @@ impl Render for StudyView {
                                             .trim()
                                             .to_owned();
                                     if !live.is_empty() {
-                                        let _ = move_entity.update(cx, |this, _| {
+                                        let _ = move_entity.update(cx, |this, cx| {
                                             this.retained_selection =
                                                 this.selection_source.clone().map(|id| (id, live));
                                             this.clear_retained_after_up = false;
+                                            if this.selection_source.is_some() {
+                                                if this.follow {
+                                                    this.follow = false;
+                                                    this.save_study_memo(cx);
+                                                }
+                                                if !this.session.read(cx).player.paused {
+                                                    this.control("pause", None, cx);
+                                                }
+                                            }
                                         });
                                     }
                                 }
@@ -2230,39 +2692,77 @@ impl Render for StudyView {
                     .child(div().text_size(px(20.)).font_weight(gpui_kit::FontWeight::SEMIBOLD).truncate().child(title_text))
                     .child(div().id("player-metadata").test_support().role(gpui_kit::accesskit::Role::Label).accessibility_id("player-metadata")
                         .aria_value(format!("{} · {} × {}",timestamp(player.duration_ms),player.video_width,player.video_height))
-                        .child(div().text_size(px(13.)).text_color(cx.theme().muted_foreground).child(format!("{} / {}",language_name(self.session.read(cx).snapshot.as_ref().and_then(|s|s.media.iter().find(|m|m.id==self.media_id)).map(|m|m.learning_language.as_str()).unwrap_or("en"),japanese),timestamp(player.duration_ms))))))
-                .child({
-                    let active = subtitle_panel && self.companion_tab == CompanionTab::Transcript;
-                    button("toggle-transcript")
-                        .icon(IconName::Captions)
-                        .label(t("字幕一覧", "Transcript"))
-                        .toggled(active)
-                        .bg(if active {
-                            cx.theme().accent
-                        } else {
-                            cx.theme().popover
-                        })
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.toggle_companion(CompanionTab::Transcript, window, cx);
-                        }))
-                })
-                .child({
-                    let active = subtitle_panel && self.companion_tab == CompanionTab::Tools;
-                    button("study-tools")
-                        .label(t("処理・管理", "Activity & tools"))
-                        .icon(IconName::SlidersHorizontal)
-                        .toggled(active)
-                        .bg(if active {
-                            cx.theme().accent
-                        } else {
-                            cx.theme().popover
-                        })
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.toggle_companion(CompanionTab::Tools, window, cx);
-                        }))
-                }))
+                        .child(div().text_size(px(13.)).text_color(cx.theme().muted_foreground).child(format!("{} / {}",language_name(self.session.read(cx).snapshot.as_ref().and_then(|s|s.media.iter().find(|m|m.id==self.media_id)).map(|m|m.learning_language.as_str()).unwrap_or("en"),japanese),timestamp(player.duration_ms)))))))
             .child(content)
-            .when_some(self.load_error.clone(),|body,error|body.child(row().p_3().flex_wrap().child(div().flex_1().child(error)).child(button("retry-media-load").label(t("読み込みを再試行","Retry loading")).disabled(self.sources.read(cx).frozen()).on_click(cx.listener(|this,_,_,cx|this.load_media(cx))))))
-            .when_some(self.error.clone().or(player.error),|body,error|body.child(div().p_3().bg(cx.theme().button_danger).text_color(cx.theme().button_danger_foreground).child(error)))
+            .when_some(self.load_error.clone(), |body, error| {
+                body.child(
+                    row()
+                        .id("study-load-error")
+                        .test_support()
+                        .items_center()
+                        .gap_2()
+                        .flex_wrap()
+                        .child(
+                            div().flex_1().min_w(px(0.)).child(
+                                Alert::error("study-load-error-alert", error).small(),
+                            ),
+                        )
+                        .child(
+                            button("reselect-media-file")
+                                .label(t("ファイルを再指定", "Reselect file"))
+                                .disabled(self.sources.read(cx).frozen())
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    let id = this.media_id.clone();
+                                    this.session
+                                        .update(cx, |session, cx| session.manage_media(id, cx));
+                                })),
+                        )
+                        .child(
+                            button("retry-media-load")
+                                .label(t("読み込みを再試行", "Retry loading"))
+                                .disabled(self.sources.read(cx).frozen())
+                                .on_click(cx.listener(|this, _, _, cx| this.load_media(cx))),
+                        ),
+                )
+            })
+            .when_some(
+                self.error.clone().or_else(|| {
+                    player
+                        .error
+                        .clone()
+                        .filter(|err| self.dismissed_player_error.as_ref() != Some(err))
+                }),
+                |body, error| {
+                    let dismiss_player = self.error.is_none().then(|| error.clone());
+                    body.child(
+                        row()
+                            .id("study-error-banner")
+                            .test_support()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div().flex_1().min_w(px(0.)).child(
+                                    Alert::error("study-error-alert", error).small(),
+                                ),
+                            )
+                            .child(
+                                icon_button(
+                                    "dismiss-study-error",
+                                    IconName::X,
+                                    t("閉じる", "Dismiss"),
+                                )
+                                .w(px(30.))
+                                .h(px(30.))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.error = None;
+                                    if let Some(player_err) = &dismiss_player {
+                                        this.dismissed_player_error = Some(player_err.clone());
+                                    }
+                                    cx.notify();
+                                })),
+                            ),
+                    )
+                },
+            )
     }
 }

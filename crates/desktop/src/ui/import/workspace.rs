@@ -14,6 +14,18 @@ use std::{
 use surtitle_core::workspace::UiDraft;
 use tokio::sync::Notify;
 
+pub(super) const ERR_MISSING_LANGUAGES: &str = "importError:missingLanguages";
+pub(super) const ERR_WORKSPACE_CHANGED: &str = "importError:workspaceChanged";
+pub(super) const ERR_REVALIDATE: &str = "importError:revalidate";
+pub(super) const ERR_LOAD_FAILED: &str = "importError:loadFailed";
+pub(super) const ERR_RESTORE_FREEZE: &str = "importError:restoreRequiresFreeze";
+pub(super) const ERR_DISCARD_FREEZE: &str = "importError:discardRequiresFreeze";
+pub(super) const ERR_RESTORED: &str = "importError:restored";
+pub(super) const ERR_CONFLICT_ARCHIVED: &str = "importError:conflictArchived";
+pub(super) const ERR_CONFLICT_RETRY: &str = "importError:conflictRetry";
+pub(super) const ERR_INTERRUPTED: &str = "importError:interrupted";
+pub(super) const ERR_UNREADABLE_DRAFT_PREFIX: &str = "importError:unreadableDraft:";
+
 pub(super) type Task<T> = Pin<Box<dyn Future<Output = Result<T, String>> + Send + 'static>>;
 pub(super) trait ImportStore: Send + Sync + 'static {
     fn load(&self) -> Task<(Option<UiDraft>, String, String)>;
@@ -175,8 +187,7 @@ impl Model {
                     Status::Failed
                 },
                 reason: None,
-                error: (!valid_languages)
-                    .then(|| "Enter both languages before retrying this file".into()),
+                error: (!valid_languages).then(|| ERR_MISSING_LANGUAGES.into()),
                 media_id: None,
                 language_pair: pair.clone(),
                 title: String::new(),
@@ -202,9 +213,7 @@ impl Model {
         }
         self.retired = true;
         self.view.frozen = true;
-        self.persistence_error = Some(
-            "The workspace changed while import work was still running. Reopen imports.".into(),
-        );
+        self.persistence_error = Some(ERR_WORKSPACE_CHANGED.into());
         for row in &mut self.view.rows {
             row.automatic = false;
             if matches!(
@@ -216,7 +225,7 @@ impl Model {
                     | Status::Importing
             ) {
                 row.status = Status::Failed;
-                row.error = Some("Workspace changed; validate again".into());
+                row.error = Some(ERR_REVALIDATE.into());
             }
         }
         self.changed(false);
@@ -417,8 +426,7 @@ impl Workspace {
                     };
                     row.canonical_path = None;
                     row.media_id = None;
-                    row.error = (!valid_languages)
-                        .then(|| "Enter both languages before retrying this file".into());
+                    row.error = (!valid_languages).then(|| ERR_MISSING_LANGUAGES.into());
                     if !valid_languages {
                         row.automatic = false;
                     }
@@ -487,8 +495,7 @@ impl Workspace {
                         Status::Failed
                     };
                     row.automatic = automatic && valid_languages;
-                    row.error = (!valid_languages)
-                        .then(|| "Enter both languages before retrying this file".into());
+                    row.error = (!valid_languages).then(|| ERR_MISSING_LANGUAGES.into());
                     row.reason = None;
                     row.media_id = None;
                     row.language_pair = pair.clone();
@@ -554,7 +561,7 @@ impl Workspace {
                             .view
                             .error
                             .clone()
-                            .unwrap_or_else(|| "Could not load unfinished imports".into()));
+                            .unwrap_or_else(|| ERR_LOAD_FAILED.into()));
                     }
                     if model.view.ready && model.idle() && model.persisted >= model.version {
                         return Ok(());
@@ -568,7 +575,7 @@ impl Workspace {
         let mut result = Ok(());
         self.update(|model| {
             if !model.view.frozen || !model.idle() || model.persisted < model.version {
-                result = Err("Restore requires imports to be frozen and fully saved".into());
+                result = Err(ERR_RESTORE_FREEZE.into());
                 return;
             }
             model.generation = self.generation.load(Ordering::Acquire);
@@ -593,7 +600,7 @@ impl Workspace {
                 || model.persisted < model.version
                 || model.generation != self.generation.load(Ordering::Acquire)
             {
-                result = Err("Flush and freeze imports before discarding their draft".into());
+                result = Err(ERR_DISCARD_FREEZE.into());
                 return;
             }
             model.view.ready = false;
@@ -644,7 +651,7 @@ impl Workspace {
                                                 row.status = Status::Failed;
                                                 row.media_id = None;
                                                 row.automatic = false;
-                                                row.error = Some("A backup was restored; validate the original file again".into());
+                                                row.error = Some(ERR_RESTORED.into());
                                             }
                                             model.restored = false;
                                         }
@@ -675,7 +682,10 @@ impl Workspace {
                                         for (paths, automatic) in pending {
                                             model.add(paths, automatic);
                                         }
-                                        if restored || model.early_learning || model.early_explanation {
+                                        if restored
+                                            || model.early_learning
+                                            || model.early_explanation
+                                        {
                                             model.changed(true);
                                         } else {
                                             model.changed(false);
@@ -712,12 +722,15 @@ impl Workspace {
                                 model.persisted = version;
                                 model.foreign = foreign;
                                 if model.foreign.is_some() {
-                                    model.view.error = Some("Another window changed unfinished imports. This input was kept as a recovered draft.".into());
+                                    model.view.error = Some(ERR_CONFLICT_ARCHIVED.into());
                                     for row in &mut model.view.rows {
                                         row.automatic = false;
-                                        if matches!(row.status, Status::Checking | Status::Validating | Status::Queued) {
+                                        if matches!(
+                                            row.status,
+                                            Status::Checking | Status::Validating | Status::Queued
+                                        ) {
                                             row.status = Status::Failed;
-                                            row.error = Some("Unfinished input changed in another window; retry explicitly".into());
+                                            row.error = Some(ERR_CONFLICT_RETRY.into());
                                         }
                                     }
                                 } else {
@@ -857,7 +870,7 @@ fn parse_draft(draft: Option<&UiDraft>) -> Result<Vec<Row>, String> {
     };
     let mut rows: Vec<Row> = if let Some(rows) = draft.fields.get("rows") {
         serde_json::from_str(rows)
-            .map_err(|error| format!("Could not read unfinished import files: {error}"))?
+            .map_err(|error| format!("{ERR_UNREADABLE_DRAFT_PREFIX}{error}"))?
     } else {
         vec![]
     };
@@ -874,7 +887,7 @@ fn parse_draft(draft: Option<&UiDraft>) -> Result<Vec<Row>, String> {
                 canonical_path: None,
                 status: Status::Failed,
                 reason: None,
-                error: Some("Interrupted; retry to continue".into()),
+                error: Some(ERR_INTERRUPTED.into()),
                 media_id: None,
                 language_pair: String::new(),
                 title: String::new(),
@@ -897,9 +910,9 @@ fn parse_draft(draft: Option<&UiDraft>) -> Result<Vec<Row>, String> {
             row.status = Status::Failed;
             row.error = Some(
                 if draft.stale {
-                    "A backup was restored; validate the original file again"
+                    ERR_RESTORED
                 } else {
-                    "Interrupted; retry to continue"
+                    ERR_INTERRUPTED
                 }
                 .into(),
             );

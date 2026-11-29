@@ -39,25 +39,25 @@ fn study_toggles_report_filter_and_translation_state_after_real_actions(cx: &mut
     open_study(&harness, cx);
     cx.update_window(harness.window, |_, window, app| {
         assert_toggle(window.find("marked-subtitles"), Role::CheckBox, false);
-        assert_toggle(window.find("transcript-translation"), Role::Button, false);
         assert_toggle(window.find("caption-translation"), Role::Button, false);
-        assert_toggle(window.find("toggle-transcript"), Role::Button, true);
-        assert_toggle(window.find("study-tools"), Role::Button, false);
-        window.click("transcript-translation", app);
-        assert_toggle(window.find("transcript-translation"), Role::Button, true);
+        assert_toggle(window.find("study-rail-transcript"), Role::Button, true);
+        assert_toggle(window.find("study-rail-transcription"), Role::Button, false);
+        assert_toggle(window.find("study-rail-suggestions"), Role::Button, false);
+        assert_toggle(window.find("study-rail-tools"), Role::Button, false);
+        window.click("caption-translation", app);
         assert_toggle(window.find("caption-translation"), Role::Button, true);
         assert_eq!(
             window.find("caption-translation").label(),
             Some("Hide translation")
         );
         window.click("caption-translation", app);
-        assert_toggle(window.find("transcript-translation"), Role::Button, false);
         assert_toggle(window.find("caption-translation"), Role::Button, false);
         assert_eq!(
-            window.find("transcript-translation").label(),
-            Some("Show translations")
+            window.find("caption-translation").label(),
+            Some("Show translation")
         );
         assert!(window.find("cue-scroll-plain-cue").visible());
+        assert!(window.try_find("reset-subtitle-filters").is_none());
         window.click("marked-subtitles", app);
         assert_toggle(window.find("marked-subtitles"), Role::CheckBox, true);
         assert!(window.find("cue-scroll-ui-cue").visible());
@@ -68,6 +68,7 @@ fn study_toggles_report_filter_and_translation_state_after_real_actions(cx: &mut
         );
         window.click("reset-subtitle-filters", app);
         assert_toggle(window.find("marked-subtitles"), Role::CheckBox, false);
+        assert!(window.try_find("reset-subtitle-filters").is_none());
         assert!(window.find("cue-scroll-plain-cue").visible());
         assert!(window.try_find("clear-subtitle-search").is_none());
         window.click("subtitle-search", app);
@@ -125,9 +126,9 @@ fn study_toggles_keep_state_when_disabled_and_report_actual_fullscreen(cx: &mut 
     cx.update_window(dialog, |_, window, app| {
         window.render_frame(app);
         assert_eq!(window.find("sentence-pause").disabled(), Some(true));
-        assert_toggle(window.find("sentence-pause"), Role::CheckBox, false);
+        assert_toggle(window.find("sentence-pause"), Role::Switch, false);
         window.click("sentence-pause", app);
-        assert_toggle(window.find("sentence-pause"), Role::CheckBox, false);
+        assert_toggle(window.find("sentence-pause"), Role::Switch, false);
         window.remove_window();
     })
     .unwrap();
@@ -166,7 +167,7 @@ fn study_toggles_report_pause_loop_and_rate_after_applied_playback_actions(
     for checked in [true, false] {
         cx.update_window(dialog, |_, window, app| {
             window.render_frame(app);
-            assert_toggle(window.find("sentence-pause"), Role::CheckBox, !checked);
+            assert_toggle(window.find("sentence-pause"), Role::Switch, !checked);
             assert_ne!(window.find("sentence-pause").disabled(), Some(true));
             window.click("sentence-pause", app);
         })

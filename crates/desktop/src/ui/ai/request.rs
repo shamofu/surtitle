@@ -1,13 +1,14 @@
 use super::{locale_format, localized};
-use crate::ui::style::Button;
-use gpui_kit::base::Disableable;
+use crate::ui::style::{
+    Button, SegmentedControl, SegmentedOption, StatusTone, status_tag, tabular_numbers,
+};
+use gpui_kit::base::{Disableable, TestSupportExt};
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::{
     model_form::{ModelForm, ModelValues},
     persistence::Persistence,
     policy, quote_content,
 };
-use crate::ui::style::tabular_numbers;
 use crate::{
     application::{
         ai::{AiQuote, QuoteRequest},
@@ -21,9 +22,11 @@ use crate::{
     },
 };
 use gpui_kit::component::{
-    ActiveTheme,
+    ActiveTheme, Sizable,
+    alert::Alert,
     button::ButtonVariants,
     input::{Input, InputEvent, InputState},
+    progress::Progress,
 };
 use gpui_kit::{AppContext, Context, Entity, Subscription, Window, div, prelude::*, px};
 use std::{future::Future, sync::Arc, time::Duration};
@@ -336,7 +339,12 @@ impl RequestDialog {
             .snapshot
             .as_ref()
             .and_then(|s| s.media.iter().find(|m| m.id == self.value.media_id))
-            .ok_or("The source media is missing")?;
+            .ok_or_else(|| {
+                localized(
+                    cx,
+                    "元の教材が見つかりません。 / Source media is unavailable.",
+                )
+            })?;
         if self.value.kind != "transcribe"
             && (self.source_invalid
                 || self.value.source_media_signature.as_ref()
@@ -350,41 +358,80 @@ impl RequestDialog {
                         .unwrap(),
                     ))
         {
-            return Err(
-                "The source changed. Keep this input and select the subtitles again from Study"
-                    .into(),
-            );
+            return Err(localized(
+                cx,
+                "元の教材または字幕が変更されました。入力を残して学習画面から字幕を選び直してください。 / The source changed. Keep this input and select the subtitles again from Study.",
+            ));
         }
         let (start, end) = if self.value.kind == "transcribe" && self.value.whole_media {
             (0, media.duration_ms)
         } else {
             (
-                policy::parse_time(self.start.read(cx).value().as_ref())
-                    .ok_or("Enter a complete start time")?,
-                policy::parse_time(self.end.read(cx).value().as_ref())
-                    .ok_or("Enter a complete end time")?,
+                policy::parse_time(self.start.read(cx).value().as_ref()).ok_or_else(|| {
+                    localized(
+                        cx,
+                        "開始時刻を正しく入力してください。 / Enter a complete start time.",
+                    )
+                })?,
+                policy::parse_time(self.end.read(cx).value().as_ref()).ok_or_else(|| {
+                    localized(
+                        cx,
+                        "終了時刻を正しく入力してください。 / Enter a complete end time.",
+                    )
+                })?,
             )
         };
         if end <= start || media.duration_ms > 0 && end > media.duration_ms {
-            return Err("Select a nonempty range inside the source media".into());
+            return Err(localized(
+                cx,
+                "教材の範囲内で空でない区間を指定してください。 / Select a nonempty range inside the source media.",
+            ));
         }
         Ok((start, end))
     }
+    fn credential_configured(&self, cx: &gpui_kit::App) -> bool {
+        self.session
+            .read(cx)
+            .snapshot
+            .as_ref()
+            .is_some_and(|snapshot| match snapshot.settings.active_provider {
+                surtitle_core::AiProvider::Vertex => snapshot.settings.credential_configured,
+                surtitle_core::AiProvider::Openai => snapshot.settings.openai.credential_configured,
+            })
+    }
     fn estimate(&mut self, preparation: Option<String>, cx: &mut Context<Self>) {
+        if !self.credential_configured(cx) {
+            self.error = Some(localized(
+                cx,
+                "先にAI設定で認証情報を設定してください。入力は保存されています。 / Configure AI credentials in Settings before estimating. Your input is saved.",
+            ));
+            cx.notify();
+            return;
+        }
         let (start, end) = match self.range(cx) {
             Ok(range) => range,
             Err(error) => {
                 self.error = Some(error);
+                cx.notify();
                 return;
             }
         };
         let selected = match self.model_form.read(cx).selected(cx) {
             Ok(model) => model,
             Err(error) => {
-                self.error = Some(error);
+                self.error = Some(localized(cx, error));
+                cx.notify();
                 return;
             }
         };
+        if selected.model_id.trim().is_empty() || selected.max_output_tokens == 0 {
+            self.error = Some(localized(
+                cx,
+                "見積もり前にAI設定でモデルを選択してください。 / Select a model in Settings before estimating.",
+            ));
+            cx.notify();
+            return;
+        }
         self.value
             .models
             .insert(self.purpose().into(), selected.clone());
@@ -392,18 +439,15 @@ impl RequestDialog {
         let revision = self.revision;
         let value = self.value.clone();
         let model = Some(selected);
-        if model
-            .as_ref()
-            .is_none_or(|m| m.model_id.trim().is_empty() || m.max_output_tokens == 0)
-        {
-            self.error = Some("Select a model in Settings before estimating".into());
-            return;
-        }
         let backend = self.session.read(cx).backend.clone();
         let state = backend.state.clone();
         let host = backend.host.clone();
         let operation = uuid::Uuid::new_v4().to_string();
         let is_transcript = value.kind == "transcribe";
+        let changed_msg = localized(
+            cx,
+            "選択した字幕が変更されました。見積もり前に字幕を選び直してください。 / The selected subtitles changed. Select the source again before estimating.",
+        );
         self.preparing = is_transcript && preparation.is_none();
         self.operation_id = self.preparing.then_some(operation.clone());
         self.perform(
@@ -437,9 +481,14 @@ impl RequestDialog {
                     .await?;
                     Ok((quote, Some(preparation)))
                 } else {
-                    let current = commands::subtitles::list_segments(&state, value.media_id.clone())?;
-                    if !policy::source_matches(value.source_revision.as_deref(), &value.source_cue_ids, &current) {
-                        return Err("The selected subtitles changed. Select the source again before estimating".into());
+                    let current =
+                        commands::subtitles::list_segments(&state, value.media_id.clone())?;
+                    if !policy::source_matches(
+                        value.source_revision.as_deref(),
+                        &value.source_cue_ids,
+                        &current,
+                    ) {
+                        return Err(changed_msg);
                     }
                     let quote = commands::ai::create_quote(
                         &state,
@@ -488,7 +537,7 @@ impl RequestDialog {
             generation,
             chrono::Utc::now().timestamp_millis(),
         ) {
-            self.error = Some(error);
+            self.error = Some(localized(cx, error));
             return;
         }
         let backend = self.session.read(cx).backend.clone();
@@ -496,6 +545,10 @@ impl RequestDialog {
         let id = self.value.id.clone();
         let source = self.value.clone();
         let unknown = quote.unpriced || quote.maximum_usd.is_none();
+        let changed_msg = localized(
+            cx,
+            "選択した字幕が変更されました。元の字幕から新しい見積もりを確認してください。 / The selected subtitles changed. Review a new estimate from the source.",
+        );
         self.perform(
             cx,
             async move {
@@ -506,10 +559,7 @@ impl RequestDialog {
                         &source.source_cue_ids,
                         &current,
                     ) {
-                        return Err(
-                            "The selected subtitles changed. Review a new estimate from the source"
-                                .into(),
-                        );
+                        return Err(changed_msg);
                     }
                 }
                 if quote.is_retry {
@@ -571,29 +621,63 @@ impl Render for RequestDialog {
         });
         let model = self.session.read(cx);
         let (provider, generation) = self.configuration(cx);
+        let credential_configured = self.credential_configured(cx);
+        let chosen = self.model(cx);
+        let model_configured = chosen
+            .as_ref()
+            .is_some_and(|m| !m.model_id.trim().is_empty() && m.max_output_tokens > 0);
         let media = model
             .snapshot
             .as_ref()
             .and_then(|s| s.media.iter().find(|m| m.id == self.value.media_id));
-        let name = media
-            .map(|m| m.title.clone())
-            .unwrap_or_else(|| self.value.media_id.clone());
-        let mut content=column().p_6().gap_4().child(div().text_size(px(26.)).child(localized(cx, "AIの見積もり / AI estimate"))).child(name).child(localized(cx, "見積もりは送信しません。入力はこの端末に保存されます。 / An estimate does not send a paid request. Unfinished input is saved on this device."));
+        let name = media.map(|m| m.title.clone()).unwrap_or_else(|| {
+            localized(cx, "元の教材が見つかりません / Source media is unavailable")
+        });
+        let header = column()
+            .flex_shrink_0()
+            .px_6()
+            .pt_5()
+            .pb_4()
+            .gap_2()
+            .border_b_1()
+            .border_color(theme.border)
+            .child(div().text_size(px(24.)).child(localized(cx, "AIの見積もり / AI estimate")))
+            .child(div().font_weight(gpui_kit::FontWeight::SEMIBOLD).child(name))
+            .child(
+                div()
+                    .text_color(theme.muted_foreground)
+                    .child(localized(
+                        cx,
+                        "見積もりは送信しません。入力はこの端末に保存されます。 / An estimate does not send a paid request. Unfinished input is saved on this device.",
+                    )),
+            );
+        let mut content = column().p_6().gap_4();
         if let Some(media) = media {
-            content = content.child(format!(
-                "{} · audio track {:?} · {} → {}",
-                media.path,
-                media.audio_stream_index,
-                media.learning_language,
-                media.explanation_language
-            ));
+            let audio_track = match media.audio_stream_index {
+                Some(index) => locale_format!(cx, "音声トラック {}", "Audio track {}", index),
+                None => localized(cx, "既定の音声 / Default audio"),
+            };
+            content = content.child(div().text_color(theme.muted_foreground).child(format!(
+                "{} · {} · {} → {}",
+                media.path, audio_track, media.learning_language, media.explanation_language
+            )));
         }
         if self.retired() {
-            content = content.child(localized(cx, "データが復元されました。この入力は保持されています。画面を閉じ、現在の教材から開き直してください。 / Data was restored. Close this retired window and reopen the current source."));
+            content = content.child(
+                Alert::error(
+                    "request-retired",
+                    localized(
+                        cx,
+                        "データが復元されました。この入力は保持されています。画面を閉じ、現在の教材から開き直してください。 / Data was restored. Close this retired window and reopen the current source.",
+                    ),
+                )
+                .small(),
+            );
         }
         if self.value.kind != "transcribe" {
             content = content.child(
                 Button::new("reselect-ai-source")
+                    .self_start()
                     .label(localized(
                         cx,
                         "入力を残して字幕を選び直す / Keep input and select source subtitles again",
@@ -612,43 +696,72 @@ impl Render for RequestDialog {
             );
         }
         if self.started {
-            content=content.child(localized(cx, "承認した処理を開始しました。進行状況はActivityで確認できます。 / The approved job has started. Follow its progress in Activity."));
-        } else {
-            content = content.child(
-                row().children(
-                    [
-                        ("transcribe", localized(cx, "文字起こし / Transcribe")),
-                        ("translate", localized(cx, "翻訳 / Translate")),
-                        (
-                            "vocabulary",
-                            localized(cx, "語彙・解説 / Vocabulary and explanation"),
-                        ),
-                    ]
-                    .into_iter()
-                    .map(|(kind, label)| {
-                        Button::new(kind)
-                            .label(label)
-                            .disabled(frozen)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.value.kind = kind.into();
-                                this.changed(cx);
-                            }))
-                    }),
+            content = content.child(Alert::success(
+                "request-started",
+                localized(
+                    cx,
+                    "承認した処理を開始しました。進行状況は「処理状況」で確認できます。 / The approved job has started. Follow its progress in Activity.",
                 ),
+            ));
+        } else {
+            let kinds = [
+                ("transcribe", localized(cx, "文字起こし / Transcribe")),
+                ("translate", localized(cx, "翻訳 / Translate")),
+                (
+                    "vocabulary",
+                    localized(cx, "語彙・解説 / Vocabulary and explanation"),
+                ),
+            ];
+            let selected_kind = kinds.iter().position(|(kind, _)| *kind == self.value.kind);
+            let owner = cx.entity().downgrade();
+            let kind_ids = ["transcribe", "translate", "vocabulary"];
+            content = content.child(
+                SegmentedControl::new("ai-request-kind")
+                    .self_start()
+                    .options(
+                        kinds
+                            .into_iter()
+                            .map(|(kind, label)| SegmentedOption::new(kind, label)),
+                    )
+                    .selected_index(selected_kind)
+                    .disabled(frozen)
+                    .accessibility_label(localized(cx, "AIの依頼種別 / AI request kind"))
+                    .on_select(move |ix, _, cx| {
+                        if let Some(kind) = kind_ids.get(ix) {
+                            let _ = owner.update(cx, |this, cx| {
+                                this.value.kind = (*kind).into();
+                                this.changed(cx);
+                            });
+                        }
+                    }),
             );
             if self.value.kind == "transcribe" {
+                let owner = cx.entity().downgrade();
                 content = content.child(
-                    Button::new("whole-media")
-                        .label(if self.value.whole_media {
-                            localized(cx, "✓ 全編 / Entire media")
-                        } else {
-                            localized(cx, "□ 範囲指定 / Selected range")
-                        })
+                    SegmentedControl::new("whole-media")
+                        .self_start()
+                        .options([
+                            SegmentedOption::new(
+                                "whole-media-all",
+                                localized(cx, "全編 / Entire media"),
+                            ),
+                            SegmentedOption::new(
+                                "whole-media-range",
+                                localized(cx, "範囲指定 / Selected range"),
+                            ),
+                        ])
+                        .selected_index(Some(if self.value.whole_media { 0 } else { 1 }))
                         .disabled(frozen)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.value.whole_media = !this.value.whole_media;
-                            this.changed(cx);
-                        })),
+                        .accessibility_label(localized(
+                            cx,
+                            "文字起こしの対象範囲 / Transcription scope",
+                        ))
+                        .on_select(move |ix, _, cx| {
+                            let _ = owner.update(cx, |this, cx| {
+                                this.value.whole_media = ix == 0;
+                                this.changed(cx);
+                            });
+                        }),
                 );
             }
             content = content.child(
@@ -688,66 +801,138 @@ impl Render for RequestDialog {
                 );
             }
             content = content.child(self.model_form.clone());
-            let chosen = self.model(cx);
-            content = content
-                .child(format!(
-                    "{} · configuration generation {} · model {}",
-                    provider.as_str(),
-                    generation,
-                    chosen
-                        .as_ref()
-                        .map(|m| m.model_id.as_str())
-                        .unwrap_or("not configured")
+            content = content.child(div().text_color(theme.muted_foreground).child(
+                locale_format!(
+                cx,
+                "{} · モデル: {}",
+                "{} · model: {}",
+                super::provider_name(provider),
+                chosen
+                    .as_ref()
+                    .map(|m| m.model_id.as_str())
+                    .filter(|id| !id.trim().is_empty())
+                    .unwrap_or(model.text("未設定", "Not configured"))
+            ),
+            ));
+            let open_ai_settings = Button::new("ai-settings")
+                .self_start()
+                .label(localized(
+                    cx,
+                    "入力を残してAI設定へ / Keep input and open Settings",
                 ))
-                .child(
-                    Button::new("ai-settings")
-                        .label(localized(
-                            cx,
-                            "入力を残してAI設定へ / Keep input and open Settings",
-                        ))
-                        .disabled(frozen)
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.persist(cx);
-                            let session = this.session.clone();
-                            crate::desktop::dialog::close_then(window, cx, move |cx| {
-                                session.update(cx, |session, cx| {
-                                    session.navigate(Route::Settings, cx)
-                                });
-                            });
-                        })),
-                );
-            content = content.child(
-                Button::new("estimate-ai")
-                    .primary()
-                    .label(if self.preparing {
-                        localized(cx, "音声を準備中… / Preparing audio…")
-                    } else {
-                        localized(cx, "見積もりを作成 / Prepare estimate")
-                    })
-                    .disabled(frozen)
-                    .on_click(cx.listener(|this, _, _, cx| this.estimate(None, cx))),
-            );
-            if self.preparing {
+                .disabled(frozen)
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.persist(cx);
+                    let session = this.session.clone();
+                    crate::desktop::dialog::close_then(window, cx, move |cx| {
+                        session.update(cx, |session, cx| session.open_settings("ai", cx));
+                    });
+                }));
+            if !credential_configured || !model_configured {
+                let setup_message = match (credential_configured, model_configured) {
+                    (false, false) => localized(
+                        cx,
+                        "AIの認証情報とモデルが未設定です。見積もりを作成するには、AI設定で認証情報と用途ごとのモデルを設定してください。 / AI credentials and a model are not configured. Set them up in AI Settings before preparing an estimate.",
+                    ),
+                    (false, true) => localized(
+                        cx,
+                        "AIの認証情報が未設定です。見積もりを作成するには、AI設定で認証情報を設定してください。 / AI credentials are not configured. Set them up in AI Settings before preparing an estimate.",
+                    ),
+                    (true, false) => localized(
+                        cx,
+                        "この用途のモデルが未設定です。AI設定でモデルを選ぶか、上の設定でこの要求だけ上書きしてください。 / No model is configured for this task. Choose one in AI Settings or override it above.",
+                    ),
+                    (true, true) => String::new(),
+                };
                 content = content.child(
-                    div()
-                        .id("audio-preparation-progress")
-                        .h(px(40.))
-                        .flex_shrink_0()
-                        .overflow_y_scroll()
-                        .font_features(tabular_numbers())
-                        .children(model.preparation.as_ref().map(|progress| {
-                            format!(
-                                "{} · {} / {} ms · {} / {} chunks",
-                                progress.phase,
-                                progress.processed_ms,
-                                progress.total_ms,
-                                progress.completed_chunks,
-                                progress.total_chunks
+                    column()
+                        .gap_2()
+                        .child(Alert::warning("request-setup-warning", setup_message).small())
+                        .child(open_ai_settings),
+                );
+            } else {
+                content = content.child(open_ai_settings);
+            }
+            if self.preparing {
+                let (phase_label, progress_pct, loading, metrics) =
+                    if let Some(progress) = model.preparation.as_ref() {
+                        let phase = localized(
+                            cx,
+                            match progress.phase.as_str() {
+                                "preparing" => "準備中 / Preparing",
+                                "extracting" => "音声を抽出中 / Extracting audio",
+                                "detecting" => "発話区間を検出中 / Detecting speech",
+                                "encoding" => "音声を圧縮中 / Encoding chunks",
+                                other => other,
+                            },
+                        );
+                        let (pct, indeterminate) = if progress.total_ms > 0 {
+                            (
+                                (progress.processed_ms as f32 / progress.total_ms as f32 * 100.)
+                                    .clamp(0., 100.),
+                                false,
                             )
-                        })),
+                        } else if progress.total_chunks > 0 {
+                            (
+                                (progress.completed_chunks as f32 / progress.total_chunks as f32
+                                    * 100.)
+                                    .clamp(0., 100.),
+                                false,
+                            )
+                        } else {
+                            (0., true)
+                        };
+                        let metrics = locale_format!(
+                            cx,
+                            "{} / {} ms · {} / {} 区間",
+                            "{} / {} ms · {} / {} chunks",
+                            progress.processed_ms,
+                            progress.total_ms,
+                            progress.completed_chunks,
+                            progress.total_chunks
+                        );
+                        (phase, pct, indeterminate, Some(metrics))
+                    } else {
+                        (localized(cx, "準備中 / Preparing"), 0., true, None)
+                    };
+                content = content.child(
+                    column()
+                        .id("audio-preparation-progress")
+                        .flex_shrink_0()
+                        .gap_2()
+                        .p_3()
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(theme.border)
+                        .font_features(tabular_numbers())
+                        .child(
+                            row()
+                                .justify_between()
+                                .gap_2()
+                                .child(status_tag(phase_label, StatusTone::Accent, cx))
+                                .when_some(metrics, |row, metrics| {
+                                    row.child(
+                                        div()
+                                            .text_size(px(13.))
+                                            .text_color(theme.muted_foreground)
+                                            .child(metrics),
+                                    )
+                                }),
+                        )
+                        .child(
+                            Progress::new("audio-preparation-bar")
+                                .value(progress_pct)
+                                .loading(loading)
+                                .small()
+                                .accessibility_label(localized(
+                                    cx,
+                                    "音声準備の進捗 / Audio preparation progress",
+                                )),
+                        ),
                 );
                 content = content.child(
                     Button::new("cancel-preparation")
+                        .self_start()
                         .label(localized(
                             cx,
                             "音声準備を取り消す / Cancel audio preparation",
@@ -766,18 +951,28 @@ impl Render for RequestDialog {
                         && self.value.whole_media == preparation.whole_media;
                     content = content.child(
                         row()
+                            .flex_wrap()
+                            .gap_2()
                             .child(locale_format!(
                                 cx,
-                                "保存した音声準備 · {}–{} · {} 区間 · {}",
-                                "Prepared audio · {}–{} · {} chunks · {}",
+                                "保存した音声準備 · {}–{} · {} 区間",
+                                "Prepared audio · {}–{} · {} chunks",
                                 policy::timestamp(preparation.start_ms),
                                 policy::timestamp(preparation.end_ms),
                                 preparation.chunk_count,
+                            ))
+                            .child(status_tag(
                                 if compatible {
-                                    "compatible"
+                                    model.text("利用可能", "compatible")
                                 } else {
-                                    "settings changed"
-                                }
+                                    model.text("設定変更あり", "settings changed")
+                                },
+                                if compatible {
+                                    StatusTone::Success
+                                } else {
+                                    StatusTone::Warning
+                                },
+                                cx,
                             ))
                             .child(
                                 Button::new(("use-preparation", index))
@@ -794,44 +989,103 @@ impl Render for RequestDialog {
                 }
             }
         }
+        let mut blocked_reason = None;
         if let Some(quote) = &self.quote {
-            let blocked = policy::approval_error(
+            blocked_reason = policy::approval_error(
                 quote,
                 provider,
                 generation,
                 chrono::Utc::now().timestamp_millis(),
             );
             content = content.child(quote_content(quote, cx));
-            if let Some(reason) = &blocked {
-                content = content.child(reason.clone());
-            }
-            content = content.child(
-                Button::new("approve-ai-quote")
-                    .primary()
-                    .label(localized(
-                        cx,
-                        "表示した見積もりを承認して開始 / Approve this estimate and start",
-                    ))
-                    .disabled(frozen || blocked.is_some())
-                    .on_click(cx.listener(|this, _, _, cx| this.approve(cx))),
-            );
         }
-        if let Some(error) = self.error.clone().or_else(|| self.store.error()) {
-            content = content.child(error);
-        }
-        content = content.child(
+        let error = self
+            .error
+            .clone()
+            .or_else(|| self.store.error())
+            .map(|error| localized(cx, error));
+        let mut footer_actions = row().justify_end().flex_wrap().gap_2().child(
             Button::new("close-ai-request")
-                .label(localized(cx, "入力を残して閉じる / Close and keep input"))
+                .label(if self.started {
+                    localized(cx, "閉じる / Close")
+                } else {
+                    localized(cx, "入力を残して閉じる / Close and keep input")
+                })
                 .on_click(|_, window, cx| {
                     crate::desktop::dialog::request_close(window, cx);
                 }),
         );
-        div()
-            .id("ai-request-scroll")
-            .size_full()
-            .overflow_y_scroll()
-            .bg(theme.background)
-            .text_color(theme.foreground)
-            .child(content)
+        if self.started {
+            footer_actions = footer_actions.child(
+                Button::new("open-ai-activity")
+                    .primary()
+                    .label(localized(cx, "処理状況を開く / Open Activity"))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        let session = this.session.clone();
+                        crate::desktop::dialog::close_then(window, cx, move |cx| {
+                            session.update(cx, |session, cx| session.navigate(Route::Activity, cx));
+                        });
+                    })),
+            );
+        } else {
+            let estimate_button = Button::new("estimate-ai")
+                .label(if self.preparing {
+                    localized(cx, "音声を準備中… / Preparing audio…")
+                } else {
+                    localized(cx, "見積もりを作成 / Prepare estimate")
+                })
+                .disabled(frozen);
+            let estimate_button = if self.quote.is_none() {
+                estimate_button.primary()
+            } else {
+                estimate_button
+            }
+            .on_click(cx.listener(|this, _, _, cx| this.estimate(None, cx)));
+            footer_actions = footer_actions.child(estimate_button);
+            if self.quote.is_some() {
+                footer_actions = footer_actions.child(
+                    Button::new("approve-ai-quote")
+                        .primary()
+                        .label(localized(
+                            cx,
+                            "表示した見積もりを承認して開始 / Approve this estimate and start",
+                        ))
+                        .disabled(frozen || blocked_reason.is_some())
+                        .on_click(cx.listener(|this, _, _, cx| this.approve(cx))),
+                );
+            }
+        }
+        let footer = column()
+            .flex_shrink_0()
+            .px_6()
+            .py_4()
+            .gap_3()
+            .border_t_1()
+            .border_color(theme.border)
+            .when_some(blocked_reason, |footer, reason| {
+                footer.child(Alert::error("request-blocked", localized(cx, reason)).small())
+            })
+            .when_some(error, |footer, error| {
+                footer.child(Alert::error("request-error", error).small())
+            })
+            .child(footer_actions);
+        super::super::keyboard::form_tab_navigation(
+            column()
+                .size_full()
+                .gap_0()
+                .bg(theme.background)
+                .text_color(theme.foreground),
+        )
+        .child(header)
+        .child(
+            gpui_kit::div()
+                .id("ai-request-scroll")
+                .test_support()
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .child(content),
+        )
+        .child(footer)
     }
 }

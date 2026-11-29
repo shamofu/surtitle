@@ -38,23 +38,25 @@ mod tests {
     }
     #[test]
     fn partial_exit_and_reopen_finish_at_remaining_distance_deadlines() {
+        let quarter_exit = policy::EXIT.as_secs_f64() * 0.25;
+        let quarter_enter = policy::ENTER.as_secs_f64() * 0.25;
         let mut motion = Motion::new(100., 148.);
         motion.reveal(0.);
-        assert!(motion.close(1., 136.)); // 12/48 travel: 60 ms exit.
+        assert!(motion.close(1., 136.)); // 12/48 travel: 25% of EXIT.
         assert_eq!(motion.sample(1., false), 136.);
-        motion.sample(1.059, false);
+        motion.sample(1. + quarter_exit - 0.002, false);
         assert_eq!(motion.phase, Phase::Exiting);
-        assert_eq!(motion.sample(1.061, false), 148.);
+        assert_eq!(motion.sample(1. + quarter_exit + 0.002, false), 148.);
         assert_eq!(motion.phase, Phase::Closed);
 
         let mut motion = Motion::new(100., 148.);
         motion.reveal(0.);
         motion.close(1., 100.);
-        motion.activate(1.1, 112.); // Actual pixel position, 12/48: 75 ms enter.
+        motion.activate(1.1, 112.); // Actual pixel position, 12/48: 25% of ENTER.
         assert_eq!(motion.sample(1.1, false), 112.);
-        motion.sample(1.174, false);
+        motion.sample(1.1 + quarter_enter - 0.002, false);
         assert_eq!(motion.phase, Phase::Entering);
-        assert_eq!(motion.sample(1.176, false), 100.);
+        assert_eq!(motion.sample(1.1 + quarter_enter + 0.002, false), 100.);
         assert_eq!(motion.phase, Phase::Open);
     }
     #[test]
@@ -76,12 +78,13 @@ mod tests {
     }
     #[test]
     fn reduced_work_area_travel_is_the_full_distance_for_retarget_timing() {
+        let half_exit = policy::EXIT.as_secs_f64() * 0.5;
         let mut motion = Motion::new(100., 110.);
         motion.reveal(0.);
-        motion.close(1., 105.); // Half of the available 10 px: 120 ms.
-        motion.sample(1.119, false);
+        motion.close(1., 105.); // Half of the available 10 px: 50% of EXIT.
+        motion.sample(1. + half_exit - 0.002, false);
         assert_eq!(motion.phase, Phase::Exiting);
-        assert_eq!(motion.sample(1.121, false), 110.);
+        assert_eq!(motion.sample(1. + half_exit + 0.002, false), 110.);
         assert_eq!(motion.phase, Phase::Closed);
     }
 }

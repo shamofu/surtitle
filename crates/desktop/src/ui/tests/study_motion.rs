@@ -19,7 +19,7 @@ fn companion_width_and_tab_midflight_reduction_settle_without_replay(cx: &mut Te
     advance(&harness, cx, 100);
     cx.update_window(harness.window, |_, window, app| {
         assert!(window.find("player-viewport").bounds().size.width > original.size.width);
-        window.click("study-tools", app);
+        window.click("study-rail-tools", app);
     })
     .unwrap();
     advance(&harness, cx, 35);
@@ -69,7 +69,7 @@ fn preedit_panel_handoff_retires_the_outgoing_window_input_handler(cx: &mut Test
             );
             ime.compose_text(None, "にほん", Some(0..3), app);
             assert_eq!(ime.marked_text_range(app), Some(0..3));
-            window.click("study-tools", app);
+            window.click("study-rail-tools", app);
             input
         })
         .unwrap();
@@ -87,8 +87,6 @@ fn preedit_panel_handoff_retires_the_outgoing_window_input_handler(cx: &mut Test
     .unwrap();
     advance(&harness, cx, 310);
     cx.update_window(harness.window, |_, window, app| {
-        window.press("tab", app);
-        assert_eq!(window.find("close-study-companion").focused(), Some(true));
         window.press("tab", app);
         assert_eq!(window.find("manage-media").focused(), Some(true));
     })
@@ -108,19 +106,19 @@ fn repeated_companion_reversal_finishes_at_the_remaining_distance_deadline(
             app.set_reduce_motion(true);
             window.click("close-study-companion", app);
             let closed = window.find("player-viewport").bounds();
-            window.click("toggle-transcript", app);
+            window.click("study-rail-transcript", app);
             app.set_reduce_motion(false);
             window.render_frame(app);
             window.click("close-study-companion", app);
             (opened, closed)
         })
         .unwrap();
-    advance(&harness, cx, 120);
+    advance(&harness, cx, 95);
     cx.update_window(harness.window, |_, window, app| {
-        window.click("toggle-transcript", app)
+        window.click("study-rail-transcript", app)
     })
     .unwrap();
-    advance(&harness, cx, 75);
+    advance(&harness, cx, 60);
     let remaining = cx
         .update_window(harness.window, |_, window, app| {
             let displayed = window.find("player-viewport").bounds();
@@ -132,7 +130,7 @@ fn repeated_companion_reversal_finishes_at_the_remaining_distance_deadline(
             );
             // The stationary header remains reachable while the panel's own
             // close button can still be clipped during its reveal.
-            window.click("toggle-transcript", app);
+            window.click("study-rail-transcript", app);
             assert_eq!(window.find("player-viewport").bounds(), displayed);
             crate::ui::motion::EXIT.mul_f32(fraction) + Duration::from_millis(5)
         })
@@ -167,12 +165,16 @@ fn repeated_caption_reversal_finishes_at_the_remaining_distance_deadline(cx: &mu
             shown
         })
         .unwrap();
-    advance(&harness, cx, 170);
+    let half_enter = crate::ui::motion::DISCLOSE_ENTER.as_millis() as u64 / 2;
+    let quarter_exit = crate::ui::motion::DISCLOSE_EXIT.as_millis() as u64 / 4;
+    let three_quarter_enter =
+        (crate::ui::motion::DISCLOSE_ENTER.as_millis() as f32 * 0.75).ceil() as u64 + 5;
+    advance(&harness, cx, half_enter);
     cx.update_window(harness.window, |_, window, app| {
         window.click("caption-translation", app)
     })
     .unwrap();
-    advance(&harness, cx, 65);
+    advance(&harness, cx, quarter_exit);
     cx.update_window(harness.window, |_, window, app| {
         let displayed = window.find("caption-selection").bounds();
         assert!(displayed.size.height > shown.size.height);
@@ -180,9 +182,9 @@ fn repeated_caption_reversal_finishes_at_the_remaining_distance_deadline(cx: &mu
         assert_eq!(window.find("caption-selection").bounds(), displayed);
     })
     .unwrap();
-    // Show340ms halfway -> hide130ms halfway leaves progress0.25.
-    // The next show therefore has only340ms *0.75 =255ms of travel.
-    advance(&harness, cx, 260);
+    // Show halfway -> hide halfway leaves progress 0.25.
+    // The next show therefore has only 75% of DISCLOSE_ENTER travel remaining.
+    advance(&harness, cx, three_quarter_enter);
     cx.update_window(harness.window, |_, window, _| {
         assert_eq!(
             window.find("caption-selection").bounds(),
@@ -334,7 +336,7 @@ fn transcript_user_search_moves_visible_rows_and_their_real_click_targets(cx: &m
     advance(&harness, cx, 190);
     cx.update_window(harness.window, |_, window, app| {
         let moving = window.find("cue-row-motion-last").bounds();
-        assert!(moving.top() < original.top() && moving.top() > original.top() - px(132.));
+        assert!(moving.top() < original.top() && moving.top() > original.top() - px(108.));
         let target = window.find("cue-select-motion-last").bounds().center();
         window.pointer_down(target, gpui_kit::MouseButton::Left, app);
         window.pointer_up(target, gpui_kit::MouseButton::Left, app);
@@ -349,7 +351,7 @@ fn transcript_user_search_moves_visible_rows_and_their_real_click_targets(cx: &m
     cx.update_window(harness.window, |_, window, app| {
         assert_eq!(
             window.find("cue-row-motion-last").bounds().top(),
-            original.top() - px(132.)
+            original.top() - px(108.)
         );
         window.click("reset-subtitle-filters", app);
         app.set_reduce_motion(true);
@@ -375,7 +377,7 @@ fn transcript_user_search_moves_visible_rows_and_their_real_click_targets(cx: &m
     cx.update_window(harness.window, |_, window, _| {
         assert_eq!(
             window.find("cue-row-motion-last").bounds().top(),
-            original.top() - px(132.)
+            original.top() - px(108.)
         )
     })
     .unwrap();
@@ -402,7 +404,7 @@ fn transcript_follow_and_background_updates_adopt_current_rows_without_filter_mo
         let last = window.find("cue-row-motion-last").bounds();
         assert_eq!(
             last.top() - first.top(),
-            px(132.),
+            px(108.),
             "follow cancels an outstanding user filter transform immediately"
         );
     })
@@ -433,7 +435,7 @@ fn transcript_follow_and_background_updates_adopt_current_rows_without_filter_mo
         assert_eq!(
             window.find("cue-row-motion-last").bounds().top()
                 - window.find("cue-row-ui-cue").bounds().top(),
-            px(132.)
+            px(108.)
         );
     })
     .unwrap();
@@ -460,7 +462,7 @@ fn transcript_follow_and_background_updates_adopt_current_rows_without_filter_mo
         assert_eq!(
             window.find("cue-row-motion-last").bounds().top()
                 - window.find("cue-row-ui-cue").bounds().top(),
-            px(264.),
+            px(216.),
             "source refresh and incoming rows adopt current layout immediately"
         );
     })
@@ -502,13 +504,13 @@ fn transcript_scroll_and_resize_rebase_an_active_user_filter(cx: &mut TestAppCon
         assert_eq!(
             window.find("cue-row-motion-last").bounds().top()
                 - window.find("cue-row-ui-cue").bounds().top(),
-            px(132.),
+            px(108.),
             "wheel scrolling must cancel stale screen-space motion"
         );
         assert_eq!(
             window.find("cue-row-motion-extra-4").bounds().top()
                 - window.find("cue-row-motion-last").bounds().top(),
-            px(264.),
+            px(216.),
             "newly visible virtual rows adopt layout immediately"
         );
         window.click("reset-subtitle-filters", app);
@@ -520,7 +522,7 @@ fn transcript_scroll_and_resize_rebase_an_active_user_filter(cx: &mut TestAppCon
         assert_eq!(
             window.find("cue-row-motion-last").bounds().top()
                 - window.find("cue-row-ui-cue").bounds().top(),
-            px(264.),
+            px(216.),
             "resize settles the active filter at the responsive viewport"
         );
     })
@@ -558,7 +560,7 @@ fn companion_motion_reverses_without_jumping_and_preserves_the_query(cx: &mut Te
         .update_window(harness.window, |_, window, app| {
             let middle = window.find("player-viewport").bounds();
             assert!(middle.size.width > original.size.width);
-            window.click("toggle-transcript", app);
+            window.click("study-rail-transcript", app);
             assert_eq!(
                 window.find("player-viewport").bounds(),
                 middle,
@@ -627,33 +629,129 @@ fn companion_pages_retarget_displayed_poses_and_select_immediately(cx: &mut Test
     let start = cx
         .update_window(harness.window, |_, window, app| {
             let start = window.find("study-page-transcript").bounds();
-            window.click("study-tools", app);
+            window.click("study-rail-tools", app);
             assert_eq!(window.find("study-page-transcript").bounds(), start);
             assert_accessibility_contains(window, "Add or switch subtitles", false);
             start
         })
         .unwrap();
-    advance(&harness, cx, 120);
+    advance(&harness, cx, 90);
     cx.update_window(harness.window, |_, window, app| {
         assert!(
             window.try_find("study-page-transcription").is_none(),
             "skipped destinations must not fly through the panel"
         );
         assert!(window.try_find("study-page-suggestions").is_none());
-        let displayed = window.find("study-page-transcript").bounds();
-        assert!(
-            displayed.origin.x < start.origin.x,
-            "higher ordered Tools pushes Transcript left"
+        let transcript = window.find("study-page-transcript").bounds();
+        let tools = window.find("study-page-tools").bounds();
+        assert_eq!(
+            transcript, start,
+            "rail sibling switch keeps the outgoing page stationary underneath"
         );
-        window.click("toggle-transcript", app);
-        assert_eq!(window.find("study-page-transcript").bounds(), displayed);
+        assert_eq!(
+            tools.origin.x, start.origin.x,
+            "rail sibling switch moves vertically, not horizontally"
+        );
+        assert!(
+            tools.origin.y > start.origin.y && tools.origin.y < start.origin.y + px(12.),
+            "lower rail destination Tools enters vertically from below: {tools:?} vs {start:?}"
+        );
+        window.click("study-rail-transcript", app);
+        assert_eq!(window.find("study-page-transcript").bounds(), transcript);
+        assert_eq!(window.find("study-page-tools").bounds(), tools);
         assert_accessibility_contains(window, "Manage media", false);
+    })
+    .unwrap();
+    advance(&harness, cx, 260);
+    cx.update_window(harness.window, |_, window, _| {
+        assert_eq!(window.find("study-page-transcript").bounds(), start);
+        assert!(window.try_find("study-page-tools").is_none());
+    })
+    .unwrap();
+    harness.close(cx);
+}
+
+#[gpui_kit::test]
+fn meaning_drill_in_slides_horizontally_and_reverses_continuously(cx: &mut TestAppContext) {
+    let harness = Harness::open(cx);
+    open(&harness, cx);
+    let start = cx
+        .update_window(harness.window, |_, window, app| {
+            let start = window.find("study-page-transcript").bounds();
+            window.click("explore-meaning", app);
+            assert_eq!(window.find("study-page-transcript").bounds(), start);
+            start
+        })
+        .unwrap();
+    advance(&harness, cx, 120);
+    cx.update_window(harness.window, |_, window, app| {
+        let transcript = window.find("study-page-transcript").bounds();
+        let meaning = window.find("study-page-meaning").bounds();
+        assert!(
+            transcript.origin.x < start.origin.x && transcript.origin.y == start.origin.y,
+            "Meaning drill-in pushes Transcript horizontally left: {transcript:?} vs {start:?}"
+        );
+        assert!(
+            meaning.origin.x > start.origin.x && meaning.origin.y == start.origin.y,
+            "Meaning drill-in enters horizontally from the right: {meaning:?} vs {start:?}"
+        );
+        assert_companion_covered(window);
+        window.click("meaning-back-transcript", app);
+        assert_eq!(window.find("study-page-transcript").bounds(), transcript);
+        assert_eq!(window.find("study-page-meaning").bounds(), meaning);
     })
     .unwrap();
     advance(&harness, cx, 350);
     cx.update_window(harness.window, |_, window, _| {
         assert_eq!(window.find("study-page-transcript").bounds(), start);
-        assert!(window.try_find("study-page-tools").is_none());
+        assert!(window.try_find("study-page-meaning").is_none());
+    })
+    .unwrap();
+    harness.close(cx);
+}
+
+#[gpui_kit::test]
+fn activity_rail_indicator_glides_vertically_and_hides_when_closed(cx: &mut TestAppContext) {
+    let harness = Harness::open(cx);
+    open(&harness, cx);
+    let (start_indicator, transcript_btn, tools_btn) = cx
+        .update_window(harness.window, |_, window, app| {
+            let indicator = window.find("study-activity-rail-indicator").bounds();
+            let transcript = window.find("study-rail-transcript").bounds();
+            let tools = window.find("study-rail-tools").bounds();
+            assert!(
+                indicator.top() >= transcript.top() && indicator.bottom() <= transcript.bottom(),
+                "indicator starts aligned with Transcript rail item: {indicator:?} vs {transcript:?}"
+            );
+            window.click("study-rail-tools", app);
+            (indicator, transcript, tools)
+        })
+        .unwrap();
+    advance(&harness, cx, 70);
+    cx.update_window(harness.window, |_, window, _| {
+        let mid = window.find("study-activity-rail-indicator").bounds();
+        assert!(
+            mid.top() > start_indicator.top() && mid.top() < tools_btn.top() + px(8.),
+            "rail indicator glides downward with spring motion: {mid:?} between {start_indicator:?} and {tools_btn:?}"
+        );
+    })
+    .unwrap();
+    advance(&harness, cx, 500);
+    cx.update_window(harness.window, |_, window, app| {
+        let settled = window.find("study-activity-rail-indicator").bounds();
+        assert!(
+            settled.top() >= tools_btn.top() && settled.bottom() <= tools_btn.bottom(),
+            "rail indicator settles on Tools rail item: {settled:?} vs {tools_btn:?} (transcript {transcript_btn:?})"
+        );
+        window.click("close-study-companion", app);
+    })
+    .unwrap();
+    advance(&harness, cx, 320);
+    cx.update_window(harness.window, |_, window, _| {
+        assert!(
+            window.try_find("study-activity-rail-indicator").is_none(),
+            "rail indicator hides once companion closes"
+        );
     })
     .unwrap();
     harness.close(cx);
@@ -722,7 +820,7 @@ fn fullscreen_settles_companion_and_reopens_at_responsive_inner_width(cx: &mut T
     cx.simulate_window_resize(harness.window, size(px(1100.), px(1000.)));
     cx.update_window(harness.window, |_, window, app| {
         window.render_frame(app);
-        window.click("toggle-transcript", app);
+        window.click("study-rail-transcript", app);
     })
     .unwrap();
     advance(&harness, cx, 310);
@@ -755,7 +853,8 @@ fn viewport_resize_settles_active_companion_and_caption_exits(cx: &mut TestAppCo
         assert!(window.try_find("study-page-transcript").is_none());
         assert!(window.try_find("caption-translation-text").is_none());
         let video = window.find("player-viewport").bounds();
-        assert!(video.size.width > px(1000.) && video.size.width <= px(1100.));
+        let rail = window.find("study-activity-rail").bounds();
+        assert!(video.size.width >= px(990.) && video.right() < rail.left());
     })
     .unwrap();
     harness.close(cx);
@@ -769,10 +868,10 @@ fn rapid_three_destination_retargets_keep_every_visible_pose_and_cover_the_compa
     open(&harness, cx);
     for action in [
         "explore-meaning",
-        "study-tools",
-        "toggle-transcript",
-        "study-tools",
-        "toggle-transcript",
+        "study-rail-tools",
+        "study-rail-transcript",
+        "study-rail-tools",
+        "study-rail-transcript",
     ] {
         cx.update_window(harness.window, |_, window, app| {
             let before = companion_poses(window);
@@ -830,7 +929,8 @@ fn study_entry_reveals_safe_chrome_while_video_geometry_stays_stationary(cx: &mu
             )
         })
         .unwrap();
-    advance(&harness, cx, 150);
+    let half_entry = crate::ui::motion::ENTER.as_millis() as u64 / 2;
+    advance(&harness, cx, half_entry);
     let middle = cx
         .update_window(harness.window, |_, window, _| {
             assert_eq!(window.find("player-viewport").bounds(), start.0);
@@ -841,7 +941,7 @@ fn study_entry_reveals_safe_chrome_while_video_geometry_stays_stationary(cx: &mu
             (heading, transport)
         })
         .unwrap();
-    advance(&harness, cx, 160);
+    advance(&harness, cx, half_entry + 10);
     cx.update_window(harness.window, |_, window, _| {
         assert_eq!(window.find("player-viewport").bounds(), start.0);
         let heading = window.find("study-chrome-heading").bounds();
@@ -864,20 +964,18 @@ fn panel_change_keeps_real_tab_navigation_in_the_selected_panel_and_restores_sea
     cx.update_window(harness.window, |_, window, app| {
         window.click("subtitle-search", app);
         window.input("home", app);
-        window.click("study-tools", app);
+        window.click("study-rail-tools", app);
     })
     .unwrap();
     advance(&harness, cx, 310);
     cx.update_window(harness.window, |_, window, app| {
         window.press("tab", app);
         assert_eq!(
-            window.find("close-study-companion").focused(),
+            window.find("manage-media").focused(),
             Some(true),
             "Tab must enter the selected Tools panel instead of an orphaned outgoing handle"
         );
-        window.press("tab", app);
-        assert_eq!(window.find("manage-media").focused(), Some(true));
-        window.click("toggle-transcript", app);
+        window.click("study-rail-transcript", app);
     })
     .unwrap();
     advance(&harness, cx, 310);
@@ -920,12 +1018,12 @@ fn keyboard_panel_change_clears_old_copy_selection_without_moving_header_focus(
                 Some(selected)
             );
             for _ in 0..40 {
-                if window.find("study-tools").focused() == Some(true) {
+                if window.find("study-rail-tools").focused() == Some(true) {
                     break;
                 }
                 window.press("tab", app);
             }
-            assert_eq!(window.find("study-tools").focused(), Some(true));
+            assert_eq!(window.find("study-rail-tools").focused(), Some(true));
             assert!(gpui_kit::base::TextSelection::has_selection(window, app));
             app.write_to_clipboard(gpui_kit::ClipboardItem::new_string(
                 "clipboard sentinel".into(),
@@ -936,9 +1034,9 @@ fn keyboard_panel_change_clears_old_copy_selection_without_moving_header_focus(
                 "semantic panel change must clear the window's stale copy selection"
             );
             assert_eq!(
-                window.find("study-tools").focused(),
+                window.find("study-rail-tools").focused(),
                 Some(true),
-                "a stationary header control retains its own keyboard focus"
+                "a stationary rail control retains its own keyboard focus"
             );
             window.press("ctrl-c", app);
             assert_eq!(
@@ -946,6 +1044,129 @@ fn keyboard_panel_change_clears_old_copy_selection_without_moving_header_focus(
                     .and_then(|item| item.text())
                     .as_deref(),
                 Some("clipboard sentinel")
+            );
+        }
+    })
+    .unwrap();
+    harness.close(cx);
+}
+
+#[gpui_kit::test]
+fn companion_header_stays_stationary_and_resize_handle_adjusts_width(cx: &mut TestAppContext) {
+    let harness = Harness::open(cx);
+    open(&harness, cx);
+    let (header_bounds, default_width) = cx
+        .update_window(harness.window, |_, window, app| {
+            let header = window.find("study-companion-header").bounds();
+            let width = window.find("subtitle-panel").bounds().size.width;
+            window.click("study-rail-tools", app);
+            (header, width)
+        })
+        .unwrap();
+    advance(&harness, cx, 100);
+    cx.update_window(harness.window, |_, window, _| {
+        assert_eq!(
+            window.find("study-companion-header").bounds(),
+            header_bounds,
+            "panel header must stay fixed while page bodies slide underneath"
+        );
+        assert!(
+            companion_poses(window).len() > 1,
+            "page bodies must still animate during the transition"
+        );
+    })
+    .unwrap();
+    advance(&harness, cx, 260);
+    cx.update_window(harness.window, |_, window, app| {
+        let handle = window.find("study-companion-resize-handle").bounds();
+        let start = handle.center();
+        let target = point(start.x - px(90.), start.y);
+        window.drag(start, target, app);
+        window.render_frame(app);
+        let resized = window.find("subtitle-panel").bounds();
+        let video = window.find("player-viewport").bounds();
+        assert!(
+            resized.size.width > default_width + px(60.),
+            "dragging left on the handle must widen the panel: {resized:?} vs {default_width:?}"
+        );
+        assert!(
+            video.right() < resized.left(),
+            "video viewport must shrink cleanly beside the resized panel"
+        );
+        // Double-clicking the handle resets to the responsive default width.
+        let handle_now = window
+            .find("study-companion-resize-handle")
+            .bounds()
+            .center();
+        for click_count in [1usize, 2usize] {
+            window.dispatch_event(
+                gpui_kit::PlatformInput::MouseDown(gpui_kit::MouseDownEvent {
+                    position: handle_now,
+                    button: gpui_kit::MouseButton::Left,
+                    modifiers: gpui_kit::Modifiers::default(),
+                    click_count,
+                    first_mouse: false,
+                }),
+                app,
+            );
+            window.dispatch_event(
+                gpui_kit::PlatformInput::MouseUp(gpui_kit::MouseUpEvent {
+                    position: handle_now,
+                    button: gpui_kit::MouseButton::Left,
+                    modifiers: gpui_kit::Modifiers::default(),
+                    click_count,
+                }),
+                app,
+            );
+        }
+        window.render_frame(app);
+        assert_eq!(
+            window.find("subtitle-panel").bounds().size.width,
+            default_width,
+            "double-clicking the resize handle must restore the responsive default width"
+        );
+    })
+    .unwrap();
+    harness.close(cx);
+}
+
+#[gpui_kit::test]
+fn companion_rail_switch_uses_opaque_directional_clip(cx: &mut TestAppContext) {
+    use gpui_kit::component::ActiveTheme;
+    let harness = Harness::open(cx);
+    open(&harness, cx);
+    cx.update_window(harness.window, |_, window, app| {
+        window.click("study-rail-tools", app);
+    })
+    .unwrap();
+    advance(&harness, cx, 70);
+    cx.update_window(harness.window, |_, window, app| {
+        let tools = window.find("study-page-tools").bounds();
+        let popover = app.theme().popover;
+        let scale = window.scale_factor();
+        let incoming = window
+            .painted_quads()
+            .into_iter()
+            .filter(|quad| {
+                quad.background.as_solid().is_some_and(|color| {
+                    color.h == popover.h && color.s == popover.s && color.l == popover.l
+                }) && (quad.bounds.origin.x.0 / scale - f32::from(tools.origin.x)).abs() < 1.5
+                    && (quad.bounds.origin.y.0 / scale - f32::from(tools.origin.y)).abs() < 1.5
+            })
+            .collect::<Vec<_>>();
+        assert!(
+            !incoming.is_empty(),
+            "incoming Tools companion layer must paint its popover surface"
+        );
+        for quad in incoming {
+            assert_eq!(
+                quad.background.as_solid().unwrap().a,
+                1.,
+                "rail switch layer must remain opaque (no GPUI non-composited opacity bleed): {quad:?}"
+            );
+            assert!(
+                quad.content_mask.bounds.size.height.0 < f32::from(tools.size.height) * scale,
+                "mid-flight rail switch must clip incoming panel directionally: {quad:?}"
             );
         }
     })

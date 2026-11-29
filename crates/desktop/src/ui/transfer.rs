@@ -3,16 +3,19 @@
 use super::{
     DesktopView,
     session::{Session, run},
-    style::{column, muted, row, title},
+    style::{SegmentedControl, SegmentedOption, button, column, compact_button, muted, row, title},
 };
-use crate::ui::style::Button;
 use crate::{
     application::transfer::{RestorePreview, RestoreResult},
     commands,
 };
-use gpui_kit::component::{ActiveTheme, Disableable, Selectable, button::ButtonVariants};
+use gpui_kit::base::RadioGroup as BaseRadioGroup;
+use gpui_kit::component::{
+    ActiveTheme, Disableable, Sizable, alert::Alert, button::ButtonVariants, radio::Radio,
+};
 use gpui_kit::{
-    AnyWindowHandle, AppContext, Context, Entity, WeakEntity, Window, div, prelude::*, px, size,
+    AnyWindowHandle, AppContext, Axis, Context, Entity, WeakEntity, Window, div, prelude::*, px,
+    size,
 };
 
 pub(crate) enum Request {
@@ -201,94 +204,104 @@ impl Render for TransferDialog {
                 "学習データを持ち運ぶ",
                 "Take your learning with you",
             )))
-            .child(
-                row()
-                    .child(
-                        Button::new("export-tab")
-                            .accessibility_id("export-tab")
-                            .selected(!self.restore_tab)
-                            .label(t("書き出す", "Export"))
-                            .disabled(self.busy)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.restore_tab = false;
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        Button::new("restore-tab")
-                            .accessibility_id("restore-tab")
-                            .selected(self.restore_tab)
-                            .label(t("復元する", "Restore"))
-                            .disabled(self.busy)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.restore_tab = true;
-                                cx.notify();
-                            })),
-                    ),
-            )
-            .when(!self.restore_tab, |body| {
-                body.children(
-                    [
-                        (
-                            "zip",
-                            t(
-                                "ZIP · 学習データ・復習履歴・保存音声",
-                                "ZIP · Learning data, reviews, and saved audio",
-                            ),
-                        ),
-                        (
-                            "json",
-                            t(
-                                "JSON · 学習データと復習履歴",
-                                "JSON · Learning data and reviews",
-                            ),
-                        ),
-                        (
-                            "csv",
-                            t("CSV · フレーズ一覧", "CSV · Phrases for spreadsheets"),
-                        ),
-                        (
-                            "tsv",
-                            t(
-                                "TSV · フレーズ一覧",
-                                "TSV · Phrases for other learning tools",
-                            ),
-                        ),
-                        ("srt", t("SRT · 字幕", "SRT · Subtitles")),
-                        ("vtt", t("WebVTT · 字幕", "WebVTT · Subtitles")),
-                    ]
-                    .into_iter()
-                    .filter(|(format, _)| {
-                        self.media_id.is_some() || !matches!(*format, "srt" | "vtt")
+            .child({
+                let owner = cx.entity().downgrade();
+                SegmentedControl::new("transfer-mode")
+                    .self_start()
+                    .options([
+                        SegmentedOption::new("export-tab", t("書き出す", "Export")),
+                        SegmentedOption::new("restore-tab", t("復元する", "Restore")),
+                    ])
+                    .selected_index(Some(usize::from(self.restore_tab)))
+                    .disabled(self.busy)
+                    .accessibility_label(t("書き出し・復元の切替", "Switch export or restore"))
+                    .on_select(move |ix, _, cx| {
+                        let _ = owner.update(cx, |this, cx| {
+                            this.restore_tab = ix == 1;
+                            cx.notify();
+                        });
                     })
-                    .map(|(format, label)| {
-                        Button::new(format)
-                            .accessibility_id(format!("export-format-{format}"))
-                            .accessibility_label(if self.format == format {
-                                format!("✓ {label}")
-                            } else {
-                                label.to_owned()
-                            })
-                            .child(
-                                row()
-                                    .gap_1()
-                                    .child(div().w(px(14.)).child(if self.format == format {
-                                        "✓"
-                                    } else {
-                                        ""
-                                    }))
-                                    .child(label),
-                            )
-                            .toggled(self.format == format)
+            })
+            .when(!self.restore_tab, |body| {
+                let full_formats = [
+                    (
+                        "zip",
+                        t(
+                            "ZIP · 学習データ・復習履歴・保存音声",
+                            "ZIP · Learning data, reviews, and saved audio",
+                        ),
+                    ),
+                    (
+                        "json",
+                        t(
+                            "JSON · 学習データと復習履歴",
+                            "JSON · Learning data and reviews",
+                        ),
+                    ),
+                    (
+                        "csv",
+                        t("CSV · フレーズ一覧", "CSV · Phrases for spreadsheets"),
+                    ),
+                    (
+                        "tsv",
+                        t(
+                            "TSV · フレーズ一覧",
+                            "TSV · Phrases for other learning tools",
+                        ),
+                    ),
+                ];
+                let media_formats = [
+                    ("srt", t("SRT · 字幕", "SRT · Subtitles")),
+                    ("vtt", t("WebVTT · 字幕", "WebVTT · Subtitles")),
+                ];
+                let render_format =
+                    |format: &'static str, label: &'static str, cx: &mut Context<Self>| {
+                        Radio::new(format)
+                            .self_start()
+                            .label(label)
+                            .checked(self.format == format)
                             .disabled(self.busy)
+                            .py_1()
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.format = format;
                                 cx.notify();
                             }))
-                    }),
+                    };
+                body.child(
+                    BaseRadioGroup::new("export-format-group")
+                        .axis(Axis::Vertical)
+                        .flex()
+                        .flex_col()
+                        .gap_4()
+                        .aria_label(t("書き出し形式", "Export format"))
+                        .when(self.media_id.is_some(), |group| {
+                            group.child(
+                                column()
+                                    .gap_2()
+                                    .child(muted(t("現在の作品のみ", "Current media only")))
+                                    .children(
+                                        media_formats
+                                            .into_iter()
+                                            .map(|(format, label)| render_format(format, label, cx)),
+                                    ),
+                            )
+                        })
+                        .child(
+                            column()
+                                .gap_2()
+                                .when(self.media_id.is_some(), |col| {
+                                    col.child(muted(t("全学習データ", "All learning data")))
+                                })
+                                .children(
+                                    full_formats
+                                        .into_iter()
+                                        .map(|(format, label)| render_format(format, label, cx)),
+                                ),
+                        ),
                 )
                 .child(
-                    Button::new("export-data")
+                    button("export-data")
+                        .self_start()
                         .accessibility_id("export-data")
                         .primary()
                         .label(t("書き出す", "Export"))
@@ -298,7 +311,7 @@ impl Render for TransferDialog {
                 .children(self.paths.iter().enumerate().map(|(index, path)| {
                     let path = path.clone();
                     row().child(div().flex_1().child(path.clone())).child(
-                        Button::new(("reveal-export", index))
+                        compact_button(("reveal-export", index))
                             .accessibility_id(format!("reveal-export-{index}"))
                             .label(t("フォルダーを開く", "Open folder"))
                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -311,7 +324,8 @@ impl Render for TransferDialog {
             })
             .when(self.restore_tab, |body| {
                 body.child(
-                    Button::new("choose-backup")
+                    button("choose-backup")
+                        .self_start()
                         .accessibility_id("choose-backup")
                         .label(t("バックアップを選ぶ", "Choose a backup"))
                         .disabled(self.busy)
@@ -329,16 +343,14 @@ impl Render for TransferDialog {
                         t("音声", "Audio"),
                         preview.audio_count
                     )))
-                    .children(
-                        preview
-                            .warnings
-                            .iter()
-                            .map(|warning| muted(warning.clone())),
-                    )
+                    .children(preview.warnings.iter().enumerate().map(|(ix, warning)| {
+                        Alert::warning(("transfer-preview-warning", ix), warning.clone()).small()
+                    }))
                     .child(
-                        Button::new("confirm-restore")
+                        button("confirm-restore")
+                            .self_start()
                             .accessibility_id("confirm-restore")
-                            .primary()
+                            .danger()
                             .label(t(
                                 "現在の学習データを置き換えて復元",
                                 "Replace current learning data and restore",
@@ -349,23 +361,34 @@ impl Render for TransferDialog {
                 })
                 .when_some(self.restored.as_ref(), |body, warnings| {
                     body.child(
-                        div().child(t("学習データを復元しました。", "Learning data restored.")),
+                        Alert::success(
+                            "transfer-restored-success",
+                            t("学習データを復元しました。", "Learning data restored."),
+                        )
+                        .small(),
                     )
                     .when(!warnings.is_empty(), |body| {
-                        body.child(muted(t(
-                            "復元後の処理に問題がありました。復元をやり直す必要はありません。",
-                            "Some follow-up work failed. Do not repeat the restore.",
-                        )))
+                        body.child(
+                            Alert::warning(
+                                "transfer-restored-followup-warning",
+                                t(
+                                    "復元後の処理に問題がありました。復元をやり直す必要はありません。",
+                                    "Some follow-up work failed. Do not repeat the restore.",
+                                ),
+                            )
+                            .small(),
+                        )
                     })
-                    .children(warnings.iter().map(|warning| div().child(warning.clone())))
+                    .children(warnings.iter().enumerate().map(|(ix, warning)| {
+                        Alert::warning(("transfer-restored-warning", ix), warning.clone()).small()
+                    }))
                 })
             })
             .child(
                 column()
                     .id("transfer-status")
-                    .h(px(48.))
+                    .min_h(px(48.))
                     .flex_shrink_0()
-                    .overflow_y_scroll()
                     .gap_1()
                     .when(self.busy, |body| {
                         body.child(muted(t(
@@ -377,17 +400,19 @@ impl Render for TransferDialog {
                         body.child(muted(t("キャンセルしました。", "Cancelled.")))
                     })
                     .when_some(self.error.clone(), |body, error| {
-                        body.child(div().text_color(cx.theme().danger).child(error))
+                        body.child(Alert::error("transfer-error", error).small())
                     }),
             )
             .child(
-                Button::new("close-transfer")
-                    .accessibility_id("close-transfer")
-                    .label(t("閉じる", "Close"))
-                    .disabled(self.busy)
-                    .on_click(|_, window, cx| {
-                        crate::desktop::dialog::request_close(window, cx);
-                    }),
+                row().justify_end().child(
+                    button("close-transfer")
+                        .accessibility_id("close-transfer")
+                        .label(t("閉じる", "Close"))
+                        .disabled(self.busy)
+                        .on_click(|_, window, cx| {
+                            crate::desktop::dialog::request_close(window, cx);
+                        }),
+                ),
             )
     }
 }

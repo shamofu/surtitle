@@ -1,5 +1,8 @@
 use super::*;
-use gpui_kit::component::switch::Switch;
+use gpui_kit::component::{
+    button::{Button as KitButton, ButtonGroup},
+    switch::Switch,
+};
 
 impl SettingsView {
     fn learning_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -126,6 +129,7 @@ impl SettingsView {
             )
             .child(
                 Switch::new("settings-review-autoplay-audio")
+                    .self_start()
                     .label(self.t(
                         "復習時に音声を自動再生",
                         "Play audio automatically during review",
@@ -146,8 +150,24 @@ impl SettingsView {
                         this.blur(cx);
                     })),
             );
-        if custom {
-            review = review.child(self.raw_input(
+        let retention_progress = super::super::motion::reveal(
+            "settings-retention-details-reveal",
+            custom,
+            if custom {
+                super::super::motion::DISCLOSE_ENTER
+            } else {
+                super::super::motion::DISCLOSE_EXIT
+            },
+            if custom {
+                super::super::motion::entering_easing()
+            } else {
+                super::super::motion::exiting_easing()
+            },
+            window,
+            cx,
+        );
+        if custom || retention_progress > 0. {
+            let details = self.raw_input(
                 "retentionInput",
                 self.t("目標の記憶保持率（%）", "Target retention (%)", cx),
                 Some(self.t(
@@ -157,6 +177,10 @@ impl SettingsView {
                 )),
                 window,
                 cx,
+            );
+            review = review.child(super::super::motion_controls::reveal_vertical(
+                super::super::motion::interactive(details, custom),
+                retention_progress,
             ));
         }
         let playback=self.raw_input("replayContextMs",self.t("区間再生の前後の余白（ms）","Playback context on each side (ms)",cx),Some(self.t("出典の再生・リピートと新しく保存する音声に適用します。字幕の時刻や既存のカード音声は変わりません。","Applies to source playback, repeat and newly saved audio. Subtitle times and existing card audio stay unchanged.",cx)),window,cx);
@@ -167,11 +191,12 @@ impl SettingsView {
                 .child(review))
             .child(playback)
             .child(column().pt_4().border_t_1().border_color(cx.theme().border).gap_3()
-                .child(Switch::new("settings-sentence-pause").label(self.t("文末で一時停止","Pause at sentence boundaries",cx)).checked(fields.get("sentencePause").is_some_and(|raw|raw=="true")).disabled(frozen).on_change(cx.listener(|this,checked:&bool,_,cx|this.change_one("sentencePause",if *checked{"true"}else{"false"},cx))))
-                .child(self.choices("captionGapMode",self.t("字幕のない区間","Gaps between subtitles",cx),vec![("review",self.t("直前の字幕を表示","Review previous subtitle",cx)),("preview",self.t("次の字幕を表示","Preview next subtitle",cx))],cx)))
+                .child(Switch::new("settings-sentence-pause").self_start().label(self.t("文末で一時停止","Pause at sentence boundaries",cx)).checked(fields.get("sentencePause").is_some_and(|raw|raw=="true")).disabled(frozen).on_change(cx.listener(|this,checked:&bool,_,cx|this.change_one("sentencePause",if *checked{"true"}else{"false"},cx))))
+                .child(self.segmented_choices("captionGapMode",self.t("字幕のない区間","Gaps between subtitles",cx),vec![("review",self.t("直前の字幕を表示","Review previous subtitle",cx)),("preview",self.t("次の字幕を表示","Preview next subtitle",cx))],cx)))
             .into_any_element()
     }
     fn appearance_panel(&self, cx: &mut Context<Self>) -> AnyElement {
+        let size_disabled = self.frozen(cx) || self.pending.contains("window-size");
         settings_card(cx)
             .child(section_heading(
                 IconName::SlidersHorizontal,
@@ -184,13 +209,13 @@ impl SettingsView {
                     .items_start()
                     .gap_4()
                     .flex_wrap()
-                    .child(div().flex_1().min_w(px(240.)).child(self.choices(
+                    .child(div().flex_1().min_w(px(240.)).child(self.segmented_choices(
                         "locale",
                         self.t("表示言語", "Interface language", cx),
                         vec![("ja", "日本語".into()), ("en", "English".into())],
                         cx,
                     )))
-                    .child(div().flex_1().min_w(px(240.)).child(self.choices(
+                    .child(div().flex_1().min_w(px(240.)).child(self.segmented_choices(
                         "theme",
                         self.t("テーマ", "Theme", cx),
                         vec![
@@ -201,7 +226,7 @@ impl SettingsView {
                         cx,
                     ))),
             )
-            .child(self.choices(
+            .child(self.segmented_choices(
                 "motionPreference",
                 self.t("アニメーション", "Animations", cx),
                 vec![
@@ -238,41 +263,46 @@ impl SettingsView {
                         cx,
                     )))
                     .child(
-                        row().flex_wrap().gap_2().children(
-                            [
-                                ("hd", "1280 × 720"),
-                                ("standard", "1600 × 900"),
-                                ("full-hd", "1920 × 1080"),
-                            ]
-                            .into_iter()
-                            .map(|(preset, label)| {
-                                button(preset)
-                                    .label(label)
-                                    .disabled(
-                                        self.frozen(cx) || self.pending.contains("window-size"),
-                                    )
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        let host = this.session.read(cx).backend.host.clone();
-                                        let message = this.t(
-                                            "ウィンドウサイズを変更しました。",
-                                            "Window size updated.",
-                                            cx,
-                                        );
-                                        this.action(
-                                            "window-size",
-                                            message,
-                                            async move {
-                                                commands::window::set_window_size_preset(
-                                                    host,
-                                                    preset.into(),
-                                                )
-                                                .await
-                                            },
-                                            cx,
-                                        );
-                                    }))
-                            }),
-                        ),
+                        ButtonGroup::new("settings-window-size-presets")
+                            .self_start()
+                            .outline()
+                            .disabled(size_disabled)
+                            .children(
+                                [
+                                    ("hd", "1280 × 720"),
+                                    ("standard", "1600 × 900"),
+                                    ("full-hd", "1920 × 1080"),
+                                ]
+                                .into_iter()
+                                .map(|(preset, label)| {
+                                    KitButton::new(preset)
+                                        .label(label)
+                                        .h(px(38.))
+                                        .px_4()
+                                        .text_size(px(14.))
+                                        .disabled(size_disabled)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            let host = this.session.read(cx).backend.host.clone();
+                                            let message = this.t(
+                                                "ウィンドウサイズを変更しました。",
+                                                "Window size updated.",
+                                                cx,
+                                            );
+                                            this.action(
+                                                "window-size",
+                                                message,
+                                                async move {
+                                                    commands::window::set_window_size_preset(
+                                                        host,
+                                                        preset.into(),
+                                                    )
+                                                    .await
+                                                },
+                                                cx,
+                                            );
+                                        }))
+                                }),
+                            ),
                     ),
             )
             .into_any_element()
@@ -325,11 +355,27 @@ impl SettingsView {
                     .when(!summary.monetary_totals_complete,|view|view.child(muted(self.t(&format!("料金未算定の{}件は上記に含みません。請求総額ではありません。",summary.unpriced_attempts),&format!("{} unpriced requests are excluded. These amounts are not your total bill.",summary.unpriced_attempts),cx)))));
             }
         }
-        section=section.child(div().child(self.t("予算を編集するサービス","Budget provider",cx)))
-            .child(row().children([("vertex","Vertex AI"),("openai","OpenAI")].into_iter().map(|(id,label)|{
-                button(gpui_kit::SharedString::from(format!("budget-provider-{id}"))).label(label).selected(provider==id).disabled(frozen)
-                    .on_click(cx.listener(move|this,_,_,cx|{this.budget_provider=Some(id.into());cx.notify();}))
-            })))
+        let budget_owner = cx.entity().downgrade();
+        let budget_label = self.t("予算を編集するサービス", "Budget provider", cx);
+        section=section.child(div().text_size(px(14.)).font_weight(gpui_kit::FontWeight::MEDIUM).child(budget_label.clone()))
+            .child(
+                SegmentedControl::new("settings-budget-provider")
+                    .self_start()
+                    .options([
+                        SegmentedOption::new("budget-provider-vertex", "Vertex AI"),
+                        SegmentedOption::new("budget-provider-openai", "OpenAI"),
+                    ])
+                    .selected_index(Some(usize::from(provider == "openai")))
+                    .disabled(frozen)
+                    .accessibility_label(budget_label)
+                    .on_select(move |ix, _, cx| {
+                        let id = if ix == 1 { "openai" } else { "vertex" };
+                        let _ = budget_owner.update(cx, |this, cx| {
+                            this.budget_provider = Some(id.into());
+                            cx.notify();
+                        });
+                    }),
+            )
             .child(muted(self.t("ここで予算の編集先を選んでも、新しい依頼のサービスは変わりません。0はその期間・処理の上限なしです。","Choosing a budget provider does not change the provider for new requests. Zero removes that period or job limit.",cx)));
         for (key, ja, en) in [
             (
@@ -372,6 +418,7 @@ impl SettingsView {
                 let field_key = field.clone();
                 section = section.child(
                     button(gpui_kit::SharedString::from(format!("match-monthly-{key}")))
+                        .self_start()
                         .label(self.t("月額と同じに戻す", "Match monthly budget", cx))
                         .disabled(
                             frozen
@@ -388,11 +435,42 @@ impl SettingsView {
             .child(muted(self.t("結果不明の依頼は自動再試行せず、日・月が変わっても予約額を維持します。復元でも利用額は巻き戻りません。","Unknown requests are not retried automatically and retain reservations across days and months. Restoring a backup does not roll back spending.",cx))).into_any_element()
     }
     fn data_panel(&self, cx: &mut Context<Self>) -> AnyElement {
-        column().gap_4().child(muted(self.t("CSV・TSVはフレーズ一覧、JSONは学習履歴を含むデータ、ZIPは保存した復習音声も含みます。元の動画と認証情報は含みません。","CSV and TSV export phrases. JSON preserves learning history. ZIP includes saved review audio. Original media and credentials are excluded.",cx)))
-            .child(button("settings-transfer").primary().label(self.t("エクスポート・復元を開く","Export or restore",cx)).disabled(self.frozen(cx))
-                .on_click(cx.listener(|this,_,_,cx|this.session.update(cx,|session,cx|session.request_transfer(cx)))))
-            .child(button("settings-recovery").label(self.t("保存されている未完了の入力","Recovered unfinished input",cx)).disabled(self.frozen(cx))
-                .on_click(cx.listener(|this,_,_,cx|this.session.update(cx,|session,cx|session.request_recovery(cx))))).into_any_element()
+        column()
+            .gap_4()
+            .child(muted(self.t(
+                "CSV・TSVはフレーズ一覧、JSONは学習履歴を含むデータ、ZIPは保存した復習音声も含みます。元の動画と認証情報は含みません。",
+                "CSV and TSV export phrases. JSON preserves learning history. ZIP includes saved review audio. Original media and credentials are excluded.",
+                cx,
+            )))
+            .child(
+                row()
+                    .flex_wrap()
+                    .gap_3()
+                    .child(
+                        button("settings-transfer")
+                            .primary()
+                            .label(self.t("エクスポート・復元を開く", "Export or restore", cx))
+                            .disabled(self.frozen(cx))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.session
+                                    .update(cx, |session, cx| session.request_transfer(cx))
+                            })),
+                    )
+                    .child(
+                        button("settings-recovery")
+                            .label(self.t(
+                                "保存されている未完了の入力",
+                                "Recovered unfinished input",
+                                cx,
+                            ))
+                            .disabled(self.frozen(cx))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.session
+                                    .update(cx, |session, cx| session.request_recovery(cx))
+                            })),
+                    ),
+            )
+            .into_any_element()
     }
 }
 
@@ -448,64 +526,88 @@ impl Render for SettingsView {
         };
         let error = editing.error.clone().or_else(|| self.error.clone());
         let compact = window.viewport_size().width < px(980.);
+        let categories = [
+            ("learning", "学習", "Learning", IconName::Globe),
+            (
+                "appearance",
+                "表示",
+                "Appearance",
+                IconName::SlidersHorizontal,
+            ),
+            ("ai", "AI", "AI", IconName::KeyRound),
+            ("tools", "ツール", "Tools", IconName::Wrench),
+            ("data", "データ", "Data", IconName::Archive),
+        ];
+        let selected_category_ix = categories
+            .iter()
+            .position(|(id, _, _, _)| *id == self.category)
+            .unwrap_or(0);
+        let nav_indicator_top = gpui_kit::base::motion::spring(
+            "settings-nav-indicator-top",
+            13. + selected_category_ix as f32 * 54.,
+            cx.theme().motion.spring_move,
+            window,
+            cx,
+        );
         let nav = column()
+            .relative()
             .gap_1()
             .w(px(168.))
             .flex_shrink_0()
             .when(compact, |nav| nav.w_full().flex_row().flex_wrap())
-            .children(
-                [
-                    ("learning", "学習", "Learning", IconName::Globe),
-                    (
-                        "appearance",
-                        "表示",
-                        "Appearance",
-                        IconName::SlidersHorizontal,
-                    ),
-                    ("ai", "AI", "AI", IconName::KeyRound),
-                    ("tools", "ツール", "Tools", IconName::Wrench),
-                    ("data", "データ", "Data", IconName::Archive),
-                ]
-                .into_iter()
-                .map(|(id, ja, en, icon)| {
-                    let selected = self.category == id;
-                    button(gpui_kit::SharedString::from(format!("settings-tab-{id}")))
-                        .ghost()
-                        .icon(icon)
-                        .label(self.t(ja, en, cx))
-                        .selected(selected)
-                        .justify_start()
-                        .h(px(50.))
-                        .px_3()
-                        .border_1()
-                        .border_color(gpui_kit::hsla(0., 0., 0., 0.))
-                        .when(!compact, |button| button.w_full())
-                        .when(selected, |button| {
-                            button
-                                .bg(cx.theme().accent)
-                                .border_color(cx.theme().primary)
-                                .text_color(cx.theme().primary)
-                        })
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.blur(cx);
-                            this.category = id;
-                            cx.notify();
-                        }))
-                }),
-            );
+            .when(!compact, |nav| {
+                nav.child(
+                    div()
+                        .id("settings-nav-indicator")
+                        .test_support()
+                        .absolute()
+                        .left(px(1.))
+                        .top(px(nav_indicator_top))
+                        .w(px(3.))
+                        .h(px(24.))
+                        .rounded_full()
+                        .bg(cx.theme().primary),
+                )
+            })
+            .children(categories.into_iter().map(|(id, ja, en, icon)| {
+                let selected = self.category == id;
+                button(gpui_kit::SharedString::from(format!("settings-tab-{id}")))
+                    .flat_surface()
+                    .ghost()
+                    .icon(icon)
+                    .label(self.t(ja, en, cx))
+                    .selected(selected)
+                    .justify_start()
+                    .h(px(50.))
+                    .px_3()
+                    .border_1()
+                    .border_color(gpui_kit::hsla(0., 0., 0., 0.))
+                    .when(!compact, |button| button.w_full())
+                    .when(selected, |button| {
+                        button
+                            .bg(cx.theme().accent)
+                            .border_color(cx.theme().primary)
+                            .text_color(cx.theme().primary)
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.blur(cx);
+                        this.category = id;
+                        this.scroll.set_offset(gpui_kit::point(px(0.), px(0.)));
+                        cx.notify();
+                    }))
+            }));
         column().size_full().gap_0().text_color(cx.theme().foreground).bg(cx.theme().background)
             .child(column().px_6().pt_8().pb_6().gap_2()
                 .child(title(self.t("設定","Settings",cx)))
                 .child(div().text_size(px(15.)).text_color(cx.theme().muted_foreground).child(self.t("学習・AI・外部ツールの設定を調整できます。","Adjust your learning, AI, and external tool settings.",cx))))
             .child(row().items_start().gap_6().px_6().flex_1().min_h(px(0.)).when(compact,|body|body.flex_col().gap_4())
                 .child(nav)
-                .child(div().id("settings-scroll").test_support().flex_1().min_w(px(0.)).h_full().overflow_y_scroll().pb_6()
-                    .child(column().w_full().gap_4().child(content)
-                        .when_some(self.notice.clone(),|body,notice|body.child(muted(notice)))
+                .child(div().id("settings-scroll").test_support().track_scroll(&self.scroll).flex_1().min_w(px(0.)).h_full().overflow_y_scroll().pb_6()
+                    .child(column().w_full().max_w(px(900.)).gap_4().child(content)
                         .when_some(editing.recovery.clone(),|body,recovery|body.child(settings_card(cx)
                             .child(div().child(self.t("以前の設定に対する入力が保存されています。","Input from an earlier settings revision is available.",cx)))
-                            .child(muted(recovery.keys().filter(|key|!matches!(key.as_str(),"baseRevision"|"recovery")).cloned().collect::<Vec<_>>().join(", ")))
-                            .child(button("settings-recover-input").label(self.t("この入力から編集を続ける","Continue editing this input",cx)).disabled(frozen).on_click(cx.listener(|this,_,_,cx|{
+                            .child(muted(recovery_fields_summary(&recovery, |ja, en| self.t(ja, en, cx))))
+                            .child(button("settings-recover-input").self_start().label(self.t("この入力から編集を続ける","Continue editing this input",cx)).disabled(frozen).on_click(cx.listener(|this,_,_,cx|{
                                 if let Some(key)=&this.key {this.editors.update(cx,|registry,cx|registry.recover(key,cx));}
                             }))))))))
             .child(
@@ -521,8 +623,9 @@ impl Render for SettingsView {
                     // and errors. Longer service errors remain fully scrollable.
                     .child(column().id("settings-status").test_support().flex_1().min_w_0().h(px(60.)).overflow_y_scroll().gap_1()
                         .child(muted(status))
+                        .when_some(self.notice.clone(), |body, notice| body.child(div().text_size(px(13.)).text_color(cx.theme().primary).child(notice)))
                         .when_some(error.clone(), |body, error| body.child(div().text_color(cx.theme().danger).child(error))))
-                    .child(column().id("settings-status-actions").w(px(160.)).h(px(60.)).flex_shrink_0().overflow_y_scroll().gap_1()
+                    .child(column().id("settings-status-actions").w(px(160.)).h(px(60.)).flex_shrink_0().items_end().overflow_y_scroll().gap_1()
                         .when(error.is_some(), |view| view.child(
                                     button("settings-retry")
                                         .label(self.t("再試行", "Retry", cx))
@@ -561,6 +664,44 @@ pub(super) fn settings_card(cx: &gpui_kit::App) -> gpui_kit::Div {
         .border_1()
         .border_color(cx.theme().border)
         .bg(cx.theme().popover)
+}
+
+fn recovery_fields_summary(recovery: &EditFields, t: impl Fn(&str, &str) -> String) -> String {
+    let mut labels = Vec::new();
+    for key in recovery.keys() {
+        if matches!(key.as_str(), "baseRevision" | "recovery") {
+            continue;
+        }
+        let label = match key.as_str() {
+            "locale" => t("表示言語", "Interface language"),
+            "theme" => t("テーマ", "Theme"),
+            "motionPreference" => t("アニメーション", "Animations"),
+            "captionGapMode" => t("字幕のない区間", "Gaps between subtitles"),
+            "learningLanguage" => t("学習する言語", "Learning language"),
+            "explanationLanguage" => t("説明・翻訳の言語", "Explanation language"),
+            "retention" | "retentionInput" => t("目標の記憶保持率", "Target retention"),
+            "sentencePause" => t("文末で一時停止", "Pause at sentence boundaries"),
+            "reviewAutoplayAudio" => t("復習時の音声自動再生", "Review audio autoplay"),
+            "replayContextMs" => t("区間再生の前後の余白", "Playback context"),
+            "proficiency" => t("学習レベルの目安", "Learning level"),
+            "vertexLocation" => t("Vertex AI ロケーション", "Vertex AI location"),
+            "dailyBudgetUsd" => t("Vertex AI 1日の上限", "Vertex AI daily limit"),
+            "monthlyBudgetUsd" => t("Vertex AI 1か月の予算", "Vertex AI monthly budget"),
+            "perJobBudgetUsd" => t("Vertex AI 1処理の上限", "Vertex AI per-job limit"),
+            "aiModels" => t("Vertex AI モデル設定", "Vertex AI models"),
+            "activeProvider" => t("AIサービス", "AI provider"),
+            "openaiModels" => t("OpenAI モデル設定", "OpenAI models"),
+            "openaiDailyBudgetUsd" => t("OpenAI 1日の上限", "OpenAI daily limit"),
+            "openaiMonthlyBudgetUsd" => t("OpenAI 1か月の予算", "OpenAI monthly budget"),
+            "openaiPerJobBudgetUsd" => t("OpenAI 1処理の上限", "OpenAI per-job limit"),
+            "modelInputs" => t("モデル設定の入力値", "Model form inputs"),
+            other => other.to_owned(),
+        };
+        if !labels.contains(&label) {
+            labels.push(label);
+        }
+    }
+    labels.join(", ")
 }
 pub(super) fn section_heading(
     icon: IconName,

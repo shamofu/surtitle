@@ -4,7 +4,7 @@
 use super::*;
 use crate::application::ai::VocabularyCandidate;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum CompanionTab {
     Transcript,
     Transcription,
@@ -14,14 +14,6 @@ pub(super) enum CompanionTab {
 }
 
 impl CompanionTab {
-    pub(super) const ALL: [Self; 5] = [
-        Self::Transcript,
-        Self::Transcription,
-        Self::Suggestions,
-        Self::Tools,
-        Self::Meaning,
-    ];
-
     pub(super) fn order(self) -> usize {
         match self {
             Self::Transcript => 0,
@@ -29,6 +21,15 @@ impl CompanionTab {
             Self::Suggestions => 2,
             Self::Tools => 3,
             Self::Meaning => 4,
+        }
+    }
+
+    pub(super) fn rail_order(self) -> usize {
+        match self {
+            Self::Transcript | Self::Meaning => 0,
+            Self::Transcription => 1,
+            Self::Suggestions => 2,
+            Self::Tools => 3,
         }
     }
 
@@ -43,6 +44,318 @@ impl CompanionTab {
     }
 }
 
+pub(super) const RAIL_SHIFT_PX: f32 = 12.;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct CompanionLayer {
+    pub tab: CompanionTab,
+    pub x_fraction: f32,
+    pub y_px: f32,
+    pub reveal: f32,
+    pub from_bottom: bool,
+}
+
+pub(super) struct CompanionFrame {
+    pub layers: Vec<CompanionLayer>,
+    pub running: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct LayerPose {
+    x_fraction: f32,
+    y_px: f32,
+    opacity: f32,
+}
+
+impl LayerPose {
+    const REST: Self = Self {
+        x_fraction: 0.,
+        y_px: 0.,
+        opacity: 1.,
+    };
+
+    fn lerp(self, target: Self, t: f32) -> Self {
+        Self {
+            x_fraction: self.x_fraction + (target.x_fraction - self.x_fraction) * t,
+            y_px: self.y_px + (target.y_px - self.y_px) * t,
+            opacity: self.opacity + (target.opacity - self.opacity) * t,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct LayerTrack {
+    tab: CompanionTab,
+    from: LayerPose,
+    target: LayerPose,
+    /// +1.0 when this layer entered from below (down the rail), -1.0 from above.
+    vertical_dir: f32,
+}
+
+/// Hybrid companion transition controller:
+/// - `Transcript <-> Meaning` uses horizontal push/pop to express drill-in depth.
+/// - Sibling destinations along the vertical Activity Rail use a short vertical
+///   micro-shift + fade aligned with the rail axis.
+///
+/// All mounted layers share a single clock so mid-flight reversals and 3-way
+/// interruptions preserve every displayed pose without uncovered strips.
+pub(super) struct CompanionMotion {
+    selected: CompanionTab,
+    tracks: Vec<LayerTrack>,
+    started: Option<std::time::Instant>,
+    duration: std::time::Duration,
+}
+
+impl CompanionMotion {
+    pub(super) fn new(selected: CompanionTab) -> Self {
+        Self {
+            selected,
+            tracks: vec![LayerTrack {
+                tab: selected,
+                from: LayerPose::REST,
+                target: LayerPose::REST,
+                vertical_dir: 1.,
+            }],
+            started: None,
+            duration: std::time::Duration::ZERO,
+        }
+    }
+
+    fn is_drill(a: CompanionTab, b: CompanionTab) -> bool {
+        matches!(
+            (a, b),
+            (CompanionTab::Transcript, CompanionTab::Meaning)
+                | (CompanionTab::Meaning, CompanionTab::Transcript)
+        )
+    }
+
+    fn is_visible(pose: LayerPose) -> bool {
+        pose.opacity > 0.001 && pose.x_fraction.abs() < 1.
+    }
+
+    fn sample(&self, now: std::time::Instant) -> (Vec<(CompanionTab, LayerPose, f32)>, bool) {
+        let Some(started) = self.started else {
+            return (
+                self.tracks
+                    .iter()
+                    .map(|track| (track.tab, track.target, track.vertical_dir))
+                    .collect(),
+                false,
+            );
+        };
+        if self.duration.is_zero() {
+            return (
+                self.tracks
+                    .iter()
+                    .map(|track| (track.tab, track.target, track.vertical_dir))
+                    .collect(),
+                false,
+            );
+        }
+        let elapsed = now.saturating_duration_since(started);
+        if elapsed >= self.duration {
+            return (
+                self.tracks
+                    .iter()
+                    .map(|track| (track.tab, track.target, track.vertical_dir))
+                    .collect(),
+                false,
+            );
+        }
+        let raw = elapsed.as_secs_f32() / self.duration.as_secs_f32();
+        let eased = motion::entering_easing().sample(raw);
+        (
+            self.tracks
+                .iter()
+                .map(|track| {
+                    (
+                        track.tab,
+                        track.from.lerp(track.target, eased),
+                        track.vertical_dir,
+                    )
+                })
+                .collect(),
+            true,
+        )
+    }
+
+    pub(super) fn frame(
+        &mut self,
+        selected: CompanionTab,
+        now: std::time::Instant,
+        settle: bool,
+    ) -> CompanionFrame {
+        if settle {
+            *self = Self::new(selected);
+            return CompanionFrame {
+                layers: vec![CompanionLayer {
+                    tab: selected,
+                    x_fraction: 0.,
+                    y_px: 0.,
+                    reveal: 1.,
+                    from_bottom: false,
+                }],
+                running: false,
+            };
+        }
+
+        if selected != self.selected {
+            let previous = self.selected;
+            let (mut current, _) = self.sample(now);
+            current.retain(|(tab, pose, _)| *tab == previous || Self::is_visible(*pose));
+
+            if let Some(selected_index) = current.iter().position(|(tab, _, _)| *tab == selected) {
+                let selected_pose = current[selected_index].1;
+                let mut h_frac = selected_pose.x_fraction.abs().clamp(0., 1.);
+                let mut v_frac = (1. - selected_pose.opacity)
+                    .max(selected_pose.y_px.abs() / RAIL_SHIFT_PX)
+                    .clamp(0., 1.);
+                let mut next_tracks = Vec::with_capacity(current.len());
+                for (index, (tab, pose, vdir)) in current.into_iter().enumerate() {
+                    let target = if index == selected_index {
+                        LayerPose::REST
+                    } else if Self::is_drill(tab, selected)
+                        && pose.y_px.abs() < 0.01
+                        && pose.opacity >= 0.999
+                        && (selected_pose.x_fraction.abs() > 0.001 || pose.x_fraction.abs() > 0.001)
+                    {
+                        let exit_x = if pose.x_fraction >= selected_pose.x_fraction {
+                            1.
+                        } else {
+                            -1.
+                        };
+                        h_frac = h_frac.max((exit_x - pose.x_fraction).abs().clamp(0., 1.));
+                        LayerPose {
+                            x_fraction: exit_x,
+                            y_px: 0.,
+                            opacity: 1.,
+                        }
+                    } else if index > selected_index {
+                        v_frac = v_frac.max(pose.opacity.clamp(0., 1.));
+                        LayerPose {
+                            x_fraction: pose.x_fraction,
+                            y_px: RAIL_SHIFT_PX * vdir,
+                            opacity: 0.,
+                        }
+                    } else {
+                        pose
+                    };
+                    next_tracks.push(LayerTrack {
+                        tab,
+                        from: pose,
+                        target,
+                        vertical_dir: vdir,
+                    });
+                }
+                let duration = motion::PANEL
+                    .mul_f32(h_frac)
+                    .max(motion::PANEL_SWITCH.mul_f32(v_frac));
+                self.tracks = next_tracks;
+                self.duration = duration;
+                self.started = (!duration.is_zero()).then_some(now);
+            } else if Self::is_drill(previous, selected) {
+                let enter_x = if selected == CompanionTab::Meaning {
+                    1.
+                } else {
+                    -1.
+                };
+                let mut next_tracks: Vec<LayerTrack> = current
+                    .into_iter()
+                    .map(|(tab, pose, vdir)| {
+                        let target = if tab == previous {
+                            LayerPose {
+                                x_fraction: -enter_x,
+                                y_px: pose.y_px,
+                                opacity: pose.opacity,
+                            }
+                        } else {
+                            pose
+                        };
+                        LayerTrack {
+                            tab,
+                            from: pose,
+                            target,
+                            vertical_dir: vdir,
+                        }
+                    })
+                    .collect();
+                next_tracks.push(LayerTrack {
+                    tab: selected,
+                    from: LayerPose {
+                        x_fraction: enter_x,
+                        y_px: 0.,
+                        opacity: 1.,
+                    },
+                    target: LayerPose::REST,
+                    vertical_dir: 1.,
+                });
+                self.tracks = next_tracks;
+                self.duration = motion::PANEL;
+                self.started = Some(now);
+            } else {
+                let dir = if selected.rail_order() >= previous.rail_order() {
+                    1.
+                } else {
+                    -1.
+                };
+                let mut next_tracks: Vec<LayerTrack> = current
+                    .into_iter()
+                    .map(|(tab, pose, vdir)| LayerTrack {
+                        tab,
+                        from: pose,
+                        target: pose,
+                        vertical_dir: vdir,
+                    })
+                    .collect();
+                next_tracks.push(LayerTrack {
+                    tab: selected,
+                    from: LayerPose {
+                        x_fraction: 0.,
+                        y_px: RAIL_SHIFT_PX * dir,
+                        opacity: 0.,
+                    },
+                    target: LayerPose::REST,
+                    vertical_dir: dir,
+                });
+                self.tracks = next_tracks;
+                self.duration = motion::PANEL_SWITCH;
+                self.started = Some(now);
+            }
+            self.selected = selected;
+        }
+
+        let (sampled, running) = self.sample(now);
+        if !running {
+            *self = Self::new(self.selected);
+            return CompanionFrame {
+                layers: vec![CompanionLayer {
+                    tab: self.selected,
+                    x_fraction: 0.,
+                    y_px: 0.,
+                    reveal: 1.,
+                    from_bottom: false,
+                }],
+                running: false,
+            };
+        }
+
+        CompanionFrame {
+            layers: sampled
+                .into_iter()
+                .filter(|(tab, pose, _)| *tab == self.selected || Self::is_visible(*pose))
+                .map(|(tab, pose, vdir)| CompanionLayer {
+                    tab,
+                    x_fraction: pose.x_fraction,
+                    y_px: pose.y_px,
+                    reveal: pose.opacity.clamp(0., 1.),
+                    from_bottom: vdir >= 0.,
+                })
+                .collect(),
+            running: true,
+        }
+    }
+}
+
 pub(super) struct BoundCandidate {
     value: VocabularyCandidate,
     cues: Vec<SubtitleSegment>,
@@ -53,9 +366,11 @@ impl StudyView {
     /// Every destination, including caption actions and return links, shares
     /// selection semantics and the same rendered transition channels.
     pub(super) fn companion_has_focus(&self, window: &Window, cx: &gpui_kit::App) -> bool {
-        self.companion_focus
-            .iter()
-            .any(|focus| focus.contains_focused(window, cx))
+        self.companion_header_focus.contains_focused(window, cx)
+            || self
+                .companion_focus
+                .iter()
+                .any(|focus| focus.contains_focused(window, cx))
     }
 
     pub(super) fn select_companion(
@@ -80,6 +395,7 @@ impl StudyView {
         }
         self.companion_tab = tab;
         self.companion_open = true;
+        self.save_study_memo(cx);
         if tab == CompanionTab::Suggestions {
             self.refresh_candidates(cx);
         }
@@ -109,6 +425,7 @@ impl StudyView {
             }
         }
         self.companion_open = false;
+        self.save_study_memo(cx);
         cx.notify();
     }
 
@@ -116,11 +433,9 @@ impl StudyView {
         let ja = self.session.read(cx).text("ja", "en") == "ja";
         let t = |ja_text, en_text| if ja { ja_text } else { en_text };
         let frozen = self.sources.read(cx).frozen();
-        let jobs = self
-            .session
-            .read(cx)
-            .snapshot
-            .as_ref()
+        let snapshot = self.session.read(cx).snapshot.clone();
+        let jobs = snapshot
+            .as_deref()
             .map(|snapshot| {
                 snapshot
                     .jobs
@@ -143,35 +458,81 @@ impl StudyView {
                     .child(t("この教材の処理", "Activity for this media")),
             )
             .when(jobs.is_empty(), |body| {
-                body.child(muted(t(
-                    "実行中の処理はありません。",
-                    "No activity for this media.",
-                )))
+                body.child(
+                    Empty::new().p_3().header(
+                        EmptyHeader::new()
+                            .media(
+                                EmptyMedia::new()
+                                    .with_variant(EmptyMediaVariant::Icon)
+                                    .child(Icon::new(IconName::Activity)),
+                            )
+                            .description(EmptyDescription::new().child(t(
+                                "実行中の処理はありません。",
+                                "No activity for this media.",
+                            ))),
+                    ),
+                )
             })
             .children(jobs.into_iter().map(|job| {
                 let id = job.id.clone();
                 let kind = match job.kind.as_str() {
-                    "transcribe" => t("文字起こし", "Transcription"),
-                    "translate" => t("翻訳", "Translation"),
-                    "vocabulary" => t("語彙・解説", "Vocabulary / explanation"),
-                    other => other,
+                    "transcribe" => t("文字起こし", "Transcription").to_owned(),
+                    "translate" => t("翻訳", "Translation").to_owned(),
+                    "vocabulary" => t("語彙・解説", "Vocabulary / explanation").to_owned(),
+                    other => other.to_owned(),
                 };
                 let status = match job.status.as_str() {
-                    "queued" => t("開始待ち", "Queued"),
-                    "running" => t("実行中", "Running"),
-                    "paused" => t("一時停止", "Paused"),
-                    "completed" => t("完了", "Completed"),
-                    "failed" => t("失敗", "Failed"),
-                    "cancelled" => t("中止", "Cancelled"),
-                    "unknown" => t("結果不明", "Unknown outcome"),
-                    other => other,
+                    "queued" => t("開始待ち", "Queued").to_owned(),
+                    "running" => t("実行中", "Running").to_owned(),
+                    "paused" => t("一時停止", "Paused").to_owned(),
+                    "completed" => t("完了", "Completed").to_owned(),
+                    "failed" => t("失敗", "Failed").to_owned(),
+                    "cancelled" => t("中止", "Cancelled").to_owned(),
+                    "unknown" => t("結果不明", "Unknown outcome").to_owned(),
+                    other => other.to_owned(),
                 };
-                compact_button(format!("study-job-{id}"))
-                    .label(format!("{kind} · {status} · {:.0}%", job.progress * 100.))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.session
-                            .update(cx, |_, cx| cx.emit(UiEvent::OpenAiJob(id.clone())))
-                    }))
+                let pct = (job.progress * 100.).clamp(0., 100.) as f32;
+                let loading =
+                    job.status == "queued" || (job.status == "running" && job.progress <= 0.);
+                let progress_label = format!("{kind} · {status}");
+                column()
+                    .gap_2()
+                    .p_3()
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .child(
+                        row()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                row()
+                                    .gap_2()
+                                    .child(div().text_size(px(13.)).child(kind))
+                                    .child(status_tag(status, job_status_tone(&job.status), cx)),
+                            )
+                            .child(
+                                muted(format!("{pct:.0}%"))
+                                    .flex_shrink_0()
+                                    .font_features(tabular_numbers()),
+                            ),
+                    )
+                    .child(
+                        Progress::new(format!("study-job-progress-{id}"))
+                            .value(pct)
+                            .loading(loading)
+                            .xsmall()
+                            .accessibility_label(progress_label),
+                    )
+                    .child(
+                        compact_button(format!("study-job-{id}"))
+                            .self_start()
+                            .label(t("結果・処理を確認", "Review result and activity"))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.session
+                                    .update(cx, |_, cx| cx.emit(UiEvent::OpenAiJob(id.clone())))
+                            })),
+                    )
             }))
             .child(
                 div()
@@ -184,6 +545,7 @@ impl StudyView {
             )
             .child(
                 button("manage-media")
+                    .self_start()
                     .icon(IconName::Settings2)
                     .accessibility_id("study-manage-media")
                     .label(t("教材の管理", "Manage media"))
@@ -196,6 +558,7 @@ impl StudyView {
             )
             .child(
                 button("study-export")
+                    .self_start()
                     .icon(IconName::Download)
                     .accessibility_id("study-export")
                     .label(t("字幕を書き出す", "Export subtitles"))
@@ -207,6 +570,7 @@ impl StudyView {
             )
             .child(
                 button("draft-study")
+                    .self_start()
                     .icon(IconName::FileText)
                     .label(t("受信テキスト・下書き", "Received text and drafts"))
                     .disabled(frozen)
@@ -214,15 +578,6 @@ impl StudyView {
                         let id = this.media_id.clone();
                         this.session
                             .update(cx, |session, cx| session.request_draft_study(id, cx));
-                    })),
-            )
-            .child(
-                compact_button("tools-back-transcript")
-                    .ghost()
-                    .icon(IconName::ArrowLeft)
-                    .label(t("字幕一覧へ戻る", "Back to transcript"))
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.select_companion(CompanionTab::Transcript, window, cx);
                     })),
             )
     }
@@ -309,6 +664,7 @@ impl StudyView {
         let player = &self.session.read(cx).player;
         self.meaning_resume = player.position_ms;
         self.meaning_visible = true;
+        self.meaning_waiting = false;
         self.control("pause", None, cx);
         self.select_companion(CompanionTab::Meaning, window, cx);
     }
@@ -416,14 +772,61 @@ impl StudyView {
             .first()
             .zip(self.meaning_cues.last())
             .map(|(first, last)| (first.start_ms, last.end_ms));
+        let matching_running_job =
+            self.session
+                .read(cx)
+                .snapshot
+                .as_ref()
+                .is_some_and(|snapshot| {
+                    snapshot.jobs.iter().any(|job| {
+                        job.media_id.as_deref() == Some(self.media_id.as_str())
+                            && matches!(job.status.as_str(), "running" | "queued")
+                            && matches!(job.kind.as_str(), "translate" | "vocabulary")
+                    })
+                });
+        let ai_waiting = self.meaning_waiting || matching_running_job;
         column().id("study-meaning-panel").flex_1().min_h(px(0.)).overflow_y_scroll().p_5().gap_4()
-            .child(compact_button("meaning-back-transcript").ghost().icon(IconName::ArrowLeft).label(t("字幕一覧へ戻る", "Back to transcript"))
-                .on_click(cx.listener(|this, _, window, cx| this.select_companion(CompanionTab::Transcript, window, cx))))
-            .when(stale, |body| body.child(div().text_color(cx.theme().warning).child(t("出典の字幕が変わりました。字幕や表現を選び直してください。", "The source subtitles changed. Select the subtitles or phrase again."))))
+            .when(stale, |body| {
+                body.child(
+                    Alert::warning(
+                        "meaning-stale-warning",
+                        t(
+                            "出典の字幕が変わりました。字幕や表現を選び直してください。",
+                            "The source subtitles changed. Select the subtitles or phrase again.",
+                        ),
+                    )
+                    .small(),
+                )
+            })
             .child(div().text_size(px(21.)).line_height(gpui_kit::relative(1.65)).child(gpui_kit::base::SelectableText::new("meaning-source", source)))
             .when_some(self.meaning_term.clone(), |body, term| body.child(div().text_size(px(18.)).pl_3().border_l_2().border_color(cx.theme().primary).text_color(cx.theme().primary).child(term)))
-            .child(compact_button("toggle-meaning").ghost().label(if self.meaning_visible {t("意味を閉じる", "Hide meaning")} else {t("意味を見る", "Show meaning")})
+            .child(compact_button("toggle-meaning").self_start().ghost().label(if self.meaning_visible {t("意味を閉じる", "Hide meaning")} else {t("意味を見る", "Show meaning")})
                 .on_click(cx.listener(|this, _, _, cx| {this.meaning_visible = !this.meaning_visible; cx.notify();})))
+            .when(ai_waiting, |body| {
+                use gpui_kit::component::{Icon, Sizable, spinner::Spinner};
+                body.child(
+                    row()
+                        .id("meaning-ai-waiting")
+                        .test_support()
+                        .gap_2()
+                        .p_3()
+                        .rounded(px(8.))
+                        .bg(cx.theme().secondary)
+                        .child(
+                            Spinner::new()
+                                .icon(Icon::new(IconName::RefreshCw))
+                                .with_size(px(16.)),
+                        )
+                        .child(muted(if matching_running_job {
+                            t(
+                                "AI が解説・翻訳を作成しています…",
+                                "AI is generating explanation / translation…",
+                            )
+                        } else {
+                            t("AI の応答を待っています…", "Waiting for AI response…")
+                        })),
+                )
+            })
             .when(self.meaning_visible, |body| body.child(column().gap_3().text_size(px(15.)).line_height(gpui_kit::relative(1.8))
                 .when(!meaning.is_empty(),|body|body.child(div().id("meaning-definition").test_support().role(gpui_kit::Role::Paragraph).aria_label(meaning.clone()).child(meaning)))
                 .when(!translation.is_empty(),|body|body.child(div().id("meaning-translation").test_support().role(gpui_kit::Role::Paragraph).aria_label(translation.clone()).child(translation)))
@@ -468,15 +871,35 @@ impl StudyView {
                     .on_click(cx.listener(|this, _, _, cx| this.meaning_ai(super::super::ai::AiKind::Translation, cx))))
                 .child(compact_button("edit-subtitle").ghost().icon(IconName::Pencil).label(t("字幕を編集", "Edit subtitle")).disabled(disabled || self.meaning_cues.len()!=1)
                     .on_click(cx.listener(|this, _, _, cx| this.edit_meaning("subtitle", cx)))))
-            .child(button("save-meaning-phrase").primary().icon(IconName::BookmarkPlus).label(t("フレーズを保存", "Save phrase")).mt_4().w_full().disabled(disabled)
-                .on_click(cx.listener(|this, _, _, cx| this.edit_meaning("phrase", cx))))
-            .child(button("meaning-resume").icon(IconName::Play).label(t("元の位置から再生を再開", "Resume from the original position")).mt_6().w_full().disabled(playback_disabled)
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.set_loop(None,cx);
-                    this.control("seek",Some(this.meaning_resume as f64),cx);
-                    this.control("play",None,cx);
-                    this.select_companion(CompanionTab::Transcript, window, cx);
-                })))
+            .child(
+                row()
+                    .flex_wrap()
+                    .gap_2()
+                    .mt_4()
+                    .child(
+                        button("save-meaning-phrase")
+                            .primary()
+                            .icon(IconName::BookmarkPlus)
+                            .label(t("フレーズを保存", "Save phrase"))
+                            .disabled(disabled)
+                            .on_click(cx.listener(|this, _, _, cx| this.edit_meaning("phrase", cx))),
+                    )
+                    .child(
+                        button("meaning-resume")
+                            .icon(IconName::Play)
+                            .label(t(
+                                "元の位置から再生を再開",
+                                "Resume from the original position",
+                            ))
+                            .disabled(playback_disabled)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.set_loop(None, cx);
+                                this.control("seek", Some(this.meaning_resume as f64), cx);
+                                this.control("play", None, cx);
+                                this.select_companion(CompanionTab::Transcript, window, cx);
+                            })),
+                    ),
+            )
     }
 
     pub(super) fn refresh_candidates(&mut self, cx: &mut Context<Self>) {
@@ -484,6 +907,7 @@ impl StudyView {
             return;
         }
         self.candidates_loading = true;
+        let ja = self.session.read(cx).text("ja", "en") == "ja";
         let backend = self.session.read(cx).backend.clone();
         let state = backend.state.clone();
         let media_id = self.media_id.clone();
@@ -497,7 +921,14 @@ impl StudyView {
                     .media
                     .iter()
                     .find(|media| media.id == media_id)
-                    .ok_or_else(|| "The source media is missing".to_string())?;
+                    .ok_or_else(|| {
+                        if ja {
+                            "元の教材が見つかりません。"
+                        } else {
+                            "The source media is missing."
+                        }
+                        .to_string()
+                    })?;
                 let media_signature = serde_json::to_string(&(
                     &media.path,
                     media.audio_stream_index,
@@ -510,7 +941,12 @@ impl StudyView {
                 let source = commands::subtitles::list_segments(&state, media_id.clone())?;
                 let candidates = commands::ai::list_vocabulary_candidates(&state, media_id)?;
                 if before != commands::synchronization::get_change_checkpoint(&state)? {
-                    return Err("Source data changed; refresh suggestions before saving".into());
+                    return Err(if ja {
+                        "元のデータが更新されました。保存する前に候補を更新してください。"
+                    } else {
+                        "Source data changed; refresh suggestions before saving."
+                    }
+                    .into());
                 }
                 candidates
                     .into_iter()
@@ -520,17 +956,21 @@ impl StudyView {
                         } else {
                             value.source_cue_ids.clone()
                         };
-                        let cues =
-                            ids.iter()
-                                .map(|id| {
-                                    source.iter().find(|cue| &cue.id == id).cloned().ok_or_else(
-                                        || {
-                                            "Candidate source is missing; refresh suggestions"
-                                                .to_string()
-                                        },
-                                    )
-                                })
-                                .collect::<Result<Vec<_>, String>>()?;
+                        let cues = ids
+                            .iter()
+                            .map(|id| {
+                                source.iter().find(|cue| &cue.id == id).cloned().ok_or_else(
+                                    || {
+                                        if ja {
+                                            "候補の元になる字幕が見つかりません。候補を更新してください。"
+                                        } else {
+                                            "Candidate source is missing; refresh suggestions."
+                                        }
+                                        .to_string()
+                                    },
+                                )
+                            })
+                            .collect::<Result<Vec<_>, String>>()?;
                         Ok(BoundCandidate {
                             value,
                             cues,
@@ -563,6 +1003,7 @@ impl StudyView {
         let Some(candidate) = self.candidates.get(index) else {
             return;
         };
+        let ja = self.session.read(cx).text("ja", "en") == "ja";
         let value = candidate.value.clone();
         let cues = candidate.cues.clone();
         let signature = candidate.media_signature.clone();
@@ -573,9 +1014,14 @@ impl StudyView {
         // The root gate drains normal run() operations. Await its reply directly
         // so this UI request cannot wait for itself inside that gate.
         cx.spawn(async move |view, cx| {
-            let result = receiver
-                .await
-                .unwrap_or_else(|_| Err("Candidate editor request interrupted".into()));
+            let result = receiver.await.unwrap_or_else(|_| {
+                Err(if ja {
+                    "候補エディタの呼び出しが中断されました。"
+                } else {
+                    "Candidate editor request interrupted."
+                }
+                .into())
+            });
             let _ = view.update(cx, |this, cx| {
                 this.candidate_busy = false;
                 match result {
@@ -590,44 +1036,306 @@ impl StudyView {
         .detach();
     }
 
-    pub(super) fn companion_tabs(
-        &self,
-        cx: &mut Context<Self>,
-    ) -> gpui_kit::component::tab::TabBar {
-        use gpui_kit::component::tab::{Tab, TabBar};
+    pub(super) fn companion_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        use gpui_kit::component::Icon;
         let ja = self.session.read(cx).text("ja", "en") == "ja";
-        let selected = match self.companion_tab {
-            CompanionTab::Transcription => 1,
-            CompanionTab::Suggestions => 2,
-            _ => 0,
+        let t = |ja_text, en_text| if ja { ja_text } else { en_text };
+        let theme = cx.theme();
+        let leading = if self.companion_tab == CompanionTab::Meaning {
+            row()
+                .flex_1()
+                .min_w(px(0.))
+                .gap_1()
+                .child(
+                    compact_button("meaning-back-transcript")
+                        .ghost()
+                        .h(px(30.))
+                        .px(px(6.))
+                        .icon(IconName::ArrowLeft)
+                        .label(t("字幕一覧", "Transcript"))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.select_companion(CompanionTab::Transcript, window, cx)
+                        })),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(theme.muted_foreground)
+                        .child("/"),
+                )
+                .child(
+                    div()
+                        .text_size(px(14.))
+                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                        .truncate()
+                        .child(t("意味・解説", "Meaning")),
+                )
+        } else {
+            let (icon, heading) = match self.companion_tab {
+                CompanionTab::Transcript => (IconName::Captions, t("字幕一覧", "Transcript")),
+                CompanionTab::Transcription => {
+                    (IconName::AudioLines, t("文字起こし", "Transcription"))
+                }
+                CompanionTab::Suggestions => (IconName::Sparkles, t("AI の提案", "AI suggestions")),
+                CompanionTab::Tools => (
+                    IconName::SlidersHorizontal,
+                    t("処理・管理", "Activity & tools"),
+                ),
+                CompanionTab::Meaning => unreachable!(),
+            };
+            row()
+                .flex_1()
+                .min_w(px(0.))
+                .gap_2()
+                .child(Icon::new(icon).size(px(16.)).text_color(theme.primary))
+                .child(
+                    div()
+                        .text_size(px(14.))
+                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                        .truncate()
+                        .child(heading),
+                )
         };
-        TabBar::new("study-companion-tabs")
-            .underline()
-            .selected_index(selected)
-            .px_4()
+        row()
+            .id("study-companion-header")
+            .test_support()
+            .track_focus(&self.companion_header_focus)
             .h(px(44.))
-            .text_size(px(13.))
-            .children(
-                [
-                    if ja { "字幕" } else { "Transcript" },
-                    if ja {
-                        "文字起こし"
-                    } else {
-                        "Transcription"
-                    },
-                    if ja { "AI の提案" } else { "AI suggestions" },
-                ]
-                .into_iter()
-                .map(|label| Tab::new().label(label)),
+            .flex_shrink_0()
+            .px_3()
+            .justify_between()
+            .items_center()
+            .gap_2()
+            .border_b_1()
+            .border_color(theme.border)
+            .child(leading)
+            .child(
+                icon_button("close-study-companion", IconName::X, t("閉じる", "Close"))
+                    .w(px(30.))
+                    .h(px(30.))
+                    .flex_shrink_0()
+                    .on_click(cx.listener(|this, _, window, cx| this.close_companion(window, cx))),
             )
-            .on_click(cx.listener(|this, index: &usize, window, cx| {
-                let tab = match index {
-                    1 => CompanionTab::Transcription,
-                    2 => CompanionTab::Suggestions,
-                    _ => CompanionTab::Transcript,
+    }
+
+    pub(super) fn activity_rail(
+        &self,
+        subtitle_panel: bool,
+        resized: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        use gpui_kit::base::Toggle;
+        use gpui_kit::component::{Icon, badge::Badge, tooltip::Tooltip};
+        let ja = self.session.read(cx).text("ja", "en") == "ja";
+        let t = |ja_text, en_text| if ja { ja_text } else { en_text };
+        let theme = cx.theme();
+        let (border, popover, accent, secondary, primary, muted_fg, fg, ring, warning) = (
+            theme.border,
+            theme.popover,
+            theme.accent,
+            theme.secondary,
+            theme.primary,
+            theme.muted_foreground,
+            theme.foreground,
+            theme.ring,
+            theme.warning,
+        );
+        let spring_move = theme.motion.spring_move;
+        let indicator_target = 16. + self.companion_tab.rail_order() as f32 * 40.;
+        let settle = resized || !window.is_visible();
+        let indicator_top = if settle {
+            gpui_kit::base::motion::spring(
+                "study-activity-rail-indicator-top",
+                indicator_target,
+                gpui_kit::base::motion::Spring::new(std::time::Duration::ZERO),
+                window,
+                cx,
+            )
+        } else {
+            gpui_kit::base::motion::spring(
+                "study-activity-rail-indicator-top",
+                indicator_target,
+                spring_move,
+                window,
+                cx,
+            )
+        };
+        let indicator_reveal = motion::reveal(
+            "study-activity-rail-indicator-open",
+            subtitle_panel,
+            if settle {
+                std::time::Duration::ZERO
+            } else if subtitle_panel {
+                motion::CONTROL_HOVER
+            } else {
+                motion::CONTROL_RELEASE
+            },
+            motion::resizing_easing(),
+            window,
+            cx,
+        );
+        let (transcription_dot, tools_dot) = self
+            .session
+            .read(cx)
+            .snapshot
+            .as_ref()
+            .map(|snapshot| {
+                let mut tx_running = false;
+                let mut tx_attention = false;
+                let mut any_running = false;
+                let mut any_attention = false;
+                for job in snapshot
+                    .jobs
+                    .iter()
+                    .filter(|job| job.media_id.as_deref() == Some(self.media_id.as_str()))
+                {
+                    let is_tx = job.kind == "transcribe" || job.automatic_transcript;
+                    let running = matches!(job.status.as_str(), "running" | "queued");
+                    let attention = job.needs_attention
+                        || matches!(job.status.as_str(), "paused" | "failed" | "unknown")
+                        || job.pending_results > 0
+                        || job.transcript_review;
+                    if running {
+                        any_running = true;
+                        if is_tx {
+                            tx_running = true;
+                        }
+                    }
+                    if attention {
+                        any_attention = true;
+                        if is_tx {
+                            tx_attention = true;
+                        }
+                    }
+                }
+                let pick = |att: bool, run: bool| {
+                    if att {
+                        Some(warning)
+                    } else if run {
+                        Some(primary)
+                    } else {
+                        None
+                    }
                 };
-                this.select_companion(tab, window, cx);
-            }))
+                (
+                    pick(tx_attention, tx_running),
+                    pick(any_attention, any_running),
+                )
+            })
+            .unwrap_or((None, None));
+        let items = [
+            (
+                "study-rail-transcript",
+                CompanionTab::Transcript,
+                IconName::Captions,
+                t("字幕一覧", "Transcript"),
+                subtitle_panel
+                    && matches!(
+                        self.companion_tab,
+                        CompanionTab::Transcript | CompanionTab::Meaning
+                    ),
+                None,
+            ),
+            (
+                "study-rail-transcription",
+                CompanionTab::Transcription,
+                IconName::AudioLines,
+                t("文字起こし", "Transcription"),
+                subtitle_panel && self.companion_tab == CompanionTab::Transcription,
+                transcription_dot,
+            ),
+            (
+                "study-rail-suggestions",
+                CompanionTab::Suggestions,
+                IconName::Sparkles,
+                t("AI の提案", "AI suggestions"),
+                subtitle_panel && self.companion_tab == CompanionTab::Suggestions,
+                None,
+            ),
+            (
+                "study-rail-tools",
+                CompanionTab::Tools,
+                IconName::SlidersHorizontal,
+                t("処理・管理", "Activity & tools"),
+                subtitle_panel && self.companion_tab == CompanionTab::Tools,
+                tools_dot,
+            ),
+        ];
+        let view = cx.entity().downgrade();
+        column()
+            .id("study-activity-rail")
+            .test_support()
+            .role(gpui_kit::accesskit::Role::Toolbar)
+            .aria_label(t("サイドパネル切替", "Study side panels"))
+            .relative()
+            .w(px(44.))
+            .h_full()
+            .flex_shrink_0()
+            .ml(px(8.))
+            .py_2()
+            .px(px(4.))
+            .gap_1()
+            .items_center()
+            .rounded(px(12.))
+            .border_1()
+            .border_color(border)
+            .bg(popover)
+            .when(indicator_reveal > 0., |rail| {
+                rail.child(
+                    div()
+                        .id("study-activity-rail-indicator")
+                        .test_support()
+                        .absolute()
+                        .left(px(1.))
+                        .top(px(indicator_top + 10. * (1. - indicator_reveal)))
+                        .w(px(3.))
+                        .h(px(20. * indicator_reveal))
+                        .rounded_full()
+                        .bg(primary)
+                        .opacity(indicator_reveal),
+                )
+            })
+            .children(
+                items
+                    .into_iter()
+                    .map(move |(id, tab, icon, label, active, dot)| {
+                        let view = view.clone();
+                        let icon_el = Icon::new(icon).size(px(18.));
+                        let glyph = match dot {
+                            Some(color) => Badge::new()
+                                .dot()
+                                .color(color)
+                                .child(icon_el)
+                                .into_any_element(),
+                            None => icon_el.into_any_element(),
+                        };
+                        Toggle::new(id)
+                            .pressed(active)
+                            .accessibility_label(label)
+                            .relative()
+                            .w(px(36.))
+                            .h(px(36.))
+                            .rounded(px(8.))
+                            .cursor_pointer()
+                            .text_color(if active { primary } else { muted_fg })
+                            .hover(move |style| style.bg(secondary).text_color(fg))
+                            .styles(move |styles| {
+                                styles.pressed(move |style| style.bg(accent).text_color(primary))
+                            })
+                            .focus_visible(move |style| style.border_1().border_color(ring))
+                            .tooltip(move |window, cx| Tooltip::new(label).build(window, cx))
+                            .child(glyph)
+                            .on_mouse_down(gpui_kit::MouseButton::Left, |_, window, _| {
+                                window.prevent_default();
+                            })
+                            .on_change(move |_, _, window, cx| {
+                                let _ = view.update(cx, |this, cx| {
+                                    this.toggle_companion(tab, window, cx);
+                                });
+                            })
+                    }),
+            )
     }
 
     pub(super) fn transcription_panel(
@@ -636,11 +1344,9 @@ impl StudyView {
     ) -> gpui_kit::Stateful<gpui_kit::Div> {
         let ja = self.session.read(cx).text("ja", "en") == "ja";
         let t = |ja_text, en_text| if ja { ja_text } else { en_text };
-        let jobs = self
-            .session
-            .read(cx)
-            .snapshot
-            .as_ref()
+        let snapshot = self.session.read(cx).snapshot.clone();
+        let jobs = snapshot
+            .as_deref()
             .map(|snapshot| {
                 snapshot
                     .jobs
@@ -665,6 +1371,7 @@ impl StudyView {
             )))
             .child(
                 button("ai-transcription")
+                    .self_start()
                     .icon(IconName::AudioLines)
                     .label(t("音声から字幕を作成", "Create subtitles from audio"))
                     .disabled(self.sources.read(cx).frozen())
@@ -673,10 +1380,20 @@ impl StudyView {
                     })),
             )
             .when(jobs.is_empty(), |body| {
-                body.child(muted(t(
-                    "この教材の文字起こし履歴はありません。",
-                    "No transcription history for this media.",
-                )))
+                body.child(
+                    Empty::new().p_3().header(
+                        EmptyHeader::new()
+                            .media(
+                                EmptyMedia::new()
+                                    .with_variant(EmptyMediaVariant::Icon)
+                                    .child(Icon::new(IconName::AudioLines)),
+                            )
+                            .description(EmptyDescription::new().child(t(
+                                "この教材の文字起こし履歴はありません。",
+                                "No transcription history for this media.",
+                            ))),
+                    ),
+                )
             })
             .children(jobs.into_iter().map(|job| {
                 let id = job.id.clone();
@@ -689,6 +1406,9 @@ impl StudyView {
                     "failed" => t("失敗", "Failed"),
                     _ => t("確認が必要", "Needs review"),
                 };
+                let pct = (job.progress * 100.).clamp(0., 100.) as f32;
+                let loading =
+                    job.status == "queued" || (job.status == "running" && job.progress <= 0.);
                 column()
                     .gap_2()
                     .pb_4()
@@ -697,14 +1417,21 @@ impl StudyView {
                     .child(
                         row()
                             .justify_between()
-                            .child(div().text_size(px(14.)).child(state))
+                            .child(status_tag(state, job_status_tone(&job.status), cx))
                             .child(
-                                muted(format!("{:.0}%", job.progress * 100.))
+                                muted(format!("{pct:.0}%"))
                                     .w(px(40.))
                                     .flex_shrink_0()
                                     .text_right()
                                     .font_features(tabular_numbers()),
                             ),
+                    )
+                    .child(
+                        Progress::new(format!("transcript-job-progress-{id}"))
+                            .value(pct)
+                            .loading(loading)
+                            .xsmall()
+                            .accessibility_label(state),
                     )
                     .child(
                         div()
@@ -725,6 +1452,7 @@ impl StudyView {
                     .child(muted(job.created_at.clone()))
                     .child(
                         compact_button(format!("transcript-job-{}", id))
+                            .self_start()
                             .label(t("結果・処理を確認", "Review result and activity"))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.session
@@ -740,28 +1468,83 @@ impl StudyView {
     ) -> gpui_kit::Stateful<gpui_kit::Div> {
         let ja = self.session.read(cx).text("ja", "en") == "ja";
         let t = |ja_text, en_text| if ja { ja_text } else { en_text };
+        let playback_disabled = !self.playback_ready(cx) || self.sources.read(cx).frozen();
         column().id("study-suggestions-panel").flex_1().min_h(px(0.)).gap_0()
             .child(row().p_3().gap_2().flex_wrap()
                 .child(compact_button("ai-vocabulary").ghost().icon(IconName::Sparkles).label(t("候補を見積もる", "Estimate suggestions"))
                     .disabled(self.sources.read(cx).frozen()).on_click(cx.listener(|this, _, window, cx| this.request_ai(super::super::ai::AiKind::Vocabulary, window, cx))))
                 .child(icon_button("refresh-suggestions", IconName::RefreshCw, t("候補を更新", "Refresh suggestions"))
                     .disabled(self.candidates_loading).on_click(cx.listener(|this, _, _, cx| this.refresh_candidates(cx)))))
-            .when_some(self.candidates_error.clone(), |body, error| body.child(div().p_3().text_color(cx.theme().danger).child(error)))
-            .child(column().id("study-suggestions-scroll").flex_1().min_h(px(0.)).overflow_y_scroll().gap_0()
-                .when(self.candidates.is_empty(), |body| body.child(column().p_5().gap_2()
-                    .child(div().text_size(px(18.)).child(if self.candidates_loading {t("読み込み中…", "Loading…")} else {t("候補はまだありません", "No suggestions yet")}))
-                    .child(muted(t("字幕から学びたい言葉やフレーズの候補を作成できます。", "Estimate vocabulary and phrase suggestions from the subtitles.")))))
+            .when_some(self.candidates_error.clone(), |body, error| {
+                body.child(
+                    div()
+                        .px_3()
+                        .pb_2()
+                        .child(Alert::error("suggestions-error", error).small()),
+                )
+            })
+            .child(
+                column()
+                    .id("study-suggestions-scroll")
+                    .flex_1()
+                    .min_h(px(0.))
+                    .overflow_y_scroll()
+                    .gap_0()
+                    .when(self.candidates.is_empty(), |body| {
+                        body.child(
+                            Empty::new().p_5().header(
+                                EmptyHeader::new()
+                                    .media(
+                                        EmptyMedia::new()
+                                            .with_variant(EmptyMediaVariant::Icon)
+                                            .child(Icon::new(IconName::Sparkles)),
+                                    )
+                                    .title(EmptyTitle::new().text_size(px(16.)).child(
+                                        if self.candidates_loading {
+                                            t("読み込み中…", "Loading…")
+                                        } else {
+                                            t("候補はまだありません", "No suggestions yet")
+                                        },
+                                    ))
+                                    .description(EmptyDescription::new().child(t(
+                                        "字幕から学びたい言葉やフレーズの候補を作成できます。",
+                                        "Estimate vocabulary and phrase suggestions from the subtitles.",
+                                    ))),
+                            ),
+                        )
+                    })
                 .children(self.candidates.iter().enumerate().map(|(index, candidate)| {
                     let value = &candidate.value;
+                    let cue_ids: Vec<String> =
+                        candidate.cues.iter().map(|cue| cue.id.clone()).collect();
                     column().p_5().gap_2().border_b_1().border_color(cx.theme().border)
                         .child(div().text_size(px(20.)).font_weight(gpui_kit::FontWeight::MEDIUM).child(value.term.clone()))
                         .child(div().text_size(px(15.)).child(value.meaning.clone()))
                         .child(div().pl_3().my_2().border_l_2().border_color(cx.theme().border)
                             .child(gpui_kit::base::SelectableText::new(format!("suggestion-example-{}", value.id), value.example.clone())))
                         .when(!value.explanation.is_empty(), |body| body.child(muted(value.explanation.clone())))
-                        .child(compact_button(format!("save-suggestion-{}", value.id)).icon(IconName::BookmarkPlus).label(t("確認して保存", "Review and save"))
-                            .disabled(self.candidate_busy || self.sources.read(cx).frozen())
-                            .on_click(cx.listener(move |this, _, _, cx| this.prepare_suggestion(index, cx))))
+                        .child(
+                            row()
+                                .gap_2()
+                                .flex_wrap()
+                                .child(
+                                    compact_button(format!("play-suggestion-{}", value.id))
+                                        .ghost()
+                                        .icon(IconName::Play)
+                                        .label(t("音声を確認", "Play clip"))
+                                        .disabled(playback_disabled || cue_ids.is_empty())
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.play_cues(cue_ids.clone(), cx);
+                                        })),
+                                )
+                                .child(
+                                    compact_button(format!("save-suggestion-{}", value.id))
+                                        .icon(IconName::BookmarkPlus)
+                                        .label(t("確認して保存", "Review and save"))
+                                        .disabled(self.candidate_busy || self.sources.read(cx).frozen())
+                                        .on_click(cx.listener(move |this, _, _, cx| this.prepare_suggestion(index, cx))),
+                                ),
+                        )
                 })))
     }
 }
@@ -876,5 +1659,109 @@ mod projection_tests {
             &term,
             &candidate.media_signature
         ));
+    }
+}
+
+#[cfg(test)]
+mod companion_motion_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn rail_siblings_shift_vertically_in_rail_direction_and_reverse_without_jump() {
+        let start = Instant::now();
+        let mut motion = CompanionMotion::new(CompanionTab::Transcript);
+
+        // Down the rail: Transcript (0) -> Tools (3) enters from below (+y).
+        let frame0 = motion.frame(CompanionTab::Tools, start, false);
+        assert!(frame0.running);
+        assert_eq!(frame0.layers.len(), 2);
+        assert_eq!(frame0.layers[0].tab, CompanionTab::Transcript);
+        assert_eq!(frame0.layers[0].y_px, 0.);
+        assert_eq!(frame0.layers[1].tab, CompanionTab::Tools);
+        assert_eq!(frame0.layers[1].x_fraction, 0.);
+        assert!((frame0.layers[1].y_px - RAIL_SHIFT_PX).abs() < 0.001);
+        assert_eq!(frame0.layers[1].reveal, 0.);
+        assert!(frame0.layers[1].from_bottom);
+
+        let mid = start + Duration::from_millis(80);
+        let before_rev = motion.frame(CompanionTab::Tools, mid, false);
+        assert!(before_rev.running);
+        assert!(before_rev.layers[1].y_px > 0. && before_rev.layers[1].y_px < RAIL_SHIFT_PX);
+        assert!(before_rev.layers[1].reveal > 0. && before_rev.layers[1].reveal < 1.);
+        assert!(before_rev.layers[1].from_bottom);
+
+        // Mid-flight reversal back to Transcript keeps exact displayed poses.
+        let after_rev = motion.frame(CompanionTab::Transcript, mid, false);
+        assert_eq!(after_rev.layers, before_rev.layers);
+
+        let settled = motion.frame(
+            CompanionTab::Transcript,
+            mid + Duration::from_millis(250),
+            false,
+        );
+        assert!(!settled.running);
+        assert_eq!(settled.layers.len(), 1);
+        assert_eq!(settled.layers[0].tab, CompanionTab::Transcript);
+
+        // Up the rail: Tools (3) -> Transcription (1) enters from above (-y).
+        let mut up = CompanionMotion::new(CompanionTab::Tools);
+        let up0 = up.frame(CompanionTab::Transcription, start, false);
+        assert_eq!(up0.layers[1].tab, CompanionTab::Transcription);
+        assert!((up0.layers[1].y_px + RAIL_SHIFT_PX).abs() < 0.001);
+        assert_eq!(up0.layers[1].x_fraction, 0.);
+        assert!(!up0.layers[1].from_bottom);
+    }
+
+    #[test]
+    fn meaning_drill_in_slides_horizontally_and_cross_mode_retargets_keep_poses() {
+        let start = Instant::now();
+        let mut motion = CompanionMotion::new(CompanionTab::Transcript);
+
+        let drill0 = motion.frame(CompanionTab::Meaning, start, false);
+        assert!(drill0.running);
+        assert_eq!(drill0.layers[0].tab, CompanionTab::Transcript);
+        assert_eq!(drill0.layers[0].x_fraction, 0.);
+        assert_eq!(drill0.layers[1].tab, CompanionTab::Meaning);
+        assert_eq!(drill0.layers[1].x_fraction, 1.);
+
+        let t1 = start + Duration::from_millis(90);
+        let drill_mid = motion.frame(CompanionTab::Meaning, t1, false);
+        assert!(drill_mid.layers[0].x_fraction < 0.);
+        assert!(drill_mid.layers[1].x_fraction > 0.);
+        assert!(
+            (drill_mid.layers[1].x_fraction - drill_mid.layers[0].x_fraction - 1.).abs() < 0.001
+        );
+
+        // Interrupt horizontal drill-in with vertical rail Tools: both horizontal layers keep exact poses.
+        let to_tools = motion.frame(CompanionTab::Tools, t1, false);
+        assert_eq!(to_tools.layers[0], drill_mid.layers[0]);
+        assert_eq!(to_tools.layers[1], drill_mid.layers[1]);
+        assert_eq!(to_tools.layers[2].tab, CompanionTab::Tools);
+
+        // Retarget back to Transcript while Tools is fading in: no duplicate tabs and no pose jump.
+        let t2 = t1 + Duration::from_millis(60);
+        let before_back = motion.frame(CompanionTab::Tools, t2, false);
+        let after_back = motion.frame(CompanionTab::Transcript, t2, false);
+        assert_eq!(after_back.layers, before_back.layers);
+
+        // Reduce-motion settle clears motion immediately without replay.
+        let settled = motion.frame(
+            CompanionTab::Transcript,
+            t2 + Duration::from_millis(10),
+            true,
+        );
+        assert!(!settled.running);
+        assert_eq!(settled.layers.len(), 1);
+        assert_eq!(settled.layers[0].tab, CompanionTab::Transcript);
+        assert!(
+            !motion
+                .frame(
+                    CompanionTab::Transcript,
+                    t2 + Duration::from_millis(20),
+                    false
+                )
+                .running
+        );
     }
 }

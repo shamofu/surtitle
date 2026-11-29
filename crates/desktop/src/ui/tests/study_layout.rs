@@ -36,16 +36,16 @@ pub(super) fn assert_unavailable_playback_settings(harness: &Harness, cx: &mut T
     });
 }
 
-fn click_tab(harness: &Harness, label: &str, cx: &mut TestAppContext) {
+fn click_rail(harness: &Harness, label: &str, cx: &mut TestAppContext) {
     cx.update_window(harness.window, |_, window, app| {
         window.render_frame(app);
-        let tab = window
-            .find_all_by_role(gpui_kit::Role::Tab)
+        let item = window
+            .find_all_by_role(gpui_kit::Role::Button)
             .into_iter()
-            .find(|tab| tab.label() == Some(label))
-            .unwrap_or_else(|| panic!("missing real tab {label}"));
-        assert!(tab.visible());
-        let point = tab.bounds().center();
+            .find(|item| item.label() == Some(label))
+            .unwrap_or_else(|| panic!("missing activity rail item {label}"));
+        assert!(item.visible());
+        let point = item.bounds().center();
         window.pointer_down(point, gpui_kit::MouseButton::Left, app);
         window.pointer_up(point, gpui_kit::MouseButton::Left, app);
     })
@@ -83,7 +83,7 @@ fn transcription_progress_keeps_history_actions_in_place(cx: &mut TestAppContext
                 .try_find("subtitle-search")
                 .is_some_and(|input| input.visible())
         });
-        click_tab(
+        click_rail(
             &harness,
             if locale == "ja" {
                 "文字起こし"
@@ -182,7 +182,7 @@ fn companion_tabs_present_real_content_and_keep_the_transcript_query(cx: &mut Te
     harness.wait_window(cx, harness.window, "retained transcript query", |window| {
         window.find("subtitle-search").value() == Some("safe")
     });
-    click_tab(&harness, "Transcription", cx);
+    click_rail(&harness, "Transcription", cx);
     harness.wait_window(
         cx,
         harness.window,
@@ -196,9 +196,9 @@ fn companion_tabs_present_real_content_and_keep_the_transcript_query(cx: &mut Te
     assert_eq!(
         cx.read(|app| app.windows().len()),
         1,
-        "selecting a tab must not launch a dialog"
+        "selecting a rail destination must not launch a dialog"
     );
-    click_tab(&harness, "AI suggestions", cx);
+    click_rail(&harness, "AI suggestions", cx);
     harness.wait_window(
         cx,
         harness.window,
@@ -210,7 +210,7 @@ fn companion_tabs_present_real_content_and_keep_the_transcript_query(cx: &mut Te
         },
     );
     assert_eq!(cx.read(|app| app.windows().len()), 1);
-    click_tab(&harness, "Transcript", cx);
+    click_rail(&harness, "Transcript", cx);
     harness.wait_window(
         cx,
         harness.window,
@@ -348,5 +348,445 @@ fn meaning_keeps_its_selected_source_and_refuses_a_changed_source(cx: &mut TestA
                 && window.find("ai-explanation").disabled() == Some(true)
         },
     );
+    harness.close(cx);
+}
+
+#[gpui_kit::test]
+fn study_caption_status_distinguishes_empty_untimed_and_pre_cue_silence(cx: &mut TestAppContext) {
+    let harness = Harness::open(cx);
+    let template = commands::subtitles::list_segments(&harness.state, "ui-media".into())
+        .unwrap()
+        .remove(0);
+
+    // 1. Empty segments -> "Add subtitles to display them here." + guided empty state.
+    Store::open(harness.root.path().join("learning.sqlite"))
+        .unwrap()
+        .set_segments("ui-media", &[])
+        .unwrap();
+    cx.update_window(harness.window, |_, window, app| {
+        window.render_frame(app);
+        window.click(("study", 0usize), app);
+    })
+    .unwrap();
+    harness.wait_window(cx, harness.window, "empty transcript guide", |window| {
+        window
+            .try_find("transcript-empty-state")
+            .is_some_and(|node| node.visible())
+    });
+    cx.update_window(harness.window, |_, window, _| {
+        assert_eq!(
+            window.find("caption-accessible-text").value(),
+            Some("Add subtitles to display them here.")
+        );
+        assert!(window.find("empty-import-subtitles").visible());
+        assert!(window.find("empty-manage-media").visible());
+        assert!(window.find("empty-ai-transcription").visible());
+    })
+    .unwrap();
+
+    // 2. All source_block untimed transcript -> untimed caption status copy.
+    let untimed = SubtitleSegment {
+        id: "block-1".into(),
+        timing_precision: "source_block".into(),
+        ..template.clone()
+    };
+    Store::open(harness.root.path().join("learning.sqlite"))
+        .unwrap()
+        .set_segments("ui-media", &[untimed])
+        .unwrap();
+    harness
+        .state
+        .changes
+        .publish(ChangeDomain::Subtitles, Some("ui-media".into()));
+    harness.wait_window(cx, harness.window, "untimed caption status", |window| {
+        window.find("caption-accessible-text").value()
+            == Some("No timed captions. Read the full text in Transcript.")
+    });
+
+    // 3. Timed cue starting later (5000ms) -> pre-first-cue silence is empty, not "Add subtitles".
+    let delayed_cue = SubtitleSegment {
+        id: "delayed-1".into(),
+        start_ms: 5000,
+        end_ms: 6000,
+        timing_precision: "cue".into(),
+        ..template
+    };
+    Store::open(harness.root.path().join("learning.sqlite"))
+        .unwrap()
+        .set_segments("ui-media", &[delayed_cue])
+        .unwrap();
+    harness
+        .state
+        .changes
+        .publish(ChangeDomain::Subtitles, Some("ui-media".into()));
+    harness.wait_window(cx, harness.window, "pre-first-cue silence", |window| {
+        window.find("caption-accessible-text").value() == Some("")
+    });
+    harness.close(cx);
+}
+
+#[gpui_kit::test]
+fn study_filter_empty_state_resets_and_shift_click_selects_visible_range_only(
+    cx: &mut TestAppContext,
+) {
+    use gpui_kit::{Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, PlatformInput};
+
+    let harness = Harness::open(cx);
+    let template = commands::subtitles::list_segments(&harness.state, "ui-media".into())
+        .unwrap()
+        .remove(0);
+    let cues = [
+        ("c1", "Alpha one", 0),
+        ("c2", "Beta hidden", 1000),
+        ("c3", "Alpha two", 2000),
+    ]
+    .into_iter()
+    .map(|(id, text, start_ms)| SubtitleSegment {
+        id: id.into(),
+        text: text.into(),
+        start_ms,
+        end_ms: start_ms + 900,
+        ..template.clone()
+    })
+    .collect::<Vec<_>>();
+    Store::open(harness.root.path().join("learning.sqlite"))
+        .unwrap()
+        .set_segments("ui-media", &cues)
+        .unwrap();
+    cx.update_window(harness.window, |_, window, app| {
+        window.render_frame(app);
+        window.click(("study", 0usize), app);
+    })
+    .unwrap();
+    harness.wait_window(cx, harness.window, "seeded transcript rows", |window| {
+        window.try_find("cue-select-c3").is_some()
+    });
+
+    // Empty filter state + reset button.
+    cx.update_window(harness.window, |_, window, app| {
+        window.click("subtitle-search", app);
+        window.input("nomatchxyz", app);
+    })
+    .unwrap();
+    harness.wait_window(cx, harness.window, "filter empty state", |window| {
+        window
+            .try_find("transcript-filter-empty")
+            .is_some_and(|node| node.visible())
+    });
+    cx.update_window(harness.window, |_, window, app| {
+        window.click("empty-reset-filters", app);
+    })
+    .unwrap();
+    harness.wait_window(
+        cx,
+        harness.window,
+        "restored after filter reset",
+        |window| {
+            window
+                .try_find("cue-select-c2")
+                .is_some_and(|node| node.visible())
+        },
+    );
+
+    // Filter to "Alpha" (c1, c3 visible; c2 hidden), then Shift+Click c1..c3.
+    cx.update_window(harness.window, |_, window, app| {
+        window.click("subtitle-search", app);
+        window.input("Alpha", app);
+    })
+    .unwrap();
+    harness.wait_window(cx, harness.window, "filtered alpha rows", |window| {
+        window.try_find("cue-select-c1").is_some() && window.try_find("cue-select-c2").is_none()
+    });
+    cx.update_window(harness.window, |_, window, app| {
+        window.click("cue-select-c1", app);
+        let pos = window.find("cue-select-c3").bounds().center();
+        window.pointer_move(pos, None, app);
+        window.dispatch_event(
+            PlatformInput::MouseDown(MouseDownEvent {
+                position: pos,
+                button: MouseButton::Left,
+                modifiers: Modifiers::shift(),
+                click_count: 1,
+                first_mouse: false,
+            }),
+            app,
+        );
+        window.dispatch_event(
+            PlatformInput::MouseUp(MouseUpEvent {
+                position: pos,
+                button: MouseButton::Left,
+                modifiers: Modifiers::shift(),
+                click_count: 1,
+            }),
+            app,
+        );
+        window.render_frame(app);
+        assert!(window.find("transcript-selection-bar").visible());
+        window.click("reset-subtitle-filters", app);
+        window.render_frame(app);
+    })
+    .unwrap();
+    harness.wait_window(
+        cx,
+        harness.window,
+        "all rows visible after reset",
+        |window| window.try_find("cue-select-c2").is_some(),
+    );
+    cx.update_window(harness.window, |_, window, app| {
+        assert_eq!(window.find("cue-select-c1").label(), Some("Deselect"));
+        assert_eq!(
+            window.find("cue-select-c2").label(),
+            Some("Select"),
+            "Shift+Click on filtered rows must not select hidden row c2"
+        );
+        assert_eq!(window.find("cue-select-c3").label(), Some("Deselect"));
+        window.click("clear-cue-selection", app);
+        window.render_frame(app);
+        assert!(window.try_find("transcript-selection-bar").is_none());
+        assert_eq!(window.find("cue-select-c1").label(), Some("Select"));
+    })
+    .unwrap();
+    harness.close(cx);
+}
+
+#[gpui_kit::test]
+fn study_compact_viewport_continuity_and_error_recovery(cx: &mut TestAppContext) {
+    let harness = Harness::open(cx);
+    let template = commands::subtitles::list_segments(&harness.state, "ui-media".into())
+        .unwrap()
+        .remove(0);
+    let cues = (0..25)
+        .map(|index| SubtitleSegment {
+            id: format!("cue-{index}"),
+            start_ms: index as u64 * 1000,
+            end_ms: index as u64 * 1000 + 900,
+            text: format!("Line {index}"),
+            translation: Some(format!("訳 {index}")),
+            ..template.clone()
+        })
+        .collect::<Vec<_>>();
+    Store::open(harness.root.path().join("learning.sqlite"))
+        .unwrap()
+        .set_segments("ui-media", &cues)
+        .unwrap();
+    cx.simulate_window_resize(harness.window, size(px(1024.), px(720.)));
+    cx.update_window(harness.window, |_, window, app| {
+        window.render_frame(app);
+        window.click(("study", 0usize), app);
+    })
+    .unwrap();
+    harness.wait_window(cx, harness.window, "compact study loaded", |window| {
+        window
+            .try_find("cue-scroll-cue-0")
+            .is_some_and(|node| node.visible())
+    });
+    harness.drain_callbacks(cx);
+
+    // Compact 1024x720 layout: captions stay outside player-viewport and uncrushed with translation.
+    cx.update_window(harness.window, |_, window, app| {
+        window.click("caption-translation", app);
+        window.render_frame(app);
+        let video = window.find("player-viewport").bounds();
+        let caption = window.find("caption-selection").bounds();
+        let translation = window.find("caption-translation-text").bounds();
+        assert!(
+            caption.top() >= video.bottom(),
+            "captions must stay outside player-viewport"
+        );
+        assert!(
+            caption.size.height >= px(40.),
+            "caption text must not be crushed: {caption:?}"
+        );
+        assert!(
+            translation.size.height >= px(36.),
+            "translation text must not be crushed: {translation:?}"
+        );
+
+        // Mouse click on caption-translation must keep page shortcuts working (e.g. 't').
+        window.press("t", app);
+        window.render_frame(app);
+        assert!(window.try_find("caption-translation-text").is_none());
+
+        // Right-edge activity rail unifies all 4 destinations without header button duplication.
+        window.click("study-rail-tools", app);
+        window.render_frame(app);
+        assert_eq!(window.find("study-rail-tools").checked(), Some(true));
+        assert_eq!(window.find("study-rail-transcript").checked(), Some(false));
+        assert!(window.find("study-companion-header").visible());
+        assert!(window.find("study-page-tools").visible());
+
+        window.click("study-rail-transcription", app);
+        window.render_frame(app);
+        assert_eq!(
+            window.find("study-rail-transcription").checked(),
+            Some(true)
+        );
+        assert_eq!(window.find("study-rail-tools").checked(), Some(false));
+        assert!(window.find("study-page-transcription").visible());
+
+        window.click("study-rail-suggestions", app);
+        window.render_frame(app);
+        assert_eq!(window.find("study-rail-suggestions").checked(), Some(true));
+        assert!(window.find("study-page-suggestions").visible());
+
+        window.click("study-rail-transcript", app);
+        window.render_frame(app);
+        assert_eq!(window.find("study-rail-transcript").checked(), Some(true));
+        assert!(window.find("study-page-transcript").visible());
+
+        // Drilling into Meaning keeps Transcript active on the rail and puts Back in the fixed header.
+        window.click("explore-meaning", app);
+        window.render_frame(app);
+        assert_eq!(window.find("study-rail-transcript").checked(), Some(true));
+        assert!(window.find("meaning-back-transcript").visible());
+        assert!(window.find("study-page-meaning").visible());
+        window.click("meaning-back-transcript", app);
+        window.render_frame(app);
+        assert!(window.find("study-page-transcript").visible());
+        assert!(window.try_find("meaning-back-transcript").is_none());
+
+        // Clicking the active rail item collapses the panel; clicking again reopens it.
+        window.click("study-rail-transcript", app);
+        window.render_frame(app);
+        assert_eq!(window.find("study-rail-transcript").checked(), Some(false));
+        assert!(window.try_find("study-page-transcript").is_none());
+        window.click("study-rail-transcript", app);
+        window.render_frame(app);
+        assert_eq!(window.find("study-rail-transcript").checked(), Some(true));
+        assert!(window.find("study-page-transcript").visible());
+
+        // Load error recovery button is shown, and error banner dismisses cleanly.
+        assert!(window.find("reselect-media-file").visible());
+    })
+    .unwrap();
+
+    harness.update(cx, |root, _, cx| {
+        let study = root.study.as_ref().unwrap();
+        study.update(cx, |study, cx| {
+            study.error = Some("Test error banner".into());
+            cx.notify();
+        });
+    });
+    harness.wait_window(cx, harness.window, "study error banner", |window| {
+        window.try_find("dismiss-study-error").is_some()
+    });
+    cx.update_window(harness.window, |_, window, app| {
+        window.click("dismiss-study-error", app);
+        window.render_frame(app);
+        assert!(window.try_find("dismiss-study-error").is_none());
+    })
+    .unwrap();
+
+    // Study continuity: save memo across navigation and jump via open_study_at.
+    cx.update_window(harness.window, |_, window, app| {
+        window.click("subtitle-search", app);
+        window.input("Line 20", app);
+    })
+    .unwrap();
+    harness.wait_window(cx, harness.window, "filtered memo query", |window| {
+        window.find("subtitle-search").value() == Some("Line 20")
+    });
+    harness.route(cx, "cards");
+    harness.route(cx, "library");
+    cx.update_window(harness.window, |_, window, app| {
+        window.render_frame(app);
+        window.click(("study", 0usize), app);
+    })
+    .unwrap();
+    harness.wait_window(cx, harness.window, "memo restored", |window| {
+        window
+            .try_find("subtitle-search")
+            .is_some_and(|node| node.value() == Some("Line 20"))
+    });
+
+    // open_study_at clears filter if needed, scrolls to cue-22, and clears pending_study_target.
+    harness.route(cx, "cards");
+    harness.update(cx, |root, _, cx| {
+        root.session.update(cx, |session, cx| {
+            session.open_study_at(
+                super::super::session::StudyTarget {
+                    media_id: "ui-media".into(),
+                    cue_id: Some("cue-22".into()),
+                    position_ms: None,
+                },
+                cx,
+            );
+        });
+    });
+    harness.wait_window(
+        cx,
+        harness.window,
+        "target cue visible in transcript",
+        |window| {
+            window
+                .try_find("cue-row-cue-22")
+                .is_some_and(|node| node.visible())
+        },
+    );
+    harness.update(cx, |root, _, cx| {
+        assert!(root.session.read(cx).pending_study_target.is_none());
+    });
+    harness.close(cx);
+}
+
+#[gpui_kit::test]
+fn widened_study_companion_keeps_action_buttons_proportional(cx: &mut TestAppContext) {
+    let harness = Harness::open(cx);
+    cx.simulate_window_resize(harness.window, size(px(1600.), px(1000.)));
+    cx.update_window(harness.window, |_, window, app| {
+        window.render_frame(app);
+        window.click(("study", 0usize), app);
+    })
+    .unwrap();
+    harness.wait_window(cx, harness.window, "study companion ready", |window| {
+        window
+            .try_find("cue-scroll-ui-cue")
+            .is_some_and(|node| node.visible())
+    });
+    harness.update(cx, |root, _, cx| {
+        root.study.as_ref().unwrap().update(cx, |study, cx| {
+            study.companion_custom_width = Some(560.);
+            cx.notify();
+        });
+    });
+    cx.update_window(harness.window, |_, window, app| {
+        window.render_frame(app);
+        let panel_w = window.find("subtitle-panel").bounds().size.width;
+        assert!(
+            panel_w >= px(540.),
+            "companion panel should be widened: {panel_w:?}"
+        );
+
+        window.click("study-rail-tools", app);
+        window.render_frame(app);
+        for id in ["manage-media", "study-export", "draft-study"] {
+            let w = window.find(id).bounds().size.width;
+            assert!(
+                w < px(320.),
+                "{id} must not stretch across a {panel_w:?} companion panel: {w:?}"
+            );
+        }
+
+        window.click("study-rail-transcription", app);
+        window.render_frame(app);
+        let tx_w = window.find("ai-transcription").bounds().size.width;
+        assert!(
+            tx_w < px(340.),
+            "ai-transcription must not stretch across a {panel_w:?} companion panel: {tx_w:?}"
+        );
+
+        window.click("study-rail-transcript", app);
+        window.render_frame(app);
+        window.click("explore-meaning", app);
+        window.render_frame(app);
+        for id in ["toggle-meaning", "save-meaning-phrase", "meaning-resume"] {
+            let w = window.find(id).bounds().size.width;
+            assert!(
+                w < px(380.),
+                "{id} must not stretch across a {panel_w:?} companion panel: {w:?}"
+            );
+        }
+    })
+    .unwrap();
     harness.close(cx);
 }

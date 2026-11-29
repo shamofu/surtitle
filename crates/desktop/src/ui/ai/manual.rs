@@ -7,7 +7,6 @@ use super::{
     review::ReviewDialog,
 };
 use crate::ui::style::Button;
-use crate::ui::style::state_label;
 use crate::{
     commands,
     ui::{
@@ -17,8 +16,10 @@ use crate::{
 };
 use gpui_kit::base::Disableable;
 use gpui_kit::component::{
-    ActiveTheme,
+    ActiveTheme, Sizable,
+    alert::Alert,
     button::ButtonVariants,
+    checkbox::Checkbox,
     input::{Input, InputEvent, InputState, Textarea, TextareaState},
 };
 use gpui_kit::{AppContext, Context, Entity, Subscription, WeakEntity, Window, prelude::*, px};
@@ -65,6 +66,7 @@ pub(super) struct ManualForm {
     force: bool,
     loading: bool,
     busy: bool,
+    notice: Option<String>,
     error: Option<String>,
     recovery: Vec<UiDraft>,
 }
@@ -153,6 +155,7 @@ impl ManualForm {
             force: false,
             loading: true,
             busy: false,
+            notice: None,
             error: None,
             recovery: vec![],
         }
@@ -252,7 +255,8 @@ impl ManualForm {
         ) {
             Ok(content) => content,
             Err(error) => {
-                self.error = Some(error);
+                self.notice = None;
+                self.error = Some(localized(cx, error));
                 return;
             }
         };
@@ -260,6 +264,7 @@ impl ManualForm {
         let guard = match self.store.operation() {
             Ok(guard) => guard,
             Err(error) => {
+                self.notice = None;
                 self.error = Some(error);
                 return;
             }
@@ -269,6 +274,8 @@ impl ManualForm {
         let state = backend.state.clone();
         let binding = self.binding.clone();
         self.busy = true;
+        self.error = None;
+        self.notice = None;
         run(
             &backend,
             cx,
@@ -307,23 +314,28 @@ impl ManualForm {
                         let _ = this
                             .parent
                             .update(cx, |parent, cx| parent.adopt(review, cx));
-                        this.error = Some(localized(
+                        this.error = None;
+                        this.notice = Some(localized(
                             cx,
                             "手動修正を保存しました。全体のレビューで採用してください。 / Saved a manual revision. Adopt it from the full review when ready.",
                         ));
                     }
-                    Err(error) => this.error = Some(error),
+                    Err(error) => {
+                        this.notice = None;
+                        this.error = Some(error);
+                    }
                 }
             },
         );
     }
 }
 fn decode_rows(fields: &BTreeMap<String, String>) -> Result<Vec<RawRow>, String> {
-    let rows: Vec<RawRow> =
-        serde_json::from_str(fields.get("rows").ok_or("Raw subtitle rows are missing")?)
-            .map_err(|error| error.to_string())?;
+    let rows: Vec<RawRow> = serde_json::from_str(fields.get("rows").ok_or(
+        "保存されている手動字幕データが見つかりません。 / Raw subtitle rows are missing.",
+    )?)
+    .map_err(|error| error.to_string())?;
     if rows.len() > 200 {
-        return Err("Too many raw subtitle rows".into());
+        return Err("一度に扱える手動字幕行が多すぎます。 / Too many raw subtitle rows.".into());
     }
     Ok(rows)
 }
@@ -351,7 +363,32 @@ impl Render for ManualForm {
             || (self.store.frozen()
                 || self.store.retired(self.generation)
                 || self.store.raw_retired(&self.binding.id(), self.lease));
-        let mut content=column().p_4().border_1().border_color(theme.border).child(format!("{} · {} — {} · source revision {}",self.binding.target,policy::timestamp(self.binding.start),policy::timestamp(self.binding.end),self.binding.version)).child(localized(cx, "手動編集は字幕区間として保存され、AI応答や単語時刻にはなりません。未確定の費用予約も変更しません。 / Manual edits remain local subtitle ranges; they do not become provider evidence or settle unknown costs."));
+        let target_label = if let Some(ordinal) = self.binding.target.strip_prefix("range:") {
+            locale_format!(
+                cx,
+                "区間 {}",
+                "Range {}",
+                ordinal.parse::<u32>().map(|n| n + 1).unwrap_or(1)
+            )
+        } else {
+            localized(cx, "境界 / Boundary")
+        };
+        let mut content = column()
+            .p_4()
+            .border_1()
+            .border_color(theme.border)
+            .child(locale_format!(
+                cx,
+                "{target_label} · {} — {} · 版 {}",
+                "{target_label} · {} — {} · revision {}",
+                policy::timestamp(self.binding.start),
+                policy::timestamp(self.binding.end),
+                self.binding.version
+            ))
+            .child(localized(
+                cx,
+                "手動編集は字幕区間として保存され、AI応答や単語時刻にはなりません。未確定の費用予約も変更しません。 / Manual edits remain local subtitle ranges; they do not become provider evidence or settle unknown costs.",
+            ));
         for (index, inputs) in self.inputs.iter().enumerate() {
             content = content.child(
                 column()
@@ -409,16 +446,9 @@ impl Render for ManualForm {
                     ),
             );
         }
-        let silence_labels = [
-            localized(cx, "✓ 発話なしを明示確認 / No speech confirmed"),
-            localized(
-                cx,
-                "□ 原音を確認し、この区間は発話なし / Confirm no speech in this range",
-            ),
-        ];
-        let silence_label = &silence_labels[usize::from(!self.silence)];
         content = content.child(
             row()
+                .flex_wrap()
                 .child(
                     Button::new("add-manual-row")
                         .label(localized(cx, "字幕行を追加 / Add subtitle"))
@@ -437,15 +467,15 @@ impl Render for ManualForm {
                         })),
                 )
                 .child(
-                    Button::new("confirm-no-speech")
-                        .accessibility_label(silence_label.clone())
-                        .child(state_label(
-                            silence_label.clone(),
-                            &[&silence_labels[0], &silence_labels[1]],
-                        ))
+                    Checkbox::new("confirm-no-speech")
+                        .checked(self.silence)
                         .disabled(disabled || !self.inputs.is_empty())
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.silence = !this.silence;
+                        .label(localized(
+                            cx,
+                            "原音を確認し、この区間は発話なし / Confirm no speech in this range",
+                        ))
+                        .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                            this.silence = *checked;
                             this.persist(cx);
                             cx.notify();
                         })),
@@ -453,6 +483,7 @@ impl Render for ManualForm {
         );
         content = content.child(
             Button::new("save-manual-range")
+                .self_start()
                 .primary()
                 .label(localized(cx, "手動修正を保存 / Save manual correction"))
                 .disabled(disabled)
@@ -464,19 +495,14 @@ impl Render for ManualForm {
                 row()
                     .child(locale_format!(
                         cx,
-                        "保存した別の入力 · {} · {} · {}",
-                        "Other saved input · {} · {} · {}",
+                        "保存した別の入力 · {} · {}",
+                        "Other saved input · {} · {}",
                         draft.updated_at,
                         if draft.stale {
-                            "detached"
+                            localized(cx, "分離された入力 / Detached input")
                         } else {
-                            "previous review"
-                        },
-                        draft
-                            .fields
-                            .get("draftDigest")
-                            .map(String::as_str)
-                            .unwrap_or("unknown")
+                            localized(cx, "以前のレビュー / Previous review")
+                        }
                     ))
                     .child(
                         Button::new(("recover-manual-input", index))
@@ -492,16 +518,26 @@ impl Render for ManualForm {
                                         this.silence = false;
                                         this.force = true;
                                         this.persist(cx);
+                                        this.notice = Some(localized(
+                                            cx,
+                                            "保存されていた入力をコピーしました。 / Copied the saved raw input.",
+                                        ));
                                         cx.notify();
                                     }
-                                    Err(error) => this.error = Some(error),
+                                    Err(error) => {
+                                        this.notice = None;
+                                        this.error = Some(localized(cx, error));
+                                    }
                                 }
                             })),
                     ),
             );
         }
+        if let Some(notice) = &self.notice {
+            content = content.child(Alert::info("manual-notice", notice.clone()).small());
+        }
         if let Some(error) = self.error.clone().or_else(|| self.store.error()) {
-            content = content.child(error);
+            content = content.child(Alert::error("manual-error", localized(cx, error)).small());
         }
         content
     }

@@ -50,6 +50,7 @@ pub(crate) struct Button {
     radius: Pixels,
     surface: Option<[Hsla; 3]>,
     motion_id: Option<ElementId>,
+    scale_surface: bool,
 }
 impl Button {
     pub fn new(id: impl Into<ElementId>) -> Self {
@@ -65,6 +66,7 @@ impl Button {
             radius: px(6.),
             surface: None,
             motion_id: None,
+            scale_surface: true,
         }
     }
     pub fn label(mut self, value: impl Into<SharedString>) -> Self {
@@ -96,6 +98,7 @@ impl Button {
         self.inner = self.inner.toggled(value);
         self
     }
+    #[cfg(test)]
     pub fn role(mut self, value: impl Into<gpui_kit::base::RoleOverride>) -> Self {
         self.inner = self.inner.role(value);
         self
@@ -133,6 +136,10 @@ impl Button {
     }
     pub fn motion_identity(mut self, id: impl Into<ElementId>) -> Self {
         self.motion_id = Some(id.into());
+        self
+    }
+    pub fn flat_surface(mut self) -> Self {
+        self.scale_surface = false;
         self
     }
 }
@@ -215,21 +222,25 @@ impl RenderOnce for Button {
         } else {
             motion::CONTROL_RELEASE
         };
-        let scale = transition(
-            (motion_id.clone(), "surface-scale"),
-            if inert {
-                1.
-            } else if pressed {
-                0.94
-            } else if hovered {
-                1.025
-            } else {
-                1.
-            },
-            motion::enter(duration),
-            window,
-            cx,
-        );
+        let scale = if self.scale_surface {
+            transition(
+                (motion_id.clone(), "surface-scale"),
+                if inert {
+                    1.
+                } else if pressed {
+                    0.97
+                } else if hovered {
+                    1.01
+                } else {
+                    1.
+                },
+                motion::enter(duration),
+                window,
+                cx,
+            )
+        } else {
+            1.
+        };
         let theme = cx.theme().clone();
         let style = self.inner.style().clone();
         let explicit_background = style.background.as_ref().and_then(Fill::color);
@@ -397,6 +408,7 @@ impl RenderOnce for Button {
             child,
             observer,
             scale,
+            scale_surface: self.scale_surface,
             background: background.opacity(style.opacity.unwrap_or(1.)),
             border: border_color.opacity(style.opacity.unwrap_or(1.)),
             radius: self.radius,
@@ -413,6 +425,7 @@ struct Surface {
     child: AnyElement,
     observer: Option<AnyElement>,
     scale: f32,
+    scale_surface: bool,
     background: Background,
     border: Hsla,
     radius: Pixels,
@@ -488,14 +501,16 @@ impl Element for Surface {
         if let Some(observer) = &mut self.observer {
             observer.paint(window, cx);
         }
-        let size = size(
-            bounds.size.width * self.scale,
-            bounds.size.height * self.scale,
-        );
-        let decoration = Bounds::new(
-            bounds.center() - point(size.width * 0.5, size.height * 0.5),
-            size,
-        );
+        let decoration = if self.scale_surface {
+            let dx = (bounds.size.width * (self.scale - 1.)).clamp(px(-4.), px(2.));
+            let dy = (bounds.size.height * (self.scale - 1.)).clamp(px(-2.), px(1.));
+            Bounds::new(
+                bounds.origin - point(dx * 0.5, dy * 0.5),
+                size(bounds.size.width + dx, bounds.size.height + dy),
+            )
+        } else {
+            bounds
+        };
         let rem_size = window.rem_size();
         let edge = |value: Option<AbsoluteLength>| match value {
             Some(value) => value.to_pixels(rem_size),
@@ -542,15 +557,28 @@ pub(crate) fn progress(
 /// intrinsic layout or scroll extent. Current semantics remain independently
 /// controlled by the caller, even while the visual mask is still empty.
 pub(crate) fn reveal_vertical(child: impl IntoElement, progress: f32) -> impl IntoElement {
+    reveal_vertical_edge(child, progress, false)
+}
+
+/// Reveal opaque content from either the top (`from_bottom = false`) or bottom
+/// (`from_bottom = true`) edge using a crisp content mask instead of GPUI's
+/// non-composited per-descendant opacity.
+pub(crate) fn reveal_vertical_edge(
+    child: impl IntoElement,
+    progress: f32,
+    from_bottom: bool,
+) -> impl IntoElement {
     VerticalReveal {
         child: child.into_any_element(),
         progress: progress.clamp(0., 1.),
+        from_bottom,
     }
 }
 
 struct VerticalReveal {
     child: AnyElement,
     progress: f32,
+    from_bottom: bool,
 }
 impl IntoElement for VerticalReveal {
     type Element = Self;
@@ -597,18 +625,33 @@ impl Element for VerticalReveal {
         window: &mut Window,
         cx: &mut App,
     ) {
+        if self.progress >= 1. {
+            self.child.paint(window, cx);
+            return;
+        }
         // A long answer can be thousands of pixels tall. Expand over the
         // visible viewport, including after scrolling, rather than that full
         // intrinsic height; otherwise it would appear almost immediately.
         let visible = bounds.intersect(&window.content_mask().bounds);
-        let mask = ContentMask {
-            bounds: Bounds::from_corners(
+        let mask_bounds = if self.from_bottom {
+            Bounds::from_corners(
+                point(
+                    visible.left(),
+                    visible.bottom() - visible.size.height * self.progress,
+                ),
+                visible.bottom_right(),
+            )
+        } else {
+            Bounds::from_corners(
                 visible.origin,
                 point(
                     visible.right(),
                     visible.top() + visible.size.height * self.progress,
                 ),
-            ),
+            )
+        };
+        let mask = ContentMask {
+            bounds: mask_bounds,
         };
         window.with_content_mask(Some(mask), |window| self.child.paint(window, cx));
     }
@@ -616,21 +659,24 @@ impl Element for VerticalReveal {
 
 /// Opaque complementary masks share exactly one edge: outgoing text never
 /// crossfades over incoming text, and there is no empty middle frame.
-pub(crate) fn wipe(
+pub(crate) fn wipe_direction(
     current: AnyElement,
     outgoing: Option<AnyElement>,
     progress: f32,
+    reverse: bool,
 ) -> impl IntoElement {
     Wipe {
         current: super::motion::interactive(current, true).into_any_element(),
         outgoing: outgoing.map(|child| super::motion::interactive(child, false).into_any_element()),
         progress,
+        reverse,
     }
 }
 struct Wipe {
     current: AnyElement,
     outgoing: Option<AnyElement>,
     progress: f32,
+    reverse: bool,
 }
 impl IntoElement for Wipe {
     type Element = Self;
@@ -698,16 +744,30 @@ impl Element for Wipe {
         window: &mut Window,
         cx: &mut App,
     ) {
-        let edge = bounds.left() + bounds.size.width * self.progress;
-        if let Some(outgoing) = &mut self.outgoing {
+        if self.reverse {
+            let edge = bounds.right() - bounds.size.width * self.progress;
+            if let Some(outgoing) = &mut self.outgoing {
+                let mask = ContentMask {
+                    bounds: Bounds::from_corners(bounds.origin, point(edge, bounds.bottom())),
+                };
+                window.with_content_mask(Some(mask), |window| outgoing.paint(window, cx));
+            }
             let mask = ContentMask {
                 bounds: Bounds::from_corners(point(edge, bounds.top()), bounds.bottom_right()),
             };
-            window.with_content_mask(Some(mask), |window| outgoing.paint(window, cx));
+            window.with_content_mask(Some(mask), |window| self.current.paint(window, cx));
+        } else {
+            let edge = bounds.left() + bounds.size.width * self.progress;
+            if let Some(outgoing) = &mut self.outgoing {
+                let mask = ContentMask {
+                    bounds: Bounds::from_corners(point(edge, bounds.top()), bounds.bottom_right()),
+                };
+                window.with_content_mask(Some(mask), |window| outgoing.paint(window, cx));
+            }
+            let mask = ContentMask {
+                bounds: Bounds::from_corners(bounds.origin, point(edge, bounds.bottom())),
+            };
+            window.with_content_mask(Some(mask), |window| self.current.paint(window, cx));
         }
-        let mask = ContentMask {
-            bounds: Bounds::from_corners(bounds.origin, point(edge, bounds.bottom())),
-        };
-        window.with_content_mask(Some(mask), |window| self.current.paint(window, cx));
     }
 }
