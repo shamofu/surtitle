@@ -311,7 +311,7 @@ fn page_shortcuts_do_not_grade_from_a_focused_button_but_work_on_review_surface(
         window.press("space", app);
         assert_eq!(window.find("review-meaning").focused(), Some(true));
         assert_eq!(window.find("review").checked(), Some(true));
-        assert_eq!(window.find("review").label(), Some("Review — Current page"));
+        assert_eq!(window.find("review").label(), Some("Review (Current page)"));
         assert_eq!(window.find("cards").checked(), Some(false));
         for _ in 0..32 {
             if window.find("good").focused() == Some(true) {

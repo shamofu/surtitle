@@ -10,7 +10,6 @@ mod keyboard;
 mod language_ux;
 mod layout_stability;
 mod library_playback;
-mod list_motion;
 mod motion;
 #[cfg(windows)]
 mod native_aperture;
@@ -283,7 +282,11 @@ impl Harness {
     }
 
     fn activity_window(&self, cx: &TestAppContext) -> AnyWindowHandle {
-        cx.read(|app| self.view.read(app).activity_dialog.unwrap())
+        assert!(
+            cx.read(|app| self.view.read(app).activity_open),
+            "expected Activity drawer to be open"
+        );
+        self.window
     }
 
     fn drain_callbacks(&self, cx: &mut TestAppContext) {

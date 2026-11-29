@@ -760,8 +760,8 @@ pub(super) fn section(
 ) -> gpui_kit::Div {
     super::render::settings_card(cx).child(
         div()
-            .text_size(px(20.))
-            .font_weight(gpui_kit::FontWeight::MEDIUM)
+            .text_size(px(TEXT_HEADING))
+            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
             .child(heading.into()),
     )
 }

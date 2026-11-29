@@ -11,17 +11,28 @@ use gpui_kit::component::{
 };
 use gpui_kit::{
     App, Context, Div, ElementId, FocusHandle, FontFallbacks, FontWeight, Global,
-    InteractiveElement, IntoElement, KeyDownEvent, Keystroke, ParentElement, Pixels, Refineable,
-    Render, RenderOnce, SharedString, Stateful, StatefulInteractiveElement, StyleRefinement,
-    Styled, Window, div, font, prelude::FluentBuilder as _, px, relative,
+    InteractiveElement, IntoElement, KeyDownEvent, Keystroke, ParentElement, Refineable, Render,
+    RenderOnce, SharedString, Stateful, StatefulInteractiveElement, StyleRefinement, Styled,
+    Window, div, font, prelude::FluentBuilder as _, px, relative,
 };
 use std::rc::Rc;
 
-// Native authority for the original application palette and typography. Theme
-// registration keeps light/dark/system switches on the same tokens, including
-// the Base projection used by selectable text, inputs and scrollbars.
+// Native authority for the application palette, typography scale, and radii.
+// Screening Room (Dark) and Script Paper (Light) keep neutral video-friendly
+// backdrops paired with one Studio Verdigris accent and distinct status hues.
 const UI_FONTS: &[&str] = &["Segoe UI Variable", "Segoe UI", "Yu Gothic UI", "Meiryo"];
 const MONO_FONTS: &[&str] = &["Cascadia Code", "Consolas"];
+
+pub(crate) const TEXT_DISPLAY: f32 = 28.;
+pub(crate) const TEXT_HEADING: f32 = 20.;
+pub(crate) const TEXT_SUBHEADING: f32 = 16.;
+pub(crate) const TEXT_BODY: f32 = 15.;
+pub(crate) const TEXT_LABEL: f32 = 14.;
+pub(crate) const TEXT_CAPTION: f32 = 13.;
+
+pub(crate) const RADIUS_SM: f32 = 6.;
+pub(crate) const RADIUS_MD: f32 = 8.;
+pub(crate) const RADIUS_LG: f32 = 12.;
 
 struct Palette {
     background: &'static str,
@@ -42,39 +53,39 @@ struct Palette {
 }
 
 const DARK: Palette = Palette {
-    background: "#181d26",
-    surface: "#222b37",
-    raised: "#2c3747",
-    hover: "#344258",
-    border: "#405064",
-    text: "#edf2f7",
-    muted: "#b1bdcd",
-    faint: "#a5b3c6",
-    accent: "#91b4ff",
-    accent_text: "#162a4e",
-    accent_soft: "#293d60",
-    warning: "#f1c584",
-    warning_soft: "#4d4233",
-    danger: "#ffb1ad",
-    danger_soft: "#523b42",
+    background: "#101216",
+    surface: "#171a21",
+    raised: "#20252f",
+    hover: "#282f3c",
+    border: "#303846",
+    text: "#f2f4f7",
+    muted: "#a2aab8",
+    faint: "#8f98a8",
+    accent: "#46d1be",
+    accent_text: "#0b1a18",
+    accent_soft: "#162d2b",
+    warning: "#f0b45a",
+    warning_soft: "#342716",
+    danger: "#f48a82",
+    danger_soft: "#381e20",
 };
 
 const LIGHT: Palette = Palette {
-    background: "#f4f6fa",
+    background: "#f4f5f7",
     surface: "#ffffff",
-    raised: "#eaf0f8",
-    hover: "#e0e9f5",
-    border: "#ced7e3",
-    text: "#1d293b",
-    muted: "#52637a",
-    faint: "#586a83",
-    accent: "#315fbd",
+    raised: "#eaedf1",
+    hover: "#e0e5ec",
+    border: "#ced5df",
+    text: "#141820",
+    muted: "#505969",
+    faint: "#5c6678",
+    accent: "#0e6b63",
     accent_text: "#ffffff",
-    accent_soft: "#e7efff",
-    warning: "#8a5a16",
-    warning_soft: "#fcf0d9",
-    danger: "#b14343",
-    danger_soft: "#fbe8e8",
+    accent_soft: "#e2f4f1",
+    warning: "#8f4f08",
+    warning_soft: "#fdf1dc",
+    danger: "#b4232c",
+    danger_soft: "#fdecec",
 };
 
 fn theme_config(mode: ThemeMode, sans: &SharedString, mono: &SharedString) -> Rc<ThemeConfig> {
@@ -220,13 +231,68 @@ pub(crate) fn row() -> gpui_kit::Div {
 }
 pub(crate) fn title(text: impl Into<gpui_kit::SharedString>) -> gpui_kit::Div {
     div()
-        .text_size(px(28.))
+        .text_size(px(TEXT_DISPLAY))
+        .font_weight(FontWeight::SEMIBOLD)
+        .line_height(relative(1.35))
+        .child(text.into())
+}
+
+pub(crate) fn section_title(text: impl Into<gpui_kit::SharedString>) -> gpui_kit::Div {
+    div()
+        .text_size(px(TEXT_SUBHEADING))
         .font_weight(FontWeight::SEMIBOLD)
         .line_height(relative(1.4))
         .child(text.into())
 }
-pub(crate) fn muted(text: impl Into<gpui_kit::SharedString>) -> gpui_kit::Div {
-    div().text_size(px(13.)).opacity(0.75).child(text.into())
+
+pub(crate) fn dialog_title(text: impl Into<gpui_kit::SharedString>) -> gpui_kit::Div {
+    div()
+        .text_size(px(TEXT_HEADING))
+        .font_weight(FontWeight::SEMIBOLD)
+        .line_height(relative(1.35))
+        .child(text.into())
+}
+
+/// Secondary text rendered with the theme's WCAG AA-verified `muted_foreground`
+/// token instead of opacity fading.
+#[derive(gpui_kit::IntoElement)]
+pub(crate) struct MutedText {
+    text: SharedString,
+    style: StyleRefinement,
+}
+
+impl Styled for MutedText {
+    fn style(&mut self) -> &mut StyleRefinement {
+        &mut self.style
+    }
+}
+
+impl RenderOnce for MutedText {
+    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+        let mut el = div()
+            .text_size(px(TEXT_CAPTION))
+            .line_height(relative(1.5))
+            .text_color(cx.theme().muted_foreground)
+            .child(self.text);
+        el.style().refine(&self.style);
+        el
+    }
+}
+
+pub(crate) fn muted(text: impl Into<gpui_kit::SharedString>) -> MutedText {
+    MutedText {
+        text: text.into(),
+        style: StyleRefinement::default(),
+    }
+}
+
+pub(crate) fn inline_count(text: impl Into<SharedString>, cx: &App) -> Div {
+    div()
+        .text_size(px(TEXT_CAPTION))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(cx.theme().muted_foreground)
+        .font_features(tabular_numbers())
+        .child(text.into())
 }
 
 /// Reserve the widest localized state without changing a control's hit target.
@@ -296,6 +362,20 @@ pub(crate) fn tabular_numbers() -> gpui_kit::FontFeatures {
     gpui_kit::FontFeatures(std::sync::Arc::new(vec![("tnum".into(), 1)]))
 }
 
+/// Prefer the same top row after filtering; when it was removed, retain its
+/// nearest surviving successor (then predecessor) instead of an unrelated index.
+pub(crate) fn retained_anchor(
+    previous: &[String],
+    index: usize,
+    current: &[String],
+) -> Option<usize> {
+    previous
+        .iter()
+        .skip(index)
+        .chain(previous.iter().take(index).rev())
+        .find_map(|id| current.iter().position(|current| current == id))
+}
+
 pub(crate) fn language_name(code: &str, ja: bool) -> String {
     match (code, ja) {
         ("en", true) => "英語",
@@ -328,22 +408,22 @@ pub(crate) fn brand() -> impl IntoElement {
     gpui_kit::img(image.clone()).size(px(28.))
 }
 
-/// The original interface distinguishes ordinary actions from quiet utility
-/// controls. Keep Kit's focus/disabled/accessibility behavior on both.
+/// Distinguish ordinary actions from quiet utility controls while keeping
+/// Kit's focus, disabled, and accessibility behavior on both.
 pub(crate) fn button(id: impl Into<ElementId>) -> Button {
     Button::new(id)
-        .h(px(40.))
-        .px(px(16.))
-        .rounded(px(8.))
-        .text_size(px(14.))
+        .h(px(38.))
+        .px(px(14.))
+        .rounded(px(RADIUS_MD))
+        .text_size(px(TEXT_LABEL))
 }
 
 pub(crate) fn compact_button(id: impl Into<ElementId>) -> Button {
     Button::new(id)
-        .h(px(36.))
-        .px(px(12.))
-        .rounded(px(6.))
-        .text_size(px(13.))
+        .h(px(32.))
+        .px(px(10.))
+        .rounded(px(RADIUS_SM))
+        .text_size(px(TEXT_CAPTION))
 }
 
 pub(crate) fn icon_button(
@@ -354,9 +434,10 @@ pub(crate) fn icon_button(
     let label = label.into();
     button(id)
         .ghost()
-        .w(px(40.))
+        .w(px(36.))
+        .h(px(36.))
         .p_0()
-        .rounded(px(6.))
+        .rounded(px(RADIUS_SM))
         .icon(Icon::new(icon).size(px(18.)))
         .accessibility_label(label.clone())
         .tooltip(label)
@@ -390,9 +471,7 @@ pub(crate) struct SegmentedControl {
     options: Vec<SegmentedOption>,
     selected_index: Option<usize>,
     disabled: bool,
-    fill: bool,
     size: Size,
-    text_size: Pixels,
     accessibility_label: Option<SharedString>,
     on_select: Option<SegmentedSelectHandler>,
 }
@@ -405,9 +484,7 @@ impl SegmentedControl {
             options: Vec::new(),
             selected_index: None,
             disabled: false,
-            fill: false,
             size: Size::Large,
-            text_size: px(13.),
             accessibility_label: None,
             on_select: None,
         }
@@ -425,12 +502,6 @@ impl SegmentedControl {
 
     pub(crate) fn disabled(mut self, disabled: bool) -> Self {
         self.disabled = disabled;
-        self
-    }
-
-    pub(crate) fn fill(mut self) -> Self {
-        self.fill = true;
-        self.text_size = px(14.);
         self
     }
 
@@ -482,14 +553,11 @@ impl RenderOnce for SegmentedControl {
             .filter(|&ix| enabled.get(ix).copied().unwrap_or(false))
             .or_else(|| enabled.iter().position(|&ok| ok));
         let ring = cx.theme().ring;
-        let fill = self.fill;
-        let text_size = self.text_size;
         let on_select = self.on_select.clone();
         let bar_enabled = enabled.clone();
         let mut bar = TabBar::new((self.id.clone(), "bar"))
             .segmented()
             .with_size(self.size)
-            .when(fill, |bar| bar.w_full())
             .when_some(self.selected_index, |bar, ix| bar.selected_index(ix));
         if let Some(callback) = on_select.clone() {
             bar = bar.on_click(move |ix, window, cx| {
@@ -507,8 +575,7 @@ impl RenderOnce for SegmentedControl {
             let tab = Tab::new()
                 .aria_label(opt.label.clone())
                 .disabled(opt_disabled)
-                .text_size(text_size)
-                .when(fill, |tab| tab.flex_grow(1.).w_full())
+                .text_size(px(TEXT_CAPTION))
                 .when(!opt_disabled, |tab| {
                     tab.track_focus(&handle.tab_stop(roving_ix == Some(ix)))
                         .focus_visible(move |style| style.border_1().border_color(ring))
@@ -547,7 +614,6 @@ impl RenderOnce for SegmentedControl {
             .id(self.id)
             .test_support()
             .when_some(self.accessibility_label, |el, label| el.aria_label(label))
-            .when(fill, |el| el.w_full())
             .child(bar);
         root.style().refine(&self.style);
         root
@@ -585,10 +651,6 @@ pub(crate) fn status_tag(label: impl Into<SharedString>, tone: StatusTone, cx: &
         ),
     };
     tag.small().child(label.into())
-}
-
-pub(crate) fn count_tag(label: impl Into<SharedString>, cx: &App) -> Tag {
-    status_tag(label, StatusTone::Neutral, cx).font_features(tabular_numbers())
 }
 
 pub(crate) fn job_status_tone(status: &str) -> StatusTone {
@@ -631,6 +693,55 @@ pub fn system_reduced_motion() -> Option<bool> {
 #[cfg(test)]
 mod kbd_tests {
     use super::*;
+
+    fn relative_luminance(hex: &str) -> f64 {
+        let hex = hex.trim_start_matches('#');
+        let channel = |range| {
+            let value = u8::from_str_radix(&hex[range], 16).expect("valid hex color") as f64 / 255.;
+            if value <= 0.03928 {
+                value / 12.92
+            } else {
+                ((value + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * channel(0..2) + 0.7152 * channel(2..4) + 0.0722 * channel(4..6)
+    }
+
+    fn contrast_ratio(a: &str, b: &str) -> f64 {
+        let la = relative_luminance(a);
+        let lb = relative_luminance(b);
+        (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+    }
+
+    #[test]
+    fn dark_and_light_palettes_meet_wcag_aa_contrast() {
+        for (name, palette) in [("dark", &DARK), ("light", &LIGHT)] {
+            for (fg_name, fg) in [
+                ("text", palette.text),
+                ("muted", palette.muted),
+                ("faint", palette.faint),
+                ("accent", palette.accent),
+                ("warning", palette.warning),
+                ("danger", palette.danger),
+            ] {
+                for (bg_name, bg) in [
+                    ("background", palette.background),
+                    ("surface", palette.surface),
+                    ("raised", palette.raised),
+                ] {
+                    let ratio = contrast_ratio(fg, bg);
+                    assert!(
+                        ratio >= 4.5,
+                        "{name} palette contrast {fg_name}({fg}) on {bg_name}({bg}) = {ratio:.2} < 4.5"
+                    );
+                }
+            }
+            assert!(contrast_ratio(palette.accent_text, palette.accent) >= 4.5);
+            assert!(contrast_ratio(palette.accent, palette.accent_soft) >= 4.5);
+            assert!(contrast_ratio(palette.warning, palette.warning_soft) >= 4.5);
+            assert!(contrast_ratio(palette.danger, palette.danger_soft) >= 4.5);
+        }
+    }
 
     #[test]
     fn static_shortcut_keystrokes_parse_cleanly() {

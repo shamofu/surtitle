@@ -435,7 +435,7 @@ impl Render for DraftStudyDialog {
             .gap_2()
             .border_b_1()
             .border_color(theme.border)
-            .child(div().text_size(px(24.)).child(localized(
+            .child(div().text_size(px(crate::ui::style::TEXT_HEADING)).font_weight(gpui_kit::FontWeight::SEMIBOLD).child(localized(
                 cx,
                 "下書きの一部から学ぶ / Study a received excerpt",
             )))
@@ -476,7 +476,6 @@ impl Render for DraftStudyDialog {
                 let result_label = super::result_state_label(&job.result_state, cx);
                 content = content.child(
                     Button::new(("draft-study-job", index))
-                        .flat_surface()
                         .label(format!(
                             "{} · {status_label} · {:.0}% · {result_label}",
                             job.created_at,
@@ -580,7 +579,6 @@ impl Render for DraftStudyDialog {
                 let source_label = super::range_source_label(chunk.source, cx);
                 content = content.child(
                     Button::new(("bookmark-source-block", ordinal as usize))
-                        .flat_surface()
                         .label(locale_format!(
                             cx,
                             "区間 {} の保存本文 {}–{} · {source_label}",
@@ -1607,7 +1605,8 @@ impl Render for SelectionEditor {
             .border_color(theme.border)
             .child(
                 div()
-                    .text_size(px(22.))
+                    .text_size(px(crate::ui::style::TEXT_HEADING))
+                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                     .child(localized(cx, "この表現を確認 / Check this excerpt")),
             )
             .child(locale_format!(
@@ -1658,10 +1657,15 @@ impl Render for SelectionEditor {
                     ),
             );
         }
-        content = content.child(div().text_size(px(19.)).child(localized(
-            cx,
-            "フレーズ・意味・音声を保存 / Phrase, meaning and audio",
-        )));
+        content = content.child(
+            div()
+                .text_size(px(crate::ui::style::TEXT_SUBHEADING))
+                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                .child(localized(
+                    cx,
+                    "フレーズ・意味・音声を保存 / Phrase, meaning and audio",
+                )),
+        );
         let ready = self
             .card_key
             .as_ref()

@@ -228,7 +228,7 @@ impl Render for ImportDialog {
                     .on_click(cx.listener(|this,_,_,cx|{this.workspace.update(cx,|workspace,cx|workspace.pick(false,cx));})))
                 .child(button("import-clear").label(t("一覧をクリア","Clear list")).accessibility_id("import-clear").disabled(disabled||busy)
                     .on_click(cx.listener(|this,_,_,cx|{this.workspace.update(cx,|workspace,cx|workspace.clear(cx));}))))
-            .child(muted(t("MP4 · MKV · WEBM · MOV · AVI · MP3 · WAV · FLAC — ファイルをここへドロップできます。","MP4 · MKV · WEBM · MOV · AVI · MP3 · WAV · FLAC — Drop files anywhere in this dialog.")))
+            .child(muted(t("MP4 · MKV · WEBM · MOV · AVI · MP3 · WAV · FLAC（ファイルをここへドロップできます）","MP4 · MKV · WEBM · MOV · AVI · MP3 · WAV · FLAC. Drop files anywhere in this dialog.")))
             .child(column().id("import-rows").flex_1().min_h(px(0.)).overflow_y_scroll().gap_2()
                 .when(view.rows.is_empty(),|body|body.child(muted(t("追加するローカルファイルを選択してください。","Choose local files to add."))))
                 .children(view.rows.iter().map(|item|{

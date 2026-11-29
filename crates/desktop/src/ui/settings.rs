@@ -190,12 +190,6 @@ impl SettingsView {
     fn change_one(&mut self, key: &str, value: &str, cx: &mut Context<Self>) {
         self.change(EditFields::from([(key.into(), value.into())]), cx);
     }
-    pub fn set_locale(&mut self, locale: &str, _: &mut Window, cx: &mut Context<Self>) {
-        if ["ja", "en"].contains(&locale) {
-            self.change_one("locale", locale, cx);
-            self.blur(cx);
-        }
-    }
     pub fn toggle_theme(&mut self, _: &mut Window, cx: &mut Context<Self>) {
         let dark = match self.fields(cx).get("theme").map(String::as_str) {
             Some("dark") => true,
@@ -565,7 +559,6 @@ impl SettingsView {
         let key = name.to_owned();
         let owner = cx.entity().downgrade();
         let menu = button(gpui_kit::SharedString::from(format!("setting-{name}")))
-            .flat_surface()
             .label(selected)
             .icon(IconName::ChevronDown)
             .accessibility_id(format!("setting-{name}"))

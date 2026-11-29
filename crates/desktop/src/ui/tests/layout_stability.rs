@@ -42,13 +42,7 @@ fn background_activity_keeps_header_controls_in_place(cx: &mut TestAppContext) {
                 == locale
         });
         cx.simulate_window_resize(harness.window, size(px(width), px(1000.)));
-        let ids = [
-            "activity",
-            "locale-toggle",
-            "theme-toggle",
-            "library",
-            "review",
-        ];
+        let ids = ["activity", "theme-toggle", "library", "review"];
         let before = geometry(&harness, cx, &ids);
         let registry = harness.state.test_operations();
         let operation = registry
@@ -361,13 +355,7 @@ fn discard_confirmation_preserves_its_target_and_announces_the_current_action(
 #[gpui_kit::test]
 fn attention_indicator_and_error_dismiss_keep_header_controls_in_place(cx: &mut TestAppContext) {
     let harness = Harness::open(cx);
-    let ids = [
-        "activity",
-        "locale-toggle",
-        "theme-toggle",
-        "library",
-        "review",
-    ];
+    let ids = ["activity", "theme-toggle", "library", "review"];
     let before = geometry(&harness, cx, &ids);
     harness.update(cx, |root, _, cx| {
         root.session.update(cx, |session, cx| {

@@ -85,16 +85,17 @@ fn playback_settings_escape_preserves_menu_priority_and_closes_the_owned_dialog(
             window.click("playback-settings", app)
         })
         .unwrap();
-        harness.wait(cx, "owned playback settings dialog", |_, app| {
-            app.windows().len() == 2
+        harness.wait_window(cx, harness.window, "playback settings popover", |window| {
+            window
+                .try_find("caption-gap-mode")
+                .is_some_and(|node| node.visible())
         });
-        let dialog = cx.read(|app| {
-            app.windows()
-                .into_iter()
-                .find(|window| *window != harness.window)
-                .unwrap()
-        });
-        cx.update_window(dialog, |_, window, app| {
+        assert_eq!(
+            cx.read(|app| app.windows().len()),
+            1,
+            "playback settings opens as an in-window popover"
+        );
+        cx.update_window(harness.window, |_, window, app| {
             window.render_frame(app);
             assert!(window.find("caption-gap-mode").visible());
             if nested_menu {
@@ -110,26 +111,30 @@ fn playback_settings_escape_preserves_menu_priority_and_closes_the_owned_dialog(
         .unwrap();
         if nested_menu {
             cx.run_until_parked();
-            assert_eq!(
-                cx.read(|app| app.windows().len()),
-                2,
-                "first Escape dismisses only the menu"
-            );
-            cx.update_window(dialog, |_, window, app| {
+            cx.update_window(harness.window, |_, window, app| {
                 window.render_frame(app);
                 assert!(
                     window
                         .find_all_by_role(gpui_kit::accesskit::Role::Menu)
                         .is_empty()
                 );
+                assert!(
+                    window
+                        .try_find("caption-gap-mode")
+                        .is_some_and(|node| node.visible()),
+                    "first Escape dismisses only the nested menu"
+                );
             })
             .unwrap();
         }
-        cx.update_window(dialog, |_, window, app| window.press("escape", app))
+        cx.update_window(harness.window, |_, window, app| window.press("escape", app))
             .unwrap();
-        harness.wait(cx, "Escape closes playback settings", |_, app| {
-            app.windows().len() == 1
-        });
+        harness.wait_window(
+            cx,
+            harness.window,
+            "Escape closes playback settings popover",
+            |window| window.try_find("caption-gap-mode").is_none(),
+        );
     }
     harness.close(cx);
 }

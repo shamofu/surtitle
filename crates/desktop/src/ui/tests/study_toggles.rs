@@ -116,20 +116,16 @@ fn study_toggles_keep_state_when_disabled_and_report_actual_fullscreen(cx: &mut 
         window.click("playback-settings", app);
     })
     .unwrap();
-    harness.wait(cx, "playback settings", |_, app| app.windows().len() == 2);
-    let dialog = cx.read(|app| {
-        app.windows()
-            .into_iter()
-            .find(|window| *window != harness.window)
-            .unwrap()
+    harness.wait_window(cx, harness.window, "playback settings popover", |window| {
+        window.try_find("sentence-pause").is_some()
     });
-    cx.update_window(dialog, |_, window, app| {
+    cx.update_window(harness.window, |_, window, app| {
         window.render_frame(app);
         assert_eq!(window.find("sentence-pause").disabled(), Some(true));
         assert_toggle(window.find("sentence-pause"), Role::Switch, false);
         window.click("sentence-pause", app);
         assert_toggle(window.find("sentence-pause"), Role::Switch, false);
-        window.remove_window();
+        window.click("close-playback-settings", app);
     })
     .unwrap();
     harness.close(cx);
@@ -157,15 +153,11 @@ fn study_toggles_report_pause_loop_and_rate_after_applied_playback_actions(
         window.click("playback-settings", app)
     })
     .unwrap();
-    harness.wait(cx, "playback settings", |_, app| app.windows().len() == 2);
-    let dialog = cx.read(|app| {
-        app.windows()
-            .into_iter()
-            .find(|window| *window != harness.window)
-            .unwrap()
+    harness.wait_window(cx, harness.window, "playback settings popover", |window| {
+        window.try_find("sentence-pause").is_some()
     });
     for checked in [true, false] {
-        cx.update_window(dialog, |_, window, app| {
+        cx.update_window(harness.window, |_, window, app| {
             window.render_frame(app);
             assert_toggle(window.find("sentence-pause"), Role::Switch, !checked);
             assert_ne!(window.find("sentence-pause").disabled(), Some(true));
@@ -180,12 +172,14 @@ fn study_toggles_report_pause_loop_and_rate_after_applied_playback_actions(
         harness.host.emit(DesktopEvent::PlayerState(
             harness.state.player_state().unwrap(),
         ));
-        harness.wait_window(cx, dialog, "applied sentence pause", |window| {
+        harness.wait_window(cx, harness.window, "applied sentence pause", |window| {
             window.find("sentence-pause").checked() == Some(checked)
         });
     }
-    cx.update_window(dialog, |_, window, _| window.remove_window())
-        .unwrap();
+    cx.update_window(harness.window, |_, window, app| {
+        window.click("close-playback-settings", app)
+    })
+    .unwrap();
     for checked in [true, false] {
         cx.update_window(harness.window, |_, window, app| {
             window.render_frame(app);

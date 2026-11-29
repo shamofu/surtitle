@@ -8,18 +8,9 @@ pub(super) fn assert_unavailable_playback_settings(harness: &Harness, cx: &mut T
         window.click("playback-settings", app);
     })
     .unwrap();
-    harness.wait(cx, "owned playback-settings dialog", |_, app| {
-        app.windows().len() == 2
-    });
-    let dialog = cx.read(|app| {
-        app.windows()
-            .into_iter()
-            .find(|window| *window != harness.window)
-            .unwrap()
-    });
     harness.wait_window(
         cx,
-        dialog,
+        harness.window,
         "disabled sentence pause for unavailable media",
         |window| {
             window
@@ -27,12 +18,17 @@ pub(super) fn assert_unavailable_playback_settings(harness: &Harness, cx: &mut T
                 .is_some_and(|button| button.disabled() == Some(true))
         },
     );
-    cx.update_window(dialog, |_, window, app| {
+    assert_eq!(
+        cx.read(|app| app.windows().len()),
+        1,
+        "playback settings opens as an in-window popover"
+    );
+    cx.update_window(harness.window, |_, window, app| {
         window.click("close-playback-settings", app)
     })
     .unwrap();
-    harness.wait(cx, "playback settings closed", |_, app| {
-        app.windows().len() == 1
+    harness.wait_window(cx, harness.window, "playback settings closed", |window| {
+        window.try_find("sentence-pause").is_none()
     });
 }
 

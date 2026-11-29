@@ -24,6 +24,9 @@ use gpui_kit::{
 use std::collections::{BTreeMap, BTreeSet};
 use surtitle_core::StudyCard;
 
+mod form;
+pub(super) use form::CardForm;
+
 #[derive(Clone)]
 enum ReviewVisual {
     Card(Box<StudyCard>, bool),
@@ -83,7 +86,6 @@ pub(crate) struct CardsView {
     list: gpui_kit::ListState,
     list_key: String,
     list_filter: String,
-    row_motion: super::list_motion::ListMotion,
     list_ids: Vec<String>,
     _subscriptions: Vec<Subscription>,
 }
@@ -157,7 +159,6 @@ impl CardsView {
             list: gpui_kit::ListState::new(0, gpui_kit::ListAlignment::Top, px(600.)),
             list_key: String::new(),
             list_filter: String::new(),
-            row_motion: Default::default(),
             list_ids: Vec::new(),
             _subscriptions: vec![input, changes, editing],
         }
@@ -306,7 +307,7 @@ impl CardsView {
             .border_color(theme.border)
             .child(
                 div()
-                    .text_size(px(12.))
+                    .text_size(px(TEXT_CAPTION))
                     .text_color(theme.muted_foreground)
                     .child(t("意味", "Meaning")),
             )
@@ -436,20 +437,23 @@ impl CardsView {
                         this.open(edit_id.clone(), window, cx);
                     }))
             })
-            .child(muted(if ja {
-                format!("{} 回の復習", card.review_count)
-            } else {
-                format!("{} reviews", card.review_count)
-            }));
+            .child(
+                muted(if ja {
+                    format!("{} 回の復習", card.review_count)
+                } else {
+                    format!("{} reviews", card.review_count)
+                })
+                .font_features(tabular_numbers()),
+            );
         let body = column()
             .id(gpui_kit::SharedString::from(format!(
                 "review-card-{}",
                 card.id
             )))
             .flex_1()
-            .min_h(px(360.))
+            .min_h(px(340.))
             .gap_0()
-            .rounded(px(12.))
+            .rounded(px(RADIUS_LG))
             .border_1()
             .border_color(theme.border)
             .bg(theme.popover)
@@ -459,16 +463,7 @@ impl CardsView {
                     .justify_between()
                     .px_6()
                     .pt_4()
-                    .child(phrase_badge(language_name(&card.language, ja), false, cx))
-                    .child(
-                        div()
-                            .text_size(px(12.))
-                            .text_color(theme.muted_foreground)
-                            .child(t(
-                                "この表現の意味を思い出す",
-                                "Recall the meaning of this phrase",
-                            )),
-                    ),
+                    .child(muted(language_name(&card.language, ja))),
             )
             .child(prompt)
             .child(
@@ -1585,7 +1580,7 @@ impl Render for CardsView {
                                                 "easy",
                                                 t("簡単", "Easy"),
                                                 t("すぐにわかった", "Knew it instantly"),
-                                                theme.primary.opacity(0.75),
+                                                theme.foreground,
                                             ),
                                         ]
                                         .into_iter()
@@ -1599,10 +1594,10 @@ impl Render for CardsView {
                                                 format!("{} · {interval}", index + 1)
                                             };
                                             let a11y_label = if interval.is_empty() {
-                                                format!("{} {label} — {detail}", index + 1)
+                                                format!("{} {label}: {detail}", index + 1)
                                             } else {
                                                 format!(
-                                                    "{} {label} ({interval}) — {detail}",
+                                                    "{} {label} ({interval}): {detail}",
                                                     index + 1
                                                 )
                                             };
@@ -1611,7 +1606,7 @@ impl Render for CardsView {
                                                 .accessibility_id(format!("review-rate-{rating}"))
                                                 .accessibility_label(a11y_label)
                                                 .flex_1()
-                                                .h(px(if short { 80. } else { 94. }))
+                                                .h(px(if short { 78. } else { 90. }))
                                                 .border_color(cue.opacity(0.45))
                                                 .disabled(disabled)
                                                 .child(
@@ -1620,14 +1615,14 @@ impl Render for CardsView {
                                                         .items_center()
                                                         .child(
                                                             div()
-                                                                .text_size(px(12.))
+                                                                .text_size(px(TEXT_CAPTION))
                                                                 .font_features(tabular_numbers())
                                                                 .text_color(cue)
                                                                 .child(caption),
                                                         )
                                                         .child(
                                                             div()
-                                                                .text_size(px(15.))
+                                                                .text_size(px(TEXT_BODY))
                                                                 .font_weight(
                                                                     gpui_kit::FontWeight::MEDIUM,
                                                                 )
@@ -1647,7 +1642,7 @@ impl Render for CardsView {
                             body.child(
                                 row()
                                     .w_full()
-                                    .h(px(if short { 80. } else { 94. }))
+                                    .h(px(if short { 78. } else { 90. }))
                                     .items_center()
                                     .justify_center()
                                     .child(
@@ -1685,7 +1680,7 @@ impl Render for CardsView {
                         })
                         .child(
                             div()
-                                .text_size(px(12.))
+                                .text_size(px(TEXT_CAPTION))
                                 .text_color(theme.muted_foreground)
                                 .child(t(
                                     "思い出しやすさに合わせて、次の復習時刻が調整されます。",
@@ -1815,10 +1810,6 @@ impl Render for CardsView {
                 card.explanation
             ));
         }
-        self.row_motion.viewport(
-            window.viewport_size(),
-            self.list.scroll_px_offset_for_scrollbar(),
-        );
         if key != self.list_key {
             let filter = format!(
                 "{:?}:{:?}:{:?}:{query}",
@@ -1828,20 +1819,11 @@ impl Render for CardsView {
                 let anchor = self.list.logical_scroll_top();
                 let ids = cards.iter().map(|card| card.id.clone()).collect::<Vec<_>>();
                 self.list.splice(0..self.list.item_count(), cards.len());
-                if let Some(index) =
-                    super::list_motion::retained_anchor(&self.list_ids, anchor.item_ix, &ids)
-                {
+                if let Some(index) = retained_anchor(&self.list_ids, anchor.item_ix, &ids) {
                     self.list.scroll_to(gpui_kit::ListOffset {
                         item_ix: index,
                         offset_in_item: anchor.offset_in_item,
                     });
-                }
-                self.row_motion.viewport(
-                    window.viewport_size(),
-                    self.list.scroll_px_offset_for_scrollbar(),
-                );
-                if !self.list_key.is_empty() {
-                    self.row_motion.filter_changed();
                 }
                 self.list_filter = filter;
             } else {
@@ -1850,8 +1832,6 @@ impl Render for CardsView {
             self.list_key = key;
             self.list_ids = cards.iter().map(|card| card.id.clone()).collect();
         }
-        let row_motion = self.row_motion.clone();
-        self.row_motion.begin_layout();
         let view = cx.entity().downgrade();
         let model = self.session.clone();
         let filter = self.language_dropdown("card-language", &languages, ja, cx);
@@ -1873,7 +1853,7 @@ impl Render for CardsView {
                 .child(row().gap_2().child(button("cards-export").icon(IconName::ArrowDownToLine).label(t("書き出す","Export")).disabled(disabled).on_click(move|_,_,cx|export.update(cx,|s,cx|s.request_transfer(cx))))
                     .child(button("cards-review").primary().icon(IconName::BookOpen).accessibility_label(review_label.clone()).child(state_label(review_label, &[&review_capacity]).font_features(tabular_numbers())).on_click(move|_,_,cx|review.update(cx,|s,cx|s.start_review(review_language.clone(), review_media.clone(), cx))))))
             .child(row().justify_between().gap_4().flex_wrap()
-                .child(row().gap_2().child(div().text_size(px(17.)).font_weight(gpui_kit::FontWeight::SEMIBOLD).child(t("保存した表現","Saved phrases"))).child(phrase_badge(count.to_string(),false,cx)))
+                .child(row().gap_2().child(section_title(t("保存した表現","Saved phrases"))).child(inline_count(count.to_string(), cx)))
                 .child(row().gap_3().flex_wrap()
                     .when(media_options.len() > 1 || self.media_filter.is_some(), |controls| {
                         controls.child(self.media_dropdown("card-media", &media_options, ja, cx))
@@ -1920,7 +1900,7 @@ impl Render for CardsView {
                                         IconName::Layers
                                     })),
                             )
-                            .title(EmptyTitle::new().text_size(px(22.)).child(if total > 0 {
+                            .title(EmptyTitle::new().text_size(px(TEXT_HEADING)).child(if total > 0 {
                                 t("一致するフレーズはありません", "No matching phrases")
                             } else {
                                 t("保存したフレーズはまだありません", "No saved phrases yet")
@@ -1989,7 +1969,7 @@ impl Render for CardsView {
                         .w(px(40.))
                         .p_0()
                         .accessibility_id(format!("card-options-{}", card.id))
-                        .accessibility_label(format!("{} — {}", card.term, t("操作", "Actions")))
+                        .accessibility_label(format!("{}: {}", card.term, t("操作", "Actions")))
                         .disabled(disabled)
                         .dropdown_menu(move |menu, _, _| {
                             let suspend_view = actions_view.clone();
@@ -2199,12 +2179,14 @@ impl Render for CardsView {
                         });
                     if is_expanded && has_details {
                         let mut details = column()
-                            .p_5()
-                            .gap_4()
-                            .rounded(px(12.))
-                            .border_1()
-                            .border_color(cx.theme().border)
-                            .bg(cx.theme().popover);
+                            .pl_4()
+                            .pr_4()
+                            .py_3()
+                            .gap_3()
+                            .rounded(px(RADIUS_SM))
+                            .border_l_2()
+                            .border_color(cx.theme().primary)
+                            .bg(cx.theme().secondary);
                         for (label, text) in [
                             (t("翻訳", "Translation"), card.translation.as_ref()),
                             (
@@ -2214,10 +2196,10 @@ impl Render for CardsView {
                         ] {
                             if let Some(text) = text.filter(|text| !text.trim().is_empty()) {
                                 details = details.child(
-                                    column().gap_2().child(muted(label)).child(
+                                    column().gap_1().child(muted(label)).child(
                                         div()
-                                            .text_size(px(15.))
-                                            .line_height(relative(1.8))
+                                            .text_size(px(TEXT_BODY))
+                                            .line_height(relative(1.75))
                                             .whitespace_normal()
                                             .child(text.clone()),
                                     ),
@@ -2229,45 +2211,41 @@ impl Render for CardsView {
                             details_progress,
                         ));
                     }
-                    row_motion
-                        .row(
-                            card.id.clone(),
-                            article.child(
-                                row()
-                                    .justify_between()
-                                    .flex_wrap()
-                                    .mt_2()
-                                    .gap_4()
-                                    .child(
-                                        button(("card-source", index))
-                                            .ghost()
-                                            .icon(IconName::BookOpen)
-                                            .label(title)
-                                            .accessibility_id(format!("card-source-{}", card.id))
-                                            .disabled(disabled || !available)
-                                            .on_click(move |_, _, cx| {
-                                                let target = study_target.clone();
-                                                source
-                                                    .update(cx, |s, cx| s.open_study_at(target, cx))
-                                            }),
-                                    )
-                                    .child(
-                                        row()
-                                            .gap_2()
-                                            .child(muted(language_name(&card.language, ja)))
-                                            .child(phrase_badge(
-                                                if card.suspended {
-                                                    t("復習を停止中", "Reviews suspended")
-                                                } else if is_due {
-                                                    t("復習の時間", "Ready to review")
-                                                } else {
-                                                    t("次回の復習待ち", "Review scheduled")
-                                                },
-                                                is_due,
-                                                cx,
-                                            )),
-                                    ),
-                            ),
+                    article
+                        .child(
+                            row()
+                                .justify_between()
+                                .flex_wrap()
+                                .mt_2()
+                                .gap_4()
+                                .child(
+                                    button(("card-source", index))
+                                        .ghost()
+                                        .icon(IconName::BookOpen)
+                                        .label(title)
+                                        .accessibility_id(format!("card-source-{}", card.id))
+                                        .disabled(disabled || !available)
+                                        .on_click(move |_, _, cx| {
+                                            let target = study_target.clone();
+                                            source.update(cx, |s, cx| s.open_study_at(target, cx))
+                                        }),
+                                )
+                                .child(
+                                    row()
+                                        .gap_2()
+                                        .child(muted(language_name(&card.language, ja)))
+                                        .child(phrase_badge(
+                                            if card.suspended {
+                                                t("復習を停止中", "Reviews suspended")
+                                            } else if is_due {
+                                                t("復習の時間", "Ready to review")
+                                            } else {
+                                                t("次回の復習待ち", "Review scheduled")
+                                            },
+                                            is_due,
+                                            cx,
+                                        )),
+                                ),
                         )
                         .into_any_element()
                 })
@@ -2310,433 +2288,4 @@ fn phrase_badge(
         cx,
     )
     .font_features(tabular_numbers())
-}
-
-pub(super) struct CardForm {
-    card_id: String,
-    session: Entity<Session>,
-    editors: Entity<EditorRegistry>,
-    window: Option<gpui_kit::AnyWindowHandle>,
-    key: Option<EditorKey>,
-    fields: BTreeMap<&'static str, Entity<TextareaState>>,
-    delivered: BTreeMap<&'static str, String>,
-    error: Option<String>,
-    busy: bool,
-    generation: u64,
-    deleted: bool,
-    _subscriptions: Vec<Subscription>,
-}
-impl CardForm {
-    fn new(
-        card_id: String,
-        session: Entity<Session>,
-        editors: Entity<EditorRegistry>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        let result = editors.update(cx, |registry, cx| registry.ensure("card", &card_id, cx));
-        let (key, error) = match result {
-            Ok(key) => (Some(key), None),
-            Err(error) => (None, Some(error)),
-        };
-        let mut fields = BTreeMap::new();
-        let mut subscriptions = vec![];
-        for name in ["term", "meaning", "example", "translation", "explanation"] {
-            let input = cx.new(|cx| TextareaState::new(window, cx));
-            subscriptions.push(cx.subscribe(
-                &input,
-                move |this, _, event: &InputEditsEvent, cx| {
-                    if let Some((_, text)) = event.edits().last() {
-                        let raw = text.to_string();
-                        this.delivered.insert(name, raw.clone());
-                        if let Some(key) = this.key.clone() {
-                            this.editors.update(cx, |registry, cx| {
-                                registry.change(&key, [(name.to_owned(), raw)].into(), cx)
-                            });
-                        }
-                    }
-                },
-            ));
-            subscriptions.push(
-                cx.subscribe(&input, move |this, _, event: &InputEvent, cx| {
-                    let Some(key) = this.key.clone() else {
-                        return;
-                    };
-                    if let InputEvent::Blur = event {
-                        this.editors
-                            .update(cx, |registry, cx| registry.blur(&key, cx));
-                    }
-                }),
-            );
-            fields.insert(name, input);
-        }
-        subscriptions.push(cx.observe(&editors, |_, _, cx| cx.notify()));
-        let generation = session
-            .read(cx)
-            .backend
-            .generation
-            .load(std::sync::atomic::Ordering::Acquire);
-        let mut this = Self {
-            card_id,
-            session,
-            editors,
-            window: None,
-            key,
-            fields,
-            delivered: BTreeMap::new(),
-            error,
-            busy: false,
-            generation,
-            deleted: false,
-            _subscriptions: subscriptions,
-        };
-        this.sync(window, cx);
-        this
-    }
-    fn sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let generation = self
-            .session
-            .read(cx)
-            .backend
-            .generation
-            .load(std::sync::atomic::Ordering::Acquire);
-        if self.generation != generation {
-            self.generation = generation;
-            self.deleted = false;
-            self.key = None;
-            self.error = None;
-        }
-        if !self.editors.read(cx).frozen()
-            && !self.deleted
-            && self
-                .key
-                .as_ref()
-                .is_none_or(|key| self.editors.read(cx).view(key).is_none())
-            && self
-                .session
-                .read(cx)
-                .snapshot
-                .as_ref()
-                .is_some_and(|snapshot| snapshot.cards.iter().any(|card| card.id == self.card_id))
-        {
-            self.key = self
-                .editors
-                .update(cx, |editors, cx| editors.ensure("card", &self.card_id, cx))
-                .ok();
-        }
-        let Some(view) = self
-            .key
-            .as_ref()
-            .and_then(|key| self.editors.read(cx).view(key))
-        else {
-            return;
-        };
-        let fields = view.fields.clone();
-        for (name, input) in &self.fields {
-            let value = fields.get(*name).cloned().unwrap_or_default();
-            let current = input.read(cx).value().to_string();
-            if current == self.delivered.get(name).cloned().unwrap_or_default() && current != value
-            {
-                input.update(cx, |input, cx| input.set_value(value.clone(), window, cx));
-                self.delivered.insert(name, value);
-            }
-        }
-    }
-    fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        crate::desktop::dialog::request_close(window, cx);
-    }
-    fn suspend(&mut self, cx: &mut Context<Self>) {
-        if self.busy || self.editors.read(cx).frozen() {
-            return;
-        }
-        let backend = self.session.read(cx).backend.clone();
-        let state = backend.state.clone();
-        let id = self.card_id.clone();
-        let suspended = self
-            .session
-            .read(cx)
-            .snapshot
-            .as_ref()
-            .and_then(|snapshot| snapshot.cards.iter().find(|card| card.id == id))
-            .is_some_and(|card| card.suspended);
-        run(
-            &backend,
-            cx,
-            async move { commands::cards::suspend_card(&state, id, !suspended) },
-            |this, result, _| this.error = result.err(),
-        );
-    }
-    fn delete(&mut self, cx: &mut Context<Self>) {
-        let ja = self.session.read(cx).text("ja", "en") == "ja";
-        let t =
-            move |ja_text: &'static str, en_text: &'static str| if ja { ja_text } else { en_text };
-        let prompt = t(
-            "このフレーズと復習記録を削除しますか？",
-            "Delete this phrase and its review history?",
-        );
-        self.delete_with(
-            async move {
-                let confirmed = rfd::AsyncMessageDialog::new()
-                    .set_title("Surtitle")
-                    .set_description(prompt)
-                    .set_buttons(rfd::MessageButtons::YesNo)
-                    .show()
-                    .await;
-                confirmed == rfd::MessageDialogResult::Yes
-            },
-            cx,
-        );
-    }
-    pub(super) fn delete_with(
-        &mut self,
-        confirm: impl std::future::Future<Output = bool> + Send + 'static,
-        cx: &mut Context<Self>,
-    ) {
-        if self.busy || self.editors.read(cx).frozen() {
-            return;
-        }
-        self.busy = true;
-        self.error = None;
-        let backend = self.session.read(cx).backend.clone();
-        let state = backend.state.clone();
-        let id = self.card_id.clone();
-        let flush = self.editors.update(cx, |editors, cx| {
-            editors.flush_all(FlushPurpose::Export, cx)
-        });
-        run(
-            &backend,
-            cx,
-            async move {
-                flush.await?;
-                if confirm.await {
-                    commands::cards::delete_card(&state, id)?;
-                    Ok(true)
-                } else {
-                    Ok(false)
-                }
-            },
-            |this, result, cx| {
-                this.busy = false;
-                match result {
-                    Ok(true) => {
-                        this.deleted = true;
-                        this.error = None;
-                        if let Some(key) = this.key.as_ref()
-                            && let Err(error) = this
-                                .editors
-                                .update(cx, |editors, cx| editors.retire(key, cx))
-                        {
-                            this.error = Some(error);
-                        }
-                        this.key = None;
-                        this.session.update(cx, |session, cx| session.refresh(cx));
-                        if this.error.is_none()
-                            && let Some(window) = this.window
-                        {
-                            let _ = window.update(cx, |_, window, cx| {
-                                crate::desktop::dialog::request_close(window, cx);
-                            });
-                        }
-                    }
-                    Ok(false) => {}
-                    Err(error) => this.error = Some(error),
-                }
-                if let Err(error) = this.editors.update(cx, |editors, cx| editors.resume(cx)) {
-                    this.error = Some(error);
-                }
-            },
-        );
-    }
-}
-impl Render for CardForm {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.sync(window, cx);
-        let ja = self.session.read(cx).text("ja", "en") == "ja";
-        let t =
-            move |ja_text: &'static str, en_text: &'static str| if ja { ja_text } else { en_text };
-        let disabled = self.busy
-            || self.editors.read(cx).frozen()
-            || self.key.as_ref().is_none_or(|key| {
-                self.editors
-                    .read(cx)
-                    .view(key)
-                    .is_none_or(|view| !view.ready)
-            });
-        let saving = self
-            .key
-            .as_ref()
-            .and_then(|key| self.editors.read(cx).view(key))
-            .is_some_and(|view| view.saving);
-        let error = self.error.clone().or_else(|| {
-            self.key
-                .as_ref()
-                .and_then(|key| self.editors.read(cx).view(key))
-                .and_then(|view| view.error.clone())
-        });
-        let close_disabled = self.busy || self.editors.read(cx).frozen();
-        let card = self
-            .session
-            .read(cx)
-            .snapshot
-            .as_ref()
-            .and_then(|snapshot| snapshot.cards.iter().find(|card| card.id == self.card_id));
-        let has_audio = card.is_some_and(|card| card.audio_path.is_some());
-        let suspended = card.is_some_and(|card| card.suspended);
-        let suspend_labels = [
-            t("復習を休止する", "Suspend review"),
-            t("復習を再開する", "Resume review"),
-        ];
-        let suspend_label = suspend_labels[usize::from(suspended)];
-        super::keyboard::form_tab_navigation(column())
-            .id("card-form")
-            .size_full()
-            .gap_0()
-            .bg(cx.theme().popover)
-            .child(
-                row()
-                    .px_6()
-                    .py_5()
-                    .justify_between()
-                    .border_b_1()
-                    .border_color(cx.theme().border)
-                    .child(
-                        column()
-                            .gap_1()
-                            .child(
-                                row()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .text_size(px(20.))
-                                            .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                            .child(t("フレーズを編集", "Edit phrase")),
-                                    )
-                                    .when(suspended, |header| {
-                                        header.child(phrase_badge(
-                                            t("休止中", "Suspended"),
-                                            false,
-                                            cx,
-                                        ))
-                                    }),
-                            )
-                            .child(
-                                state_message(
-                                    if saving {
-                                        t("保存中…", "Saving…")
-                                    } else {
-                                        t("変更は自動保存されます。", "Changes save automatically.")
-                                    },
-                                    &[
-                                        t("保存中…", "Saving…"),
-                                        t(
-                                            "変更は自動保存されます。",
-                                            "Changes save automatically.",
-                                        ),
-                                    ],
-                                )
-                                .text_size(px(13.))
-                                .opacity(0.75),
-                            ),
-                    )
-                    .child(
-                        icon_button("close-card", IconName::X, t("閉じる", "Close"))
-                            .disabled(close_disabled)
-                            .on_click(cx.listener(|this, _, window, cx| this.close(window, cx))),
-                    ),
-            )
-            .child(
-                column()
-                    .id("card-form-fields")
-                    .flex_1()
-                    .min_h(px(0.))
-                    .overflow_y_scroll()
-                    .p_6()
-                    .gap_5()
-                    .children(
-                        [
-                            ("term", t("フレーズ", "Phrase")),
-                            ("meaning", t("意味", "Meaning")),
-                            ("example", t("例文", "Example")),
-                            ("translation", t("例文の訳", "Example translation")),
-                            ("explanation", t("解説・メモ", "Explanation and notes")),
-                        ]
-                        .into_iter()
-                        .map(|(name, label)| {
-                            column()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .text_size(px(14.))
-                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                        .child(label),
-                                )
-                                .child(
-                                    Textarea::new(&self.fields[name])
-                                        .accessibility_id(format!("card-{name}"))
-                                        .aria_label(label)
-                                        .disabled(disabled)
-                                        .h(px(if name == "term" { 52. } else { 86. })),
-                                )
-                        }),
-                    )
-                    .when_some(error, |body, error| {
-                        body.child(div().text_color(cx.theme().danger).child(error))
-                    }),
-            )
-            .child(
-                row()
-                    .px_6()
-                    .py_4()
-                    .gap_2()
-                    .border_t_1()
-                    .border_color(cx.theme().border)
-                    .child(
-                        button("card-form-audio")
-                            .ghost()
-                            .icon(IconName::Volume2)
-                            .accessibility_id("card-form-audio")
-                            .label(t("原音を聴く", "Listen"))
-                            .disabled(disabled || !has_audio)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                let backend = this.session.read(cx).backend.clone();
-                                let state = backend.state.clone();
-                                let host = backend.host.clone();
-                                let id = this.card_id.clone();
-                                run(
-                                    &backend,
-                                    cx,
-                                    async move {
-                                        commands::playback::play_card_audio(host, &state, id).await
-                                    },
-                                    |this, result, _| this.error = result.err(),
-                                );
-                            })),
-                    )
-                    .child(
-                        button("suspend-card")
-                            .ghost()
-                            .accessibility_id("suspend-card")
-                            .accessibility_label(suspend_label)
-                            .child(state_label(suspend_label, &suspend_labels))
-                            .disabled(disabled)
-                            .on_click(cx.listener(|this, _, _, cx| this.suspend(cx))),
-                    )
-                    .child(
-                        button("delete-card")
-                            .ghost()
-                            .text_color(cx.theme().danger)
-                            .accessibility_id("delete-card")
-                            .label(t("削除", "Delete"))
-                            .disabled(disabled)
-                            .on_click(cx.listener(|this, _, _, cx| this.delete(cx))),
-                    )
-                    .child(div().flex_1())
-                    .child(
-                        button("card-close-footer")
-                            .label(t("閉じる", "Close"))
-                            .disabled(close_disabled)
-                            .on_click(cx.listener(|this, _, window, cx| this.close(window, cx))),
-                    ),
-            )
-    }
 }

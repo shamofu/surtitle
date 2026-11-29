@@ -6,11 +6,9 @@ use std::time::{Duration, Instant};
 
 mod interaction;
 pub(crate) use interaction::interactive;
-pub(crate) mod pages;
 
 pub(crate) const ENTER: Duration = Duration::from_millis(240);
 pub(crate) const EXIT: Duration = Duration::from_millis(190);
-pub(crate) const PAGE: Duration = Duration::from_millis(280);
 pub(crate) const PANEL: Duration = Duration::from_millis(260);
 pub(crate) const PANEL_SWITCH: Duration = Duration::from_millis(180);
 pub(crate) const DISCLOSE_ENTER: Duration = Duration::from_millis(240);
@@ -18,7 +16,6 @@ pub(crate) const DISCLOSE_EXIT: Duration = Duration::from_millis(180);
 pub(crate) const REVIEW: Duration = Duration::from_millis(300);
 pub(crate) const PROGRESS: Duration = Duration::from_millis(160);
 pub(crate) const CONTROL_HOVER: Duration = Duration::from_millis(140);
-pub(crate) const CONTROL_PRESS: Duration = Duration::from_millis(80);
 pub(crate) const CONTROL_RELEASE: Duration = Duration::from_millis(160);
 pub(crate) const SELECTION: Duration = Duration::from_millis(260);
 pub(crate) const SPRING_CONTROL: Duration = Duration::from_millis(150);

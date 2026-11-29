@@ -798,8 +798,8 @@ impl StudyView {
                     .small(),
                 )
             })
-            .child(div().text_size(px(21.)).line_height(gpui_kit::relative(1.65)).child(gpui_kit::base::SelectableText::new("meaning-source", source)))
-            .when_some(self.meaning_term.clone(), |body, term| body.child(div().text_size(px(18.)).pl_3().border_l_2().border_color(cx.theme().primary).text_color(cx.theme().primary).child(term)))
+            .child(div().text_size(px(TEXT_HEADING)).line_height(gpui_kit::relative(1.55)).child(gpui_kit::base::SelectableText::new("meaning-source", source)))
+            .when_some(self.meaning_term.clone(), |body, term| body.child(div().text_size(px(TEXT_SUBHEADING)).font_weight(gpui_kit::FontWeight::SEMIBOLD).pl_3().border_l_2().border_color(cx.theme().primary).text_color(cx.theme().primary).child(term)))
             .child(compact_button("toggle-meaning").self_start().ghost().label(if self.meaning_visible {t("意味を閉じる", "Hide meaning")} else {t("意味を見る", "Show meaning")})
                 .on_click(cx.listener(|this, _, _, cx| {this.meaning_visible = !this.meaning_visible; cx.notify();})))
             .when(ai_waiting, |body| {
@@ -835,7 +835,7 @@ impl StudyView {
             .child(row().flex_wrap().gap_2()
                 .child(compact_button("meaning-play-range").icon(IconName::Play).label(t("この区間を再生", "Play this passage")).disabled(playback_disabled)
                     .on_click(cx.listener(|this, _, _, cx| this.play_cues(this.meaning_cues.iter().map(|cue| cue.id.clone()).collect(), cx))))
-                .when_some(range, |body, (start,end)| body.child(muted(format!("{}.{:03}–{}.{:03}", timestamp(start), start % 1000, timestamp(end), end % 1000))))
+                .when_some(range, |body, (start,end)| body.child(muted(format!("{}.{:03}–{}.{:03}", timestamp(start), start % 1000, timestamp(end), end % 1000)).font_features(tabular_numbers())))
                 .child({
                     let looping = self.looping.is_some();
                     let loop_label = if looping {

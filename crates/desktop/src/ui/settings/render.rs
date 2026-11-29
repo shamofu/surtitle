@@ -62,7 +62,7 @@ impl SettingsView {
                 ),
             ]
             .into_iter()
-            .map(|(level, ja, en)| (level, format!("{level} — {}", self.t(ja, en, cx))))
+            .map(|(level, ja, en)| (level, format!("{level}: {}", self.t(ja, en, cx))))
             .collect(),
             cx,
         );
@@ -72,27 +72,27 @@ impl SettingsView {
             vec![
                 (
                     "85",
-                    self.t("少なめ — 復習の負担を抑える", "Lighter — fewer reviews", cx),
+                    self.t("少なめ（復習の負担を抑える）", "Lighter: fewer reviews", cx),
                 ),
                 (
                     "90",
                     self.t(
-                        "標準（おすすめ）— バランスよく復習",
-                        "Standard (recommended) — balanced reviews",
+                        "標準・おすすめ（バランスよく復習）",
+                        "Standard (recommended): balanced reviews",
                         cx,
                     ),
                 ),
                 (
                     "95",
                     self.t(
-                        "多め — 忘れる前にこまめに復習",
-                        "More frequent — review before forgetting",
+                        "多め（忘れる前にこまめに復習）",
+                        "More frequent: review before forgetting",
                         cx,
                     ),
                 ),
                 (
                     "custom",
-                    self.t("カスタム — 詳細を調整", "Custom — adjust the details", cx),
+                    self.t("カスタム（詳細を調整）", "Custom: adjust details", cx),
                 ),
             ],
             cx,
@@ -253,8 +253,8 @@ impl SettingsView {
                     .border_color(cx.theme().border)
                     .child(
                         div()
-                            .text_size(px(18.))
-                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                            .text_size(px(TEXT_SUBHEADING))
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                             .child(self.t("ウィンドウサイズ", "Window size", cx)),
                     )
                     .child(muted(self.t(
@@ -348,10 +348,10 @@ impl SettingsView {
                         },
                     ),
                 ];
-                section=section.child(column().gap_3().child(div().text_size(px(15.)).font_weight(gpui_kit::FontWeight::MEDIUM).child(label))
-                    .child(row().gap_0().items_stretch().border_1().border_color(cx.theme().border).rounded(px(9.)).bg(cx.theme().background)
-                        .children(amounts.into_iter().enumerate().map(|(index,(label,amount))|column().flex_1().min_w(px(0.)).px_4().py_4().gap_2()
-                            .when(index>0,|cell|cell.border_l_1().border_color(cx.theme().border)).child(muted(label)).child(div().text_size(px(23.)).font_weight(gpui_kit::FontWeight::MEDIUM).font_features(tabular_numbers()).child(amount)))))
+                section=section.child(column().gap_2().child(div().text_size(px(TEXT_LABEL)).font_weight(gpui_kit::FontWeight::SEMIBOLD).child(label))
+                    .child(row().gap_0().items_stretch().rounded(px(RADIUS_MD)).bg(cx.theme().secondary)
+                        .children(amounts.into_iter().enumerate().map(|(index,(label,amount))|column().flex_1().min_w(px(0.)).px_4().py_3().gap_1()
+                            .when(index>0,|cell|cell.border_l_1().border_color(cx.theme().border)).child(muted(label)).child(div().text_size(px(TEXT_HEADING)).font_weight(gpui_kit::FontWeight::SEMIBOLD).font_features(tabular_numbers()).child(amount)))))
                     .when(!summary.monetary_totals_complete,|view|view.child(muted(self.t(&format!("料金未算定の{}件は上記に含みません。請求総額ではありません。",summary.unpriced_attempts),&format!("{} unpriced requests are excluded. These amounts are not your total bill.",summary.unpriced_attempts),cx)))));
             }
         }
@@ -544,7 +544,7 @@ impl Render for SettingsView {
             .unwrap_or(0);
         let nav_indicator_top = gpui_kit::base::motion::spring(
             "settings-nav-indicator-top",
-            13. + selected_category_ix as f32 * 54.,
+            11. + selected_category_ix as f32 * 50.,
             cx.theme().motion.spring_move,
             window,
             cx,
@@ -572,22 +572,16 @@ impl Render for SettingsView {
             .children(categories.into_iter().map(|(id, ja, en, icon)| {
                 let selected = self.category == id;
                 button(gpui_kit::SharedString::from(format!("settings-tab-{id}")))
-                    .flat_surface()
                     .ghost()
                     .icon(icon)
                     .label(self.t(ja, en, cx))
                     .selected(selected)
                     .justify_start()
-                    .h(px(50.))
+                    .h(px(46.))
                     .px_3()
-                    .border_1()
-                    .border_color(gpui_kit::hsla(0., 0., 0., 0.))
                     .when(!compact, |button| button.w_full())
                     .when(selected, |button| {
-                        button
-                            .bg(cx.theme().accent)
-                            .border_color(cx.theme().primary)
-                            .text_color(cx.theme().primary)
+                        button.bg(cx.theme().accent).text_color(cx.theme().primary)
                     })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.blur(cx);
@@ -596,63 +590,107 @@ impl Render for SettingsView {
                         cx.notify();
                     }))
             }));
+        let has_banner = error.is_some() || self.notice.is_some() || !editing.ready;
         column().size_full().gap_0().text_color(cx.theme().foreground).bg(cx.theme().background)
-            .child(column().px_6().pt_8().pb_6().gap_2()
-                .child(title(self.t("設定","Settings",cx)))
-                .child(div().text_size(px(15.)).text_color(cx.theme().muted_foreground).child(self.t("学習・AI・外部ツールの設定を調整できます。","Adjust your learning, AI, and external tool settings.",cx))))
+            .child(
+                column().flex_shrink_0().px_6().pt_5().pb_4().gap_1()
+                    .child(
+                        row().justify_between().items_center().gap_4()
+                            .child(title(self.t("設定","Settings",cx)))
+                            .child(
+                                div()
+                                    .id("settings-status")
+                                    .test_support()
+                                    .max_w(px(360.))
+                                    .h(px(20.))
+                                    .overflow_hidden()
+                                    .child(muted(status).truncate()),
+                            ),
+                    )
+                    .child(muted(self.t("学習・AI・外部ツールの設定を調整します。","Configure learning, AI, and external tools.",cx))),
+            )
             .child(row().items_start().gap_6().px_6().flex_1().min_h(px(0.)).when(compact,|body|body.flex_col().gap_4())
                 .child(nav)
                 .child(div().id("settings-scroll").test_support().track_scroll(&self.scroll).flex_1().min_w(px(0.)).h_full().overflow_y_scroll().pb_6()
-                    .child(column().w_full().max_w(px(900.)).gap_4().child(content)
+                    .child(column().w_full().max_w(px(880.)).gap_4().child(content)
                         .when_some(editing.recovery.clone(),|body,recovery|body.child(settings_card(cx)
                             .child(div().child(self.t("以前の設定に対する入力が保存されています。","Input from an earlier settings revision is available.",cx)))
                             .child(muted(recovery_fields_summary(&recovery, |ja, en| self.t(ja, en, cx))))
                             .child(button("settings-recover-input").self_start().label(self.t("この入力から編集を続ける","Continue editing this input",cx)).disabled(frozen).on_click(cx.listener(|this,_,_,cx|{
                                 if let Some(key)=&this.key {this.editors.update(cx,|registry,cx|registry.recover(key,cx));}
                             }))))))))
-            .child(
-                row()
-                    .flex_shrink_0()
-                    .items_start()
-                    .px_6()
-                    .py_3()
-                    .border_t_1()
-                    .border_color(cx.theme().border)
-                    .gap_3()
-                    // Keep three readable lines available for asynchronous status
-                    // and errors. Longer service errors remain fully scrollable.
-                    .child(column().id("settings-status").test_support().flex_1().min_w_0().h(px(60.)).overflow_y_scroll().gap_1()
-                        .child(muted(status))
-                        .when_some(self.notice.clone(), |body, notice| body.child(div().text_size(px(13.)).text_color(cx.theme().primary).child(notice)))
-                        .when_some(error.clone(), |body, error| body.child(div().text_color(cx.theme().danger).child(error))))
-                    .child(column().id("settings-status-actions").w(px(160.)).h(px(60.)).flex_shrink_0().items_end().overflow_y_scroll().gap_1()
-                        .when(error.is_some(), |view| view.child(
-                                    button("settings-retry")
-                                        .label(self.t("再試行", "Retry", cx))
-                                        .disabled(frozen)
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.error = None;
-                                            this.blur(cx);
-                                            this.session
-                                                .update(cx, |session, cx| session.refresh(cx));
-                                        })),
-                                ))
-                    .when(!editing.ready, |view| {
-                        view.child(
-                            button("settings-reload")
-                                .label(self.t("設定を再読み込み", "Reload settings", cx))
-                                .disabled(frozen)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    if let Some(key) = &this.key {
-                                        this.editors.update(cx, |registry, cx| {
-                                            registry.refresh(key, cx);
-                                        });
-                                    }
-                                    this.session.update(cx, |session, cx| session.refresh(cx));
-                                })),
+            .when(has_banner, |page| {
+                page.child(
+                    row()
+                        .flex_shrink_0()
+                        .items_center()
+                        .justify_between()
+                        .px_6()
+                        .py_2p5()
+                        .border_t_1()
+                        .border_color(cx.theme().border)
+                        .bg(cx.theme().popover)
+                        .gap_3()
+                        .child(
+                            column()
+                                .flex_1()
+                                .min_w_0()
+                                .gap_1()
+                                .when_some(self.notice.clone(), |body, notice| {
+                                    body.child(
+                                        div()
+                                            .text_size(px(TEXT_CAPTION))
+                                            .text_color(cx.theme().primary)
+                                            .child(notice),
+                                    )
+                                })
+                                .when_some(error.clone(), |body, error| {
+                                    body.child(
+                                        div()
+                                            .text_size(px(TEXT_CAPTION))
+                                            .text_color(cx.theme().danger)
+                                            .child(error),
+                                    )
+                                }),
                         )
-                    })),
-            )
+                        .child(
+                            row()
+                                .id("settings-status-actions")
+                                .flex_shrink_0()
+                                .gap_2()
+                                .when(error.is_some(), |view| {
+                                    view.child(
+                                        compact_button("settings-retry")
+                                            .label(self.t("再試行", "Retry", cx))
+                                            .disabled(frozen)
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.error = None;
+                                                this.blur(cx);
+                                                this.session.update(cx, |session, cx| {
+                                                    session.refresh(cx)
+                                                });
+                                            })),
+                                    )
+                                })
+                                .when(!editing.ready, |view| {
+                                    view.child(
+                                        compact_button("settings-reload")
+                                            .label(self.t("設定を再読み込み", "Reload settings", cx))
+                                            .disabled(frozen)
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                if let Some(key) = &this.key {
+                                                    this.editors.update(cx, |registry, cx| {
+                                                        registry.refresh(key, cx);
+                                                    });
+                                                }
+                                                this.session
+                                                    .update(cx, |session, cx| session.refresh(cx));
+                                            })),
+                                    )
+                                }),
+                        ),
+                )
+            })
     }
 }
 
@@ -660,7 +698,7 @@ pub(super) fn settings_card(cx: &gpui_kit::App) -> gpui_kit::Div {
     column()
         .p_6()
         .gap_5()
-        .rounded(px(12.))
+        .rounded(px(RADIUS_LG))
         .border_1()
         .border_color(cx.theme().border)
         .bg(cx.theme().popover)

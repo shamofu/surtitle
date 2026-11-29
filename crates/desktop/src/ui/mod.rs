@@ -9,7 +9,6 @@ mod import;
 mod in_flight;
 mod keyboard;
 mod library;
-mod list_motion;
 mod media;
 pub(crate) mod motion;
 mod motion_controls;
@@ -56,7 +55,6 @@ pub(crate) struct DesktopView {
     route: Route,
     last_study_media: Option<String>,
     last_nav_index: usize,
-    page_motion: Option<motion::pages::Pages>,
     motion_viewport: Option<gpui_kit::Size<gpui_kit::Pixels>>,
     navigation_focus: [gpui_kit::FocusHandle; 4],
     page_focus: gpui_kit::FocusHandle,
@@ -65,8 +63,8 @@ pub(crate) struct DesktopView {
     transfer_pending: bool,
     recovery: Option<(gpui_kit::AnyWindowHandle, Entity<recovery::RecoveryView>)>,
     recovery_subscription: Option<Subscription>,
-    activity_dialog: Option<gpui_kit::AnyWindowHandle>,
-    activity_window: Option<gpui_kit::WeakEntity<activity_window::ActivityWindow>>,
+    activity_open: bool,
+    activity_drawer: Entity<activity_window::ActivityDrawer>,
     activity_focus: gpui_kit::FocusHandle,
     error: Option<String>,
     _root: PathBuf,
@@ -244,6 +242,17 @@ impl DesktopView {
             }
         })
         .detach();
+        let owner = cx.entity().downgrade();
+        let activity_drawer = cx.new(|cx| {
+            activity_window::ActivityDrawer::new(
+                session.clone(),
+                ai.clone(),
+                move |window, cx| {
+                    let _ = owner.update(cx, |this, cx| this.close_activity(true, window, cx));
+                },
+                cx,
+            )
+        });
         Self {
             session,
             library,
@@ -257,7 +266,6 @@ impl DesktopView {
             route: Route::Library,
             last_study_media: None,
             last_nav_index: 0,
-            page_motion: Some(motion::pages::Pages::new(0)),
             motion_viewport: None,
             navigation_focus: std::array::from_fn(|_| cx.focus_handle()),
             page_focus: cx.focus_handle(),
@@ -266,8 +274,8 @@ impl DesktopView {
             transfer_pending: false,
             recovery: None,
             recovery_subscription: None,
-            activity_dialog: None,
-            activity_window: None,
+            activity_open: false,
+            activity_drawer,
             activity_focus: cx.focus_handle(),
             error: None,
             _root: root,
@@ -305,25 +313,8 @@ impl DesktopView {
             self.open_activity(window, cx);
             return;
         }
-        if let Some(dialog) = self.activity_dialog.take() {
-            if let Some(content) = self.activity_window.take() {
-                let _ = content.update(cx, |content, _| content.navigating());
-            }
-            let main = window.window_handle();
-            let owner = cx.entity().downgrade();
-            let next = route.clone();
-            if dialog
-                .update(cx, |_, window, cx| {
-                    crate::desktop::dialog::close_then(window, cx, move |cx| {
-                        let _ = main.update(cx, |_, window, cx| {
-                            let _ = owner.update(cx, |this, cx| this.navigate(next, window, cx));
-                        });
-                    });
-                })
-                .is_ok()
-            {
-                return;
-            }
+        if self.activity_open {
+            self.activity_open = false;
         }
         self.error = None;
         if !matches!(route, Route::Study(_)) && window.is_fullscreen() {
@@ -530,53 +521,28 @@ impl DesktopView {
         }
     }
     fn open_activity(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(dialog) = self.activity_dialog
-            && dialog
-                .update(cx, |_, window, cx| {
-                    crate::desktop::dialog::activate(window, cx)
-                })
-                .is_ok()
-        {
+        self.ai.update(cx, |ai, cx| ai.entered(cx));
+        self.activity_open = true;
+        let close_focus = self.activity_drawer.read(cx).close_focus();
+        close_focus.focus(window, cx);
+        cx.notify();
+    }
+    fn toggle_activity(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.activity_open {
+            self.close_activity(true, window, cx);
+        } else {
+            self.open_activity(window, cx);
+        }
+    }
+    fn close_activity(&mut self, restore_focus: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.activity_open {
             return;
         }
-        self.ai.update(cx, |ai, cx| ai.entered(cx));
-        let content = self.ai.clone();
-        let session = self.session.clone();
-        let opener = window.window_handle();
-        let previous_focus = Some(self.activity_focus.clone());
-        let title = self.session.read(cx).text("処理状況", "Activity");
-        match crate::desktop::dialog::open_window(
-            gpui_kit::WindowOptions {
-                titlebar: Some(gpui_kit::TitlebarOptions {
-                    title: Some(title.into()),
-                    ..Default::default()
-                }),
-                ..crate::desktop::dialog::options(
-                    gpui_kit::size(px(840.), px(700.)),
-                    Some(gpui_kit::size(px(600.), px(420.))),
-                    cx,
-                )
-            },
-            cx,
-            move |window, cx| {
-                cx.new(|cx| {
-                    activity_window::ActivityWindow::new(
-                        session,
-                        content,
-                        opener,
-                        previous_focus,
-                        window,
-                        cx,
-                    )
-                })
-            },
-        ) {
-            Ok((handle, content)) => {
-                self.activity_dialog = Some(handle);
-                self.activity_window = Some(content.downgrade());
-            }
-            Err(error) => self.error = Some(error.to_string()),
+        self.activity_open = false;
+        if restore_focus {
+            self.activity_focus.focus(window, cx);
         }
+        cx.notify();
     }
     fn appearance(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(snapshot) = self.session.read(cx).snapshot.clone() else {
@@ -986,48 +952,23 @@ impl Render for DesktopView {
             .is_some_and(|previous| previous != viewport);
         self.motion_viewport = Some(viewport);
         let content = if let Some(index) = route_index {
-            let pages = self
-                .page_motion
-                .get_or_insert_with(|| motion::pages::Pages::new(index));
-            let frame = pages.frame(
-                index,
-                cx.background_executor().now(),
-                cx.reduce_motion() || resized || !window.is_visible(),
-            );
-            if frame.running {
-                window.request_animation_frame();
-            }
+            let view = match index {
+                1 => self.cards.clone().into_any_element(),
+                2 => self.review.clone().into_any_element(),
+                3 => self.settings.clone().into_any_element(),
+                _ => self.library.clone().into_any_element(),
+            };
             div()
-                .relative()
+                .id(("main-page", index))
+                .test_support()
                 .flex_1()
                 .size_full()
                 .min_h(px(0.))
-                .overflow_hidden()
-                .children(frame.layers.into_iter().map(|(page, offset)| {
-                    let active = page == index;
-                    let view = match page {
-                        1 => self.cards.clone().into_any_element(),
-                        2 => self.review.clone().into_any_element(),
-                        3 => self.settings.clone().into_any_element(),
-                        _ => self.library.clone().into_any_element(),
-                    };
-                    // The outer visual layer occludes covered incoming controls;
-                    // only its current page registers input or accessible nodes.
-                    div()
-                        .id(("main-page", page))
-                        .test_support()
-                        .absolute()
-                        .top_0()
-                        .bottom_0()
-                        .left(viewport.width * offset)
-                        .w(viewport.width)
-                        .bg(cx.theme().background)
-                        .occlude()
-                        .child(motion::interactive(view, active))
-                }))
+                .min_w(px(0.))
+                .bg(cx.theme().background)
+                .child(view)
                 .into_any_element()
         } else {
-            self.page_motion = None;
             match &self.route {
                 Route::Study(_) if self.study.is_some() => {
                     self.study.as_ref().unwrap().clone().into_any_element()
@@ -1036,6 +977,21 @@ impl Render for DesktopView {
                 _ => self.library.clone().into_any_element(),
             }
         };
+        let activity_reveal = motion::reveal(
+            "activity-drawer-width",
+            self.activity_open && !window.is_fullscreen(),
+            if resized || window.is_fullscreen() {
+                Duration::ZERO
+            } else if self.activity_open {
+                motion::ENTER
+            } else {
+                motion::EXIT
+            },
+            motion::resizing_easing(),
+            window,
+            cx,
+        );
+        let drawer_width = (f32::from(viewport.width) * 0.42).clamp(360., 520.);
         if let Some(index) = route_index {
             self.last_nav_index = index;
         }
@@ -1077,7 +1033,6 @@ impl Render for DesktopView {
                 })
                 .count()
         });
-        let ja = session.text("ja", "en") == "ja";
         let activity = activity_window::ActivityStatus::read(session);
         let activity_label = activity.label(session);
         let theme = cx.theme();
@@ -1105,17 +1060,26 @@ impl Render for DesktopView {
             .bg(cx.theme().background)
             .on_key_down(
                 cx.listener(|this, event: &gpui_kit::KeyDownEvent, window, cx| {
-                    if window.is_fullscreen()
-                        && !matches!(this.route, Route::Study(_))
-                        && !event.is_held
+                    if !event.is_held
                         && event.keystroke.key == "escape"
                         && event.keystroke.modifiers == Default::default()
                         && !event.prefer_character_input
                         && gpui_kit::base::active_focus_trap(window, cx).is_none()
                         && window.focused_input(cx).is_none()
                     {
-                        this.exit_fullscreen(cx);
-                        cx.stop_propagation();
+                        if this.activity_open && !window.is_fullscreen() {
+                            let in_drawer =
+                                this.activity_drawer.read(cx).contains_focused(window, cx);
+                            if in_drawer || !matches!(this.route, Route::Study(_)) {
+                                this.close_activity(true, window, cx);
+                                cx.stop_propagation();
+                                return;
+                            }
+                        }
+                        if window.is_fullscreen() && !matches!(this.route, Route::Study(_)) {
+                            this.exit_fullscreen(cx);
+                            cx.stop_propagation();
+                        }
                     }
                 }),
             )
@@ -1196,11 +1160,6 @@ impl Render for DesktopView {
                                     .map(
                                         |(id, label, route, icon)| {
                                             let selected = self.route == route;
-                                            let fill = if selected {
-                                                theme.accent
-                                            } else {
-                                                theme.transparent
-                                            };
                                             let text = if selected {
                                                 theme.primary
                                             } else {
@@ -1213,18 +1172,27 @@ impl Render for DesktopView {
                                                 Route::Settings => 3,
                                                 _ => unreachable!(),
                                             };
+                                            let nav_icon = if id == "review" && due > 0 {
+                                                Badge::new()
+                                                    .count(due)
+                                                    .max(99)
+                                                    .color(theme.primary)
+                                                    .child(Icon::new(icon).size(px(18.)))
+                                                    .into_any_element()
+                                            } else {
+                                                Icon::new(icon).size(px(18.)).into_any_element()
+                                            };
                                             Button::new(id)
-                                                .flat_surface()
                                                 .track_focus(&self.navigation_focus[focus_index])
                                                 .custom(
                                                     ButtonCustomVariant::new(cx)
-                                                        .color(fill)
+                                                        .color(theme.transparent)
                                                         .foreground(text)
                                                         .hover(theme.background)
                                                         .active(theme.accent),
                                                 )
                                                 .surface_colors(
-                                                    fill,
+                                                    theme.transparent,
                                                     theme.background,
                                                     theme.accent,
                                                 )
@@ -1238,7 +1206,7 @@ impl Render for DesktopView {
                                                 .toggled(selected)
                                                 .accessibility_label(if selected {
                                                     format!(
-                                                        "{label} — {}",
+                                                        "{label} ({})",
                                                         session
                                                             .text("現在のページ", "Current page")
                                                     )
@@ -1252,40 +1220,11 @@ impl Render for DesktopView {
                                                         } else {
                                                             8.
                                                         }))
-                                                        .text_size(px(14.))
+                                                        .text_size(px(style::TEXT_LABEL))
                                                         .font_weight(FontWeight::MEDIUM)
-                                                        .child(Icon::new(icon).size(px(18.)))
+                                                        .child(nav_icon)
                                                         .when(!icon_navigation, |row| {
                                                             row.child(label)
-                                                        })
-                                                        .when(id == "review", |row| {
-                                                            row.child(
-                                                                div()
-                                                                    .rounded(px(8.))
-                                                                    .w(px(if icon_navigation {
-                                                                        24.
-                                                                    } else {
-                                                                        28.
-                                                                    }))
-                                                                    .flex_shrink_0()
-                                                                    .text_center()
-                                                                    .text_size(px(11.))
-                                                                    .font_features(
-                                                                        style::tabular_numbers(),
-                                                                    )
-                                                                    .bg(theme.primary)
-                                                                    .text_color(
-                                                                        theme.primary_foreground,
-                                                                    )
-                                                                    .when(due == 0, |badge| {
-                                                                        badge.invisible()
-                                                                    })
-                                                                    .child(if due > 99 {
-                                                                        "99+".into()
-                                                                    } else {
-                                                                        due.to_string()
-                                                                    }),
-                                                            )
                                                         }),
                                                 )
                                                 .accessibility_id(format!("nav-{id}"))
@@ -1347,6 +1286,10 @@ impl Render for DesktopView {
                                 .child(
                                     style::button("activity")
                                         .ghost()
+                                        .toggled(self.activity_open)
+                                        .when(self.activity_open, |button| {
+                                            button.text_color(theme.primary)
+                                        })
                                         .track_focus(&self.activity_focus)
                                         .accessibility_label(activity_label.clone())
                                         .tooltip(activity_label)
@@ -1412,30 +1355,7 @@ impl Render for DesktopView {
                                         )
                                         .accessibility_id("nav-activity")
                                         .on_click(cx.listener(|this, _, window, cx| {
-                                            this.open_activity(window, cx)
-                                        })),
-                                )
-                                .child(
-                                    style::button("locale-toggle")
-                                        .ghost()
-                                        .px(px(8.))
-                                        .child(style::state_label(
-                                            if ja { "EN" } else { "日本語" },
-                                            &["EN", "日本語"],
-                                        ))
-                                        .accessibility_label(if ja {
-                                            "Switch to English"
-                                        } else {
-                                            "日本語に切り替える"
-                                        })
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.settings.update(cx, |settings, cx| {
-                                                settings.set_locale(
-                                                    if ja { "en" } else { "ja" },
-                                                    window,
-                                                    cx,
-                                                )
-                                            });
+                                            this.toggle_activity(window, cx)
                                         })),
                                 )
                                 .child(
@@ -1465,7 +1385,36 @@ impl Render for DesktopView {
                     .min_h(px(0.))
                     .min_w(px(0.))
                     .gap_0()
-                    .child(content)
+                    .child(
+                        style::row()
+                            .flex_1()
+                            .min_h(px(0.))
+                            .min_w(px(0.))
+                            .items_stretch()
+                            .gap_0()
+                            .child(div().flex_1().min_w(px(0.)).min_h(px(0.)).child(content))
+                            .when(activity_reveal > 0., |shell| {
+                                shell.child(
+                                    div()
+                                        .id("activity-drawer-reveal")
+                                        .w(px(drawer_width * activity_reveal))
+                                        .h_full()
+                                        .flex_shrink_0()
+                                        .min_h(px(0.))
+                                        .overflow_hidden()
+                                        .border_l_1()
+                                        .border_color(cx.theme().border)
+                                        .child(
+                                            div().w(px(drawer_width)).h_full().min_h(px(0.)).child(
+                                                motion::interactive(
+                                                    self.activity_drawer.clone(),
+                                                    self.activity_open && !window.is_fullscreen(),
+                                                ),
+                                            ),
+                                        ),
+                                )
+                            }),
+                    )
                     .when_some(
                         self.error.clone().or(session.error.clone()),
                         |body, error| {

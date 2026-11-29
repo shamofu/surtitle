@@ -897,8 +897,7 @@ impl Render for SourceForm {
             })
             .child(column().flex_shrink_0().px_5().py_4().gap_1()
                 .border_b_1().border_color(cx.theme().border)
-                .child(div().text_size(px(20.)).font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                    .child(if is_subtitle { t("字幕を編集", "Edit subtitle") } else { t("フレーズを保存", "Save phrase") }))
+                .child(dialog_title(if is_subtitle { t("字幕を編集", "Edit subtitle") } else { t("フレーズを保存", "Save phrase") }))
                 .child(muted(if is_subtitle {
                     t("原音と照らして字幕と翻訳を確認します。", "Check the subtitle and translation against the source audio.")
                 } else {
@@ -935,7 +934,7 @@ impl Render for SourceForm {
                         .child(self.preview_audio_button(ready, cx)))
                     .children(source.iter().enumerate().map(|(cue_index, cue)| {
                         row().items_start().gap_2()
-                            .child(div().text_size(px(12.)).text_color(cx.theme().muted_foreground).child(format!("{}–{}", precise(cue.start_ms), precise(cue.end_ms))))
+                            .child(div().text_size(px(TEXT_CAPTION)).text_color(cx.theme().muted_foreground).font_features(tabular_numbers()).child(format!("{}–{}", precise(cue.start_ms), precise(cue.end_ms))))
                             .child(
                                 div()
                                     .id(("source-cue-accessible", cue_index))
@@ -1048,7 +1047,7 @@ impl Render for SourceForm {
                                 row()
                                     .gap_2()
                                     .child(save_label)
-                                    .child(div().text_size(px(12.)).opacity(0.85).child(shortcut)),
+                                    .child(div().text_size(px(TEXT_CAPTION)).child(shortcut)),
                             )
                             .disabled(disabled || stale)
                             .on_click(cx.listener(|this, _, _, cx| this.save(cx)))

@@ -311,32 +311,29 @@ fn transcript_user_search_moves_visible_rows_and_their_real_click_targets(cx: &m
     let harness = Harness::open(cx);
     transcript_filter_fixture(&harness);
     open(&harness, cx);
-    let original = cx
+    let (first_height, original) = cx
         .update_window(harness.window, |_, window, app| {
             window.render_frame(app);
+            let first = window.find("cue-row-ui-cue").bounds();
             let original = window.find("cue-row-motion-last").bounds();
             assert!(window.find("cue-select-motion-last").visible());
             window.click("subtitle-search", app);
             window.input("Keep", app);
-            original
+            (first.size.height, original)
         })
         .unwrap();
     cx.run_until_parked();
     cx.update_window(harness.window, |_, window, app| {
         window.render_frame(app);
         assert_eq!(window.find("subtitle-search").value(), Some("Keep"));
+        let filtered = window.find("cue-row-motion-last").bounds();
         assert_eq!(
-            window.find("cue-row-motion-last").bounds(),
-            original,
-            "filter starts at the measured painted pose"
+            filtered.top(),
+            window.find("cue-row-ui-cue").bounds().bottom(),
+            "user filter adopts immediate layout without FLIP row-sliding"
         );
+        assert!(filtered.top() < original.top());
         assert_eq!(window.find("subtitle-search").focused(), Some(true));
-    })
-    .unwrap();
-    advance(&harness, cx, 190);
-    cx.update_window(harness.window, |_, window, app| {
-        let moving = window.find("cue-row-motion-last").bounds();
-        assert!(moving.top() < original.top() && moving.top() > original.top() - px(108.));
         let target = window.find("cue-select-motion-last").bounds().center();
         window.pointer_down(target, gpui_kit::MouseButton::Left, app);
         window.pointer_up(target, gpui_kit::MouseButton::Left, app);
@@ -345,47 +342,29 @@ fn transcript_user_search_moves_visible_rows_and_their_real_click_targets(cx: &m
             Some("Deselect")
         );
         assert_eq!(window.find("cue-select-ui-cue").label(), Some("Select"));
-    })
-    .unwrap();
-    advance(&harness, cx, 190);
-    cx.update_window(harness.window, |_, window, app| {
-        assert_eq!(
-            window.find("cue-row-motion-last").bounds().top(),
-            original.top() - px(108.)
-        );
         window.click("reset-subtitle-filters", app);
-        app.set_reduce_motion(true);
         window.render_frame(app);
         assert_eq!(
             window.find("cue-row-motion-last").bounds().top(),
             original.top()
         );
-        app.set_reduce_motion(false);
-        window.render_frame(app);
         assert_eq!(
-            window.find("cue-row-motion-last").bounds().top(),
-            original.top()
+            window.find("cue-row-ui-cue").bounds().size.height,
+            first_height
         );
         window.click("marked-subtitles", app);
+        window.render_frame(app);
         assert_eq!(
             window.find("cue-row-motion-last").bounds().top(),
-            original.top()
+            window.find("cue-row-ui-cue").bounds().bottom()
         );
-    })
-    .unwrap();
-    advance(&harness, cx, 380);
-    cx.update_window(harness.window, |_, window, _| {
-        assert_eq!(
-            window.find("cue-row-motion-last").bounds().top(),
-            original.top() - px(108.)
-        )
     })
     .unwrap();
     harness.close(cx);
 }
 
 #[gpui_kit::test]
-fn transcript_follow_and_background_updates_adopt_current_rows_without_filter_motion(
+fn transcript_follow_and_background_updates_adopt_current_rows_immediately(
     cx: &mut TestAppContext,
 ) {
     let harness = Harness::open(cx);
@@ -397,16 +376,11 @@ fn transcript_follow_and_background_updates_adopt_current_rows_without_filter_mo
     })
     .unwrap();
     cx.run_until_parked();
-    advance(&harness, cx, 60);
     cx.update_window(harness.window, |_, window, app| {
         window.click("follow-subtitles", app);
         let first = window.find("cue-row-ui-cue").bounds();
         let last = window.find("cue-row-motion-last").bounds();
-        assert_eq!(
-            last.top() - first.top(),
-            px(108.),
-            "follow cancels an outstanding user filter transform immediately"
-        );
+        assert_eq!(last.top(), first.bottom());
     })
     .unwrap();
     harness
@@ -426,16 +400,13 @@ fn transcript_follow_and_background_updates_adopt_current_rows_without_filter_mo
     });
     cx.update_window(harness.window, |_, window, app| {
         window.render_frame(app);
-        // This fake-platform fixture has no successfully loaded native player;
-        // a later sample must not bypass that existing caption/load guard.
         assert_eq!(
             window.find("caption-accessible-text").value(),
             Some("Keep first")
         );
         assert_eq!(
-            window.find("cue-row-motion-last").bounds().top()
-                - window.find("cue-row-ui-cue").bounds().top(),
-            px(108.)
+            window.find("cue-row-motion-last").bounds().top(),
+            window.find("cue-row-ui-cue").bounds().bottom()
         );
     })
     .unwrap();
@@ -459,10 +430,14 @@ fn transcript_follow_and_background_updates_adopt_current_rows_without_filter_mo
         },
     );
     cx.update_window(harness.window, |_, window, _| {
+        let middle = window.find("cue-row-motion-middle").bounds();
         assert_eq!(
-            window.find("cue-row-motion-last").bounds().top()
-                - window.find("cue-row-ui-cue").bounds().top(),
-            px(216.),
+            middle.top(),
+            window.find("cue-row-ui-cue").bounds().bottom()
+        );
+        assert_eq!(
+            window.find("cue-row-motion-last").bounds().top(),
+            middle.bottom(),
             "source refresh and incoming rows adopt current layout immediately"
         );
     })
@@ -471,7 +446,7 @@ fn transcript_follow_and_background_updates_adopt_current_rows_without_filter_mo
 }
 
 #[gpui_kit::test]
-fn transcript_scroll_and_resize_rebase_an_active_user_filter(cx: &mut TestAppContext) {
+fn transcript_scroll_and_resize_keep_variable_height_rows_contiguous(cx: &mut TestAppContext) {
     let harness = Harness::open(cx);
     let mut cues = transcript_filter_fixture(&harness);
     for index in 3..8 {
@@ -494,37 +469,30 @@ fn transcript_scroll_and_resize_rebase_an_active_user_filter(cx: &mut TestAppCon
     })
     .unwrap();
     cx.run_until_parked();
-    advance(&harness, cx, 60);
     cx.update_window(harness.window, |_, window, app| {
         window.scroll(
             "cue-select-motion-last",
             ScrollDelta::Pixels(point(px(0.), px(-70.))),
             app,
         );
-        assert_eq!(
-            window.find("cue-row-motion-last").bounds().top()
-                - window.find("cue-row-ui-cue").bounds().top(),
-            px(108.),
-            "wheel scrolling must cancel stale screen-space motion"
-        );
-        assert_eq!(
-            window.find("cue-row-motion-extra-4").bounds().top()
-                - window.find("cue-row-motion-last").bounds().top(),
-            px(216.),
-            "newly visible virtual rows adopt layout immediately"
-        );
+        let first = window.find("cue-row-ui-cue").bounds();
+        let last = window.find("cue-row-motion-last").bounds();
+        let extra3 = window.find("cue-row-motion-extra-3").bounds();
+        let extra4 = window.find("cue-row-motion-extra-4").bounds();
+        assert_eq!(last.top(), first.bottom());
+        assert_eq!(extra3.top(), last.bottom());
+        assert_eq!(extra4.top(), extra3.bottom());
         window.click("reset-subtitle-filters", app);
     })
     .unwrap();
     cx.simulate_window_resize(harness.window, size(px(1300.), px(1000.)));
     cx.update_window(harness.window, |_, window, app| {
         window.render_frame(app);
-        assert_eq!(
-            window.find("cue-row-motion-last").bounds().top()
-                - window.find("cue-row-ui-cue").bounds().top(),
-            px(216.),
-            "resize settles the active filter at the responsive viewport"
-        );
+        let first = window.find("cue-row-ui-cue").bounds();
+        let middle = window.find("cue-row-motion-middle").bounds();
+        let last = window.find("cue-row-motion-last").bounds();
+        assert_eq!(middle.top(), first.bottom());
+        assert_eq!(last.top(), middle.bottom());
     })
     .unwrap();
     harness.close(cx);
@@ -911,7 +879,7 @@ fn rapid_three_destination_retargets_keep_every_visible_pose_and_cover_the_compa
 }
 
 #[gpui_kit::test]
-fn study_entry_reveals_safe_chrome_while_video_geometry_stays_stationary(cx: &mut TestAppContext) {
+fn study_entry_keeps_video_and_chrome_geometry_stationary(cx: &mut TestAppContext) {
     let harness = Harness::open(cx);
     cx.update(|app| app.set_reduce_motion(false));
     cx.update_window(harness.window, |_, window, app| {
@@ -929,27 +897,11 @@ fn study_entry_reveals_safe_chrome_while_video_geometry_stays_stationary(cx: &mu
             )
         })
         .unwrap();
-    let half_entry = crate::ui::motion::ENTER.as_millis() as u64 / 2;
-    advance(&harness, cx, half_entry);
-    let middle = cx
-        .update_window(harness.window, |_, window, _| {
-            assert_eq!(window.find("player-viewport").bounds(), start.0);
-            let heading = window.find("study-chrome-heading").bounds();
-            let transport = window.find("study-chrome-transport").bounds();
-            assert!(heading.origin.y < start.1.origin.y);
-            assert!(transport.origin.y < start.2.origin.y);
-            (heading, transport)
-        })
-        .unwrap();
-    advance(&harness, cx, half_entry + 10);
+    advance(&harness, cx, crate::ui::motion::ENTER.as_millis() as u64);
     cx.update_window(harness.window, |_, window, _| {
         assert_eq!(window.find("player-viewport").bounds(), start.0);
-        let heading = window.find("study-chrome-heading").bounds();
-        let transport = window.find("study-chrome-transport").bounds();
-        assert!(heading.origin.y < middle.0.origin.y);
-        assert!(transport.origin.y < middle.1.origin.y);
-        assert_eq!(start.1.origin.y - heading.origin.y, px(8.));
-        assert_eq!(start.2.origin.y - transport.origin.y, px(8.));
+        assert_eq!(window.find("study-chrome-heading").bounds(), start.1);
+        assert_eq!(window.find("study-chrome-transport").bounds(), start.2);
     })
     .unwrap();
     harness.close(cx);

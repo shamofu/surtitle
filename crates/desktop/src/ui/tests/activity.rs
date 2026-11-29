@@ -176,12 +176,12 @@ fn activity_entry_and_local_dialog_save_reload_durable_unfinished_requests(
         });
     });
     harness.wait(cx, "actual AI request dialog", |_, app| {
-        app.windows().len() == 3
+        app.windows().len() == 2
     });
     let dialog = cx.read(|app| {
         app.windows()
             .into_iter()
-            .find(|window| *window != harness.window && *window != activity_window)
+            .find(|window| *window != harness.window)
             .unwrap()
     });
     let label = "Phrase to explain; blank finds expressions";

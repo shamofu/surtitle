@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::*;
+use gpui_kit::WeakEntity;
 use gpui_kit::component::{popover::Popover, switch::Switch};
-use gpui_kit::{WeakEntity, size};
 use std::{future::Future, pin::Pin};
 
 type ControlTask = Pin<Box<dyn Future<Output = Result<(), String>> + Send>>;
@@ -476,7 +476,8 @@ impl StudyView {
                                     .id("playback-time")
                                     .test_support()
                                     .px_2()
-                                    .text_size(px(12.))
+                                    .text_size(px(TEXT_CAPTION))
+                                    .text_color(cx.theme().muted_foreground)
                                     .font_features(tabular_numbers())
                                     .child(state_label(
                                         format!(
@@ -552,22 +553,14 @@ impl StudyView {
                                     )
                                     .child(
                                         div()
-                                            .text_size(px(12.))
+                                            .text_size(px(TEXT_CAPTION))
+                                            .text_color(cx.theme().muted_foreground)
                                             .font_features(tabular_numbers())
-                                            .w(px(34.))
+                                            .w(px(36.))
                                             .child(format!("{:.0}%", current_volume)),
                                     ),
                             )
-                            .child(
-                                compact_button("playback-settings")
-                                    .ghost()
-                                    .icon(IconName::Settings2)
-                                    .label(t("再生設定", "Playback settings"))
-                                    .disabled(self.sources.read(cx).frozen())
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.open_playback_settings(cx)
-                                    })),
-                            )
+                            .child(self.playback_settings_control(cx))
                             .child(
                                 icon_button(
                                     "loop-selection",
@@ -692,7 +685,9 @@ impl StudyView {
                     .child(
                         div()
                             .text_center()
-                            .text_size(px(24.))
+                            .text_size(px(TEXT_HEADING))
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .font_features(tabular_numbers())
                             .child(format!("{value:.2}×")),
                     )
                     .child(
@@ -797,65 +792,40 @@ impl StudyView {
             })
     }
 
-    fn open_playback_settings(&mut self, cx: &mut Context<Self>) {
-        if self.settings_open {
-            return;
-        }
-        self.settings_open = true;
+    fn playback_settings_control(&self, cx: &mut Context<Self>) -> Popover {
+        let ja = self.session.read(cx).text("ja", "en") == "ja";
+        let t = move |ja_text, en_text| if ja { ja_text } else { en_text };
+        let view = cx.entity().downgrade();
+        let opening_view = view.clone();
         let session = self.session.clone();
         let editors = self.editors.clone();
-        let owner = cx.entity().downgrade();
-        let title = self
-            .session
-            .read(cx)
-            .text("再生設定", "Playback settings")
-            .to_owned();
-        let error_owner = owner.clone();
-        gpui_kit::App::defer(cx, move |cx| {
-            if let Err(error) = crate::desktop::dialog::open_window(
-                gpui_kit::WindowOptions {
-                    titlebar: Some(gpui_kit::TitlebarOptions {
-                        title: Some(title.into()),
-                        ..Default::default()
-                    }),
-                    ..crate::desktop::dialog::options(size(px(640.), px(460.)), None, cx)
-                },
-                cx,
-                move |window, cx| {
-                    cx.new(|cx| {
-                        let focus = cx.focus_handle();
-                        focus.focus(window, cx);
-                        let observed = cx.observe(&session, |_, _, cx| cx.notify());
-                        let settings = cx.observe(&editors, |_, _, cx| cx.notify());
-                        let mut subscriptions = vec![observed, settings];
-                        if let Some(parent) = owner.upgrade() {
-                            subscriptions.push(cx.observe(&parent, |_, _, cx| cx.notify()));
+        let footprint = self.settings_footprint.clone();
+        let frozen = self.sources.read(cx).frozen();
+        Popover::new("playback-settings-popover")
+            .open(self.settings_open)
+            .anchor(gpui_kit::Anchor::BottomRight)
+            .on_open_change(move |open, _, cx| {
+                let _ = opening_view.update(cx, |this, cx| {
+                    if this.settings_open != *open {
+                        this.settings_open = *open;
+                        if !open {
+                            *this.settings_footprint.lock().unwrap() = None;
                         }
-                        let released = owner.clone();
-                        cx.on_release(move |_, cx| {
-                            let _ = released.update(cx, |this, cx| {
-                                this.settings_open = false;
-                                cx.notify();
-                            });
-                        })
-                        .detach();
-                        PlaybackSettings {
-                            session,
-                            editors,
-                            owner,
-                            focus,
-                            _subscriptions: subscriptions,
-                        }
-                    })
-                },
-            ) {
-                let _ = error_owner.update(cx, |this, cx| {
-                    this.settings_open = false;
-                    this.error = Some(error.to_string());
-                    cx.notify();
+                        cx.notify();
+                    }
                 });
-            }
-        });
+            })
+            .trigger(
+                compact_button("playback-settings")
+                    .ghost()
+                    .icon(IconName::Settings2)
+                    .label(t("再生設定", "Playback settings"))
+                    .toggled(self.settings_open)
+                    .disabled(frozen),
+            )
+            .content(move |_, _, cx| {
+                render_playback_settings_popover(&session, &editors, &view, &footprint, cx)
+            })
     }
 
     fn select_track(&mut self, kind: &'static str, id: f64, cx: &mut Context<Self>) {
@@ -898,131 +868,173 @@ fn rate_step(
         })
 }
 
-struct PlaybackSettings {
-    session: Entity<Session>,
-    editors: Entity<super::super::editors::EditorRegistry>,
-    owner: WeakEntity<StudyView>,
-    focus: gpui_kit::FocusHandle,
-    _subscriptions: Vec<Subscription>,
-}
-
-impl Render for PlaybackSettings {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let ja = self.session.read(cx).text("ja", "en") == "ja";
-        let t = move |ja_text, en_text| if ja { ja_text } else { en_text };
-        let parent = self.owner.upgrade();
-        let ready = parent
-            .as_ref()
-            .is_some_and(|owner| owner.read(cx).playback_ready(cx));
-        let frozen = parent
-            .as_ref()
-            .is_none_or(|owner| owner.read(cx).sources.read(cx).frozen());
-        let key = self.editors.read(cx).key_for("settings", "default");
-        let editing = key.as_ref().and_then(|key| self.editors.read(cx).view(key));
-        let mode = editing
-            .and_then(|view| view.fields.get("captionGapMode"))
-            .map(String::as_str)
-            .unwrap_or("review");
-        let mode_ready = editing.is_some_and(|view| view.ready) && !self.editors.read(cx).frozen();
-        let mode_error = editing.and_then(|view| view.error.clone());
-        let editor = self.editors.clone();
-        let mode_key = key.clone();
-        let mode_selector = SegmentedControl::new("caption-gap-mode")
-            .options([
-                SegmentedOption::new(
-                    "caption-gap-review",
-                    t("直前の字幕を復習", "Review previous caption"),
-                ),
-                SegmentedOption::new(
-                    "caption-gap-preview",
-                    t("次の字幕を予習", "Preview next caption"),
-                ),
-            ])
-            .selected_index(Some(usize::from(mode == "preview")))
-            .disabled(!mode_ready)
-            .self_start()
-            .accessibility_label(t("字幕のない間", "Between captions"))
-            .on_select(move |ix, _, cx| {
-                let value = if ix == 1 { "preview" } else { "review" };
-                if let Some(key) = &mode_key
-                    && let Some(view) = editor.read(cx).view(key)
-                {
-                    let mut fields = view.fields.clone();
-                    fields.insert("captionGapMode".into(), value.into());
-                    editor.update(cx, |registry, cx| {
-                        registry.change(key, fields, cx);
-                        registry.blur(key, cx);
-                    });
-                }
-            });
-        // A settings window for an old Study entity never displays the replacement
-        // media's tracks or acquires command authority over it.
-        let player = if ready {
-            self.session.read(cx).player.clone()
-        } else {
-            crate::player::PlayerState::default()
-        };
-        let sentence_pause = player.sentence_pause;
-        let tracks = player.tracks;
-        let native_error = parent
-            .as_ref()
-            .and_then(|owner| owner.read(cx).error.clone());
-        let selected_embedded = tracks
-            .iter()
-            .find(|track| track.kind == "sub" && track.selected && !track.external)
-            .and_then(|track| track.ff_index);
-        column().id("playback-settings-body").size_full().overflow_y_scroll().p_6().gap_5().bg(cx.theme().popover)
-            .role(gpui_kit::accesskit::Role::Dialog)
-            .aria_label(t("再生設定", "Playback settings"))
-            .track_focus(&self.focus)
-            // Let the focused dropdown consume Escape before this dialog closes.
-            .on_key_down(|event: &gpui_kit::KeyDownEvent, window, cx| {
-                if event.keystroke.key == "escape"
-                    && !event.is_held
-                    && !event.prefer_character_input
-                    && event.keystroke.modifiers == Default::default()
-                {
-                    cx.stop_propagation();
-                    crate::desktop::dialog::request_close(window, cx);
-                }
-            })
-            .child(row().justify_between()
-                .child(div().text_size(px(24.)).font_weight(gpui_kit::FontWeight::SEMIBOLD).child(t("再生設定","Playback settings")))
-                .child(icon_button("close-playback-settings",IconName::X,t("閉じる","Close")).on_click(|_,window,cx| { crate::desktop::dialog::request_close(window,cx); })))
-            .child(column().gap_2().child(div().text_size(px(14.)).child(t("字幕のない間","Between captions"))).child(mode_selector))
-            .when_some(mode_error,|body,error|body.child(column().gap_2().p_3().bg(cx.theme().button_warning)
-                .child(div().text_color(cx.theme().button_warning_foreground).child(error))
-                .child(compact_button("retry-caption-gap").self_start().label(t("再試行","Retry")).disabled(!mode_ready)
-                    .on_click(cx.listener(move|this,_,_,cx|{if let Some(key)=&key{this.editors.update(cx,|registry,cx|{registry.blur(key,cx);});}})))))
+fn render_playback_settings_popover(
+    session: &Entity<Session>,
+    editors: &Entity<super::super::editors::EditorRegistry>,
+    owner: &WeakEntity<StudyView>,
+    footprint: &Arc<std::sync::Mutex<Option<crate::player::SurfaceRect>>>,
+    cx: &mut Context<gpui_kit::component::popover::PopoverState>,
+) -> gpui_kit::Div {
+    let ja = session.read(cx).text("ja", "en") == "ja";
+    let t = move |ja_text, en_text| if ja { ja_text } else { en_text };
+    let parent = owner.upgrade();
+    let ready = parent
+        .as_ref()
+        .is_some_and(|owner| owner.read(cx).playback_ready(cx));
+    let frozen = parent
+        .as_ref()
+        .is_none_or(|owner| owner.read(cx).sources.read(cx).frozen());
+    let key = editors.read(cx).key_for("settings", "default");
+    let editing = key.as_ref().and_then(|key| editors.read(cx).view(key));
+    let mode = editing
+        .and_then(|view| view.fields.get("captionGapMode"))
+        .map(String::as_str)
+        .unwrap_or("review");
+    let mode_ready = editing.is_some_and(|view| view.ready) && !editors.read(cx).frozen();
+    let mode_error = editing.and_then(|view| view.error.clone());
+    let editor = editors.clone();
+    let mode_key = key.clone();
+    let mode_selector = SegmentedControl::new("caption-gap-mode")
+        .options([
+            SegmentedOption::new(
+                "caption-gap-review",
+                t("直前の字幕を復習", "Review previous"),
+            ),
+            SegmentedOption::new("caption-gap-preview", t("次の字幕を予習", "Preview next")),
+        ])
+        .selected_index(Some(usize::from(mode == "preview")))
+        .disabled(!mode_ready)
+        .self_start()
+        .accessibility_label(t("字幕のない間", "Between captions"))
+        .on_select(move |ix, _, cx| {
+            let value = if ix == 1 { "preview" } else { "review" };
+            if let Some(key) = &mode_key
+                && let Some(view) = editor.read(cx).view(key)
+            {
+                let mut fields = view.fields.clone();
+                fields.insert("captionGapMode".into(), value.into());
+                editor.update(cx, |registry, cx| {
+                    registry.change(key, fields, cx);
+                    registry.blur(key, cx);
+                });
+            }
+        });
+    let player = if ready {
+        session.read(cx).player.clone()
+    } else {
+        crate::player::PlayerState::default()
+    };
+    let sentence_pause = player.sentence_pause;
+    let tracks = player.tracks;
+    let native_error = parent
+        .as_ref()
+        .and_then(|owner| owner.read(cx).error.clone());
+    let selected_embedded = tracks
+        .iter()
+        .find(|track| track.kind == "sub" && track.selected && !track.external)
+        .and_then(|track| track.ff_index);
+    let retry_editors = editors.clone();
+    let retry_key = key.clone();
+    let pause_owner = owner.clone();
+    let embedded_owner = owner.clone();
+    let embedded_session = session.clone();
+    let measured = footprint.clone();
+    let measurement_view = owner.clone();
+    div()
+        .relative()
+        .w(px(380.))
+        .child(
+            column()
+                .id("playback-settings-body")
+                .max_h(px(480.))
+                .overflow_y_scroll()
+                .gap_4()
+                .child(
+                    row()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_size(px(TEXT_SUBHEADING))
+                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                .child(t("再生設定", "Playback settings")),
+                        )
+                        .child(
+                            icon_button(
+                                "close-playback-settings",
+                                IconName::X,
+                                t("閉じる", "Close"),
+                            )
+                            .w(px(30.))
+                            .h(px(30.))
+                            .on_click(
+                                cx.listener(|state, _, window, cx| state.dismiss(window, cx)),
+                            ),
+                        ),
+                )
+                .child(
+                    column()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_size(px(TEXT_CAPTION))
+                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                .child(t("字幕のない間", "Between captions")),
+                        )
+                        .child(mode_selector),
+                )
+                .when_some(mode_error, |body, error| {
+                    body.child(
+                        column()
+                            .gap_2()
+                            .p_3()
+                            .rounded(px(RADIUS_SM))
+                            .bg(cx.theme().button_warning)
+                            .child(div().text_color(cx.theme().button_warning_foreground).child(error))
+                            .child(
+                                compact_button("retry-caption-gap")
+                                    .self_start()
+                                    .label(t("再試行", "Retry"))
+                                    .disabled(!mode_ready)
+                                    .on_click(move |_, _, cx| {
+                                        if let Some(key) = &retry_key {
+                                            retry_editors.update(cx, |registry, cx| {
+                                                registry.blur(key, cx);
+                                            });
+                                        }
+                                    }),
+                            ),
+                    )
+                })
             .children([("audio",t("学習する音声","Study audio")),("sub",t("学習用の字幕ソース","Study subtitle source"))].into_iter().filter_map(|(kind,label)|{
                 let matching=tracks.iter().filter(|track|track.kind==kind).cloned().collect::<Vec<_>>();
                 if matching.is_empty(){return None;}
                 let selected=matching.iter().find(|track|track.selected);
                 let none_selected=selected.is_none();
                 let selected_label=selected.map(track_label).unwrap_or_else(||t("選択なし","None selected").into());
-                let owner=self.owner.clone();
-                Some(column().gap_2().child(div().text_size(px(14.)).child(label))
+                let track_owner=owner.clone();
+                Some(column().gap_2().child(div().text_size(px(TEXT_CAPTION)).font_weight(gpui_kit::FontWeight::MEDIUM).child(label))
                     .child(button(format!("playback-track-{kind}")).icon(IconName::ChevronDown).w_full().label(selected_label).disabled(!ready||frozen)
                         .dropdown_menu(move|mut menu,_,_|{
                             if kind=="sub" {
-                                let owner=owner.clone();
+                                let owner=track_owner.clone();
                                 menu=menu.item(PopupMenuItem::new(t("選択なし","None selected")).checked(none_selected).on_click(move|_,_,cx|{let _=owner.update(cx,|this,cx|this.select_track("sub",0.,cx));}));
                             }
                             for track in &matching {
-                                let id=track.id;let owner=owner.clone();
+                                let id=track.id;let owner=track_owner.clone();
                                 menu=menu.item(PopupMenuItem::new(track_label(track)).checked(track.selected).on_click(move|_,_,cx|{let _=owner.update(cx,|this,cx|this.select_track(kind,id as f64,cx));}));
                             }
                             menu
                         }))
-                    .when(kind=="sub",|body|body.child(muted(t("字幕はプレイヤーの下に表示します。埋め込み字幕はここから学習用に取り込めます。","Captions appear below the player. You can import embedded captions here for study.")))))
+                    .when(kind=="sub",|body|body.child(muted(t("字幕はプレイヤーの下に表示します。埋め込み字幕はここから学習用に取り込めます。","Captions appear below the player. Import embedded tracks here for study.")))))
             }))
             .when_some(selected_embedded,|body,stream_index|body.child(button("use-embedded-study-captions").self_start().label(t("この字幕を学習に使う","Use these captions for study")).disabled(!ready||frozen)
-                .on_click(cx.listener(move|this,_,window,cx|{
-                    let Some(owner)=this.owner.upgrade()else{return;};
+                .on_click(cx.listener(move|state,_,window,cx|{
+                    let Some(owner)=embedded_owner.upgrade()else{return;};
                     if !owner.read(cx).playback_ready(cx)||owner.read(cx).sources.read(cx).frozen(){return;}
                     let media_id=owner.read(cx).media_id.clone();
-                    let session=this.session.clone();
-                    crate::desktop::dialog::close_then(window,cx,move|cx|{session.update(cx,|_,cx|cx.emit(UiEvent::ManageSubtitles{media_id,stream_index}));});
+                    state.dismiss(window, cx);
+                    embedded_session.update(cx,|_,cx|cx.emit(UiEvent::ManageSubtitles{media_id,stream_index}));
                 }))))
             .child(
                 Switch::new("sentence-pause")
@@ -1033,11 +1045,11 @@ impl Render for PlaybackSettings {
                     ))
                     .checked(sentence_pause)
                     .disabled(!ready || frozen)
-                    .on_change(cx.listener(move |this, checked: &bool, _, cx| {
-                        let _ = this.owner.update(cx, |owner, cx| {
+                    .on_change(move |checked: &bool, _, cx| {
+                        let _ = pause_owner.update(cx, |owner, cx| {
                             owner.control("sentence-pause", Some(if *checked { 1. } else { 0. }), cx)
                         });
-                    })),
+                    }),
             )
             .child(muted(t("句読点や字幕の間隔を目安に、字幕の終端で止まります。選択区間の再生・リピートを優先します。","Stops at subtitle ends, using punctuation and gaps to group sentences. Selected ranges and repeat take priority.")))
             .child(
@@ -1126,8 +1138,39 @@ impl Render for PlaybackSettings {
             )
             .when_some(native_error, |body, error| {
                 body.child(Alert::error("playback-native-error", error).small())
-            })
-    }
+            }),
+        )
+        .child(
+            canvas(
+                move |bounds, _, cx| {
+                    let rect = crate::player::SurfaceRect {
+                        x: f32::from(bounds.origin.x) as f64 - 12.,
+                        y: f32::from(bounds.origin.y) as f64 - 12.,
+                        width: f32::from(bounds.size.width) as f64 + 24.,
+                        height: f32::from(bounds.size.height) as f64 + 24.,
+                    };
+                    let changed = {
+                        let mut stored = measured.lock().unwrap();
+                        let changed = stored.as_ref().is_none_or(|old| {
+                            old.x != rect.x
+                                || old.y != rect.y
+                                || old.width != rect.width
+                                || old.height != rect.height
+                        });
+                        if changed {
+                            *stored = Some(rect);
+                        }
+                        changed
+                    };
+                    if changed {
+                        let _ = measurement_view.update(cx, |_, cx| cx.notify());
+                    }
+                },
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .size_full(),
+        )
 }
 enum ShortcutLegend {
     Keys(&'static [&'static str]),
@@ -1140,11 +1183,11 @@ fn render_shortcut_legend(legend: ShortcutLegend, cx: &gpui_kit::App) -> gpui_ki
         div()
             .px_1p5()
             .py_0p5()
-            .rounded(px(4.))
+            .rounded(px(RADIUS_SM))
             .border_1()
             .border_color(cx.theme().border)
             .bg(cx.theme().background)
-            .text_size(px(12.))
+            .text_size(px(TEXT_CAPTION))
             .line_height(gpui_kit::relative(1.))
             .text_color(cx.theme().muted_foreground)
             .child(label)
@@ -1156,7 +1199,7 @@ fn render_shortcut_legend(legend: ShortcutLegend, cx: &gpui_kit::App) -> gpui_ki
                 if index > 0 {
                     group = group.child(
                         div()
-                            .text_size(px(11.))
+                            .text_size(px(TEXT_CAPTION))
                             .text_color(cx.theme().muted_foreground)
                             .child("/"),
                     );
@@ -1170,7 +1213,7 @@ fn render_shortcut_legend(legend: ShortcutLegend, cx: &gpui_kit::App) -> gpui_ki
             .child(kbd_chip(key))
             .child(
                 div()
-                    .text_size(px(11.))
+                    .text_size(px(TEXT_CAPTION))
                     .text_color(cx.theme().muted_foreground)
                     .child("+"),
             )

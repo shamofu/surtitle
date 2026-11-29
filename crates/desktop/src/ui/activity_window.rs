@@ -4,9 +4,7 @@ use super::{ai::AiView, session::Session, style};
 use gpui_kit::assets::IconName;
 use gpui_kit::base::Disableable;
 use gpui_kit::component::ActiveTheme;
-use gpui_kit::{
-    AnyWindowHandle, Context, Entity, FocusHandle, Subscription, Window, div, prelude::*, px,
-};
+use gpui_kit::{Context, Entity, FocusHandle, Subscription, Window, div, prelude::*, px};
 
 pub(super) struct ActivityStatus {
     pub running: usize,
@@ -88,41 +86,24 @@ impl ActivityStatus {
     }
 }
 
-pub(super) struct ActivityWindow {
+type CloseCallback = std::rc::Rc<dyn Fn(&mut Window, &mut gpui_kit::App)>;
+
+pub(super) struct ActivityDrawer {
     session: Entity<Session>,
     content: Entity<AiView>,
     focus: FocusHandle,
     close_focus: FocusHandle,
-    restore_focus: std::rc::Rc<std::cell::Cell<bool>>,
+    on_close: CloseCallback,
     _subscription: Subscription,
 }
 
-impl ActivityWindow {
+impl ActivityDrawer {
     pub fn new(
         session: Entity<Session>,
         content: Entity<AiView>,
-        opener: AnyWindowHandle,
-        previous_focus: Option<FocusHandle>,
-        window: &mut Window,
+        on_close: impl Fn(&mut Window, &mut gpui_kit::App) + 'static,
         cx: &mut Context<Self>,
     ) -> Self {
-        let close_focus = cx.focus_handle();
-        close_focus.focus(window, cx);
-        // The window owns this wrapper; DesktopView owns only a weak reference.
-        // Release covers X/Alt-F4 as well as our Close/Escape actions. A route
-        // link suppresses restoration so its destination keeps its own focus.
-        let restore_focus = std::rc::Rc::new(std::cell::Cell::new(true));
-        let should_restore = restore_focus.clone();
-        crate::desktop::dialog::on_closed(window, cx, move |cx| {
-            if should_restore.get() {
-                let _ = opener.update(cx, |_, window, cx| {
-                    window.activate_window();
-                    if let Some(focus) = previous_focus {
-                        focus.focus(window, cx);
-                    }
-                });
-            }
-        });
         let mut presentation = (
             session.read(cx).text("ja", "en").to_owned(),
             session.read(cx).error.clone(),
@@ -141,20 +122,25 @@ impl ActivityWindow {
             session,
             content,
             focus: cx.focus_handle(),
-            close_focus,
-            restore_focus,
+            close_focus: cx.focus_handle(),
+            on_close: std::rc::Rc::new(on_close),
             _subscription: subscription,
         }
     }
 
-    pub fn navigating(&mut self) {
-        self.restore_focus.set(false);
+    pub fn close_focus(&self) -> FocusHandle {
+        self.close_focus.clone()
+    }
+
+    pub fn contains_focused(&self, window: &Window, cx: &gpui_kit::App) -> bool {
+        self.focus.contains_focused(window, cx)
     }
 }
 
-impl Render for ActivityWindow {
+impl Render for ActivityDrawer {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let session = self.session.read(cx);
+        let on_close = self.on_close.clone();
         style::column()
             .id("activity-window")
             .size_full()
@@ -163,19 +149,17 @@ impl Render for ActivityWindow {
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
             .track_focus(&self.focus)
+            .tab_group()
             .child(
                 style::row()
                     .flex_shrink_0()
                     .justify_between()
-                    .px_6()
+                    .px_5()
                     .py_3()
                     .border_b_1()
                     .border_color(cx.theme().border)
-                    .child(
-                        div()
-                            .text_size(px(24.))
-                            .child(session.text("処理状況", "Activity")),
-                    )
+                    .bg(cx.theme().popover)
+                    .child(style::dialog_title(session.text("処理状況", "Activity")))
                     .child(
                         style::icon_button(
                             "close-activity",
@@ -184,8 +168,8 @@ impl Render for ActivityWindow {
                         )
                         .accessibility_id("activity-close")
                         .track_focus(&self.close_focus)
-                        .on_click(|_, window, cx| {
-                            crate::desktop::dialog::request_close(window, cx);
+                        .on_click(move |_, window, cx| {
+                            on_close(window, cx);
                         }),
                     ),
             )
@@ -193,9 +177,11 @@ impl Render for ActivityWindow {
                 body.child(
                     style::column()
                         .flex_shrink_0()
-                        .px_6()
+                        .px_5()
                         .py_3()
                         .gap_2()
+                        .border_b_1()
+                        .border_color(cx.theme().border)
                         .child(div().text_color(cx.theme().danger).child(session.text(
                             "データを更新できませんでした",
                             "Could not refresh your data",

@@ -379,8 +379,8 @@ impl Render for ManualForm {
             .border_color(theme.border)
             .child(locale_format!(
                 cx,
-                "{target_label} · {} — {} · 版 {}",
-                "{target_label} · {} — {} · revision {}",
+                "{target_label} · {} / {} · 版 {}",
+                "{target_label} · {} / {} · revision {}",
                 policy::timestamp(self.binding.start),
                 policy::timestamp(self.binding.end),
                 self.binding.version

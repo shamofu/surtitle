@@ -699,10 +699,15 @@ impl Render for ReviewDialog {
             .gap_2()
             .border_b_1()
             .border_color(theme.border)
-            .child(div().text_size(px(24.)).child(localized(
-                cx,
-                "AIの保存結果と送信記録 / Saved results and execution history",
-            )))
+            .child(
+                div()
+                    .text_size(px(crate::ui::style::TEXT_HEADING))
+                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                    .child(localized(
+                        cx,
+                        "AIの保存結果と送信記録 / Saved results and execution history",
+                    )),
+            )
             .when_some(media_title, |header, title| {
                 header.child(
                     div()
@@ -895,7 +900,12 @@ impl Render for ReviewDialog {
                         .p_3()
                         .border_1()
                         .border_color(theme.border)
-                        .child(div().text_size(px(18.)).child(candidate.term.clone()))
+                        .child(
+                            div()
+                                .text_size(px(crate::ui::style::TEXT_SUBHEADING))
+                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                .child(candidate.term.clone()),
+                        )
                         .child(candidate.meaning.clone())
                         .child(candidate.example.clone())
                         .child(candidate.explanation.clone())
@@ -928,7 +938,7 @@ impl Render for ReviewDialog {
             let draft = &review.draft;
             review_blocked = review.blocked_reason.clone();
             content = content
-                .child(div().text_size(px(23.)).child(localized(
+                .child(div().text_size(px(crate::ui::style::TEXT_HEADING)).font_weight(gpui_kit::FontWeight::SEMIBOLD).child(localized(
                     cx,
                     "文字起こしの確認 / Transcript review",
                 )))

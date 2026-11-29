@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Presentation around Kit's single interactive button. Only the decorative
-//! surface scales; Kit continues to own focus, input, naming and activation.
+//! Presentation around Kit's single interactive button. Surface colors
+//! transition smoothly on hover and press without scaling button geometry;
+//! Kit continues to own focus, input, naming and activation.
 use super::motion;
 use gpui_kit::base::motion::{Interpolate, transition};
 use gpui_kit::base::{Disableable, Selectable};
@@ -16,7 +17,6 @@ use gpui_kit::{prelude::*, *};
 struct Interaction {
     hovered: bool,
     pressed: bool,
-    releasing: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -50,7 +50,6 @@ pub(crate) struct Button {
     radius: Pixels,
     surface: Option<[Hsla; 3]>,
     motion_id: Option<ElementId>,
-    scale_surface: bool,
 }
 impl Button {
     pub fn new(id: impl Into<ElementId>) -> Self {
@@ -66,7 +65,6 @@ impl Button {
             radius: px(6.),
             surface: None,
             motion_id: None,
-            scale_surface: true,
         }
     }
     pub fn label(mut self, value: impl Into<SharedString>) -> Self {
@@ -136,10 +134,6 @@ impl Button {
     }
     pub fn motion_identity(mut self, id: impl Into<ElementId>) -> Self {
         self.motion_id = Some(id.into());
-        self
-    }
-    pub fn flat_surface(mut self) -> Self {
-        self.scale_surface = false;
         self
     }
 }
@@ -213,34 +207,6 @@ impl RenderOnce for Button {
         }
         let hovered = state.read(cx).hovered;
         let pressed = state.read(cx).pressed;
-        let duration = if pressed {
-            motion::CONTROL_PRESS
-        } else if state.read(cx).releasing {
-            motion::CONTROL_RELEASE
-        } else if hovered {
-            motion::CONTROL_HOVER
-        } else {
-            motion::CONTROL_RELEASE
-        };
-        let scale = if self.scale_surface {
-            transition(
-                (motion_id.clone(), "surface-scale"),
-                if inert {
-                    1.
-                } else if pressed {
-                    0.97
-                } else if hovered {
-                    1.01
-                } else {
-                    1.
-                },
-                motion::enter(duration),
-                window,
-                cx,
-            )
-        } else {
-            1.
-        };
         let theme = cx.theme().clone();
         let style = self.inner.style().clone();
         let explicit_background = style.background.as_ref().and_then(Fill::color);
@@ -275,7 +241,7 @@ impl RenderOnce for Button {
             ),
             ButtonVariant::Ghost | ButtonVariant::Text | ButtonVariant::Link => (
                 theme.transparent,
-                theme.accent,
+                theme.secondary,
                 theme.accent,
                 theme.foreground,
                 theme.transparent,
@@ -335,9 +301,6 @@ impl RenderOnce for Button {
                 .size_full()
                 .on_hover(move |hovered, window, cx| {
                     hover_state.update(cx, |state, _| {
-                        if state.hovered != *hovered {
-                            state.releasing = false;
-                        }
                         state.hovered = *hovered;
                     });
                     window.refresh();
@@ -365,14 +328,12 @@ impl RenderOnce for Button {
                     }
                     press_state.update(cx, |state, _| {
                         state.pressed = true;
-                        state.releasing = false;
                     });
                     window.refresh();
                 })
                 .on_mouse_up(MouseButton::Left, move |_, window, cx| {
                     release_state.update(cx, |state, _| {
                         state.pressed = false;
-                        state.releasing = true;
                     });
                     window.refresh();
                 })
@@ -380,7 +341,6 @@ impl RenderOnce for Button {
                     outside_state.update(cx, |state, _| {
                         state.pressed = false;
                         state.hovered = false;
-                        state.releasing = true;
                     });
                     window.refresh();
                 })
@@ -388,7 +348,6 @@ impl RenderOnce for Button {
                     if !event.is_held && matches!(event.keystroke.key.as_str(), "enter" | "space") {
                         key_press_state.update(cx, |state, _| {
                             state.pressed = true;
-                            state.releasing = false;
                         });
                         window.refresh();
                     }
@@ -397,7 +356,6 @@ impl RenderOnce for Button {
                     if matches!(event.keystroke.key.as_str(), "enter" | "space") {
                         key_release_state.update(cx, |state, _| {
                             state.pressed = false;
-                            state.releasing = true;
                         });
                         window.refresh();
                     }
@@ -407,8 +365,6 @@ impl RenderOnce for Button {
         Surface {
             child,
             observer,
-            scale,
-            scale_surface: self.scale_surface,
             background: background.opacity(style.opacity.unwrap_or(1.)),
             border: border_color.opacity(style.opacity.unwrap_or(1.)),
             radius: self.radius,
@@ -424,8 +380,6 @@ impl RenderOnce for Button {
 struct Surface {
     child: AnyElement,
     observer: Option<AnyElement>,
-    scale: f32,
-    scale_surface: bool,
     background: Background,
     border: Hsla,
     radius: Pixels,
@@ -501,16 +455,6 @@ impl Element for Surface {
         if let Some(observer) = &mut self.observer {
             observer.paint(window, cx);
         }
-        let decoration = if self.scale_surface {
-            let dx = (bounds.size.width * (self.scale - 1.)).clamp(px(-4.), px(2.));
-            let dy = (bounds.size.height * (self.scale - 1.)).clamp(px(-2.), px(1.));
-            Bounds::new(
-                bounds.origin - point(dx * 0.5, dy * 0.5),
-                size(bounds.size.width + dx, bounds.size.height + dy),
-            )
-        } else {
-            bounds
-        };
         let rem_size = window.rem_size();
         let edge = |value: Option<AbsoluteLength>| match value {
             Some(value) => value.to_pixels(rem_size),
@@ -523,7 +467,7 @@ impl Element for Surface {
             }
         };
         window.paint_quad(
-            fill(decoration, self.background)
+            fill(bounds, self.background)
                 .corner_radii(self.radius)
                 .border_widths(Edges {
                     top: edge(self.border_widths.top),

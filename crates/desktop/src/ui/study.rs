@@ -11,7 +11,6 @@ use super::{
 use crate::{application::changes::ChangeDomain, commands, player::Bounds};
 use gpui_kit::Focusable;
 use gpui_kit::assets::IconName;
-use gpui_kit::base::motion::Presence;
 use gpui_kit::base::{Disableable, TestSupportExt};
 use gpui_kit::component::{
     ActiveTheme, Icon, InteractiveElementExt as _, Sizable,
@@ -30,7 +29,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::{
     AppContext, Axis, Context, DragMoveEvent, Entity, Subscription, Window, canvas, div,
-    prelude::*, px, rgb, uniform_list,
+    prelude::*, px, rgb,
 };
 use std::{collections::BTreeSet, sync::Arc};
 use surtitle_core::SubtitleSegment;
@@ -88,8 +87,7 @@ pub(crate) struct StudyView {
     clear_retained_after_up: bool,
     follow: bool,
     last_caption: Option<usize>,
-    list_scroll: gpui_kit::UniformListScrollHandle,
-    transcript_motion: super::list_motion::ListMotion,
+    list: gpui_kit::ListState,
     rebind_request: Option<String>,
     search: Entity<InputState>,
     marked_only: bool,
@@ -112,6 +110,7 @@ pub(crate) struct StudyView {
     candidates_error: Option<String>,
     candidate_busy: bool,
     rate_footprint: Arc<std::sync::Mutex<Option<crate::player::SurfaceRect>>>,
+    settings_footprint: Arc<std::sync::Mutex<Option<crate::player::SurfaceRect>>>,
     rate_open: bool,
     settings_open: bool,
     meaning_cues: Vec<SubtitleSegment>,
@@ -263,9 +262,7 @@ impl StudyView {
                             && let Some(index) =
                                 current.and_then(|index| this.visible.binary_search(&index).ok())
                         {
-                            this.transcript_motion.settle();
-                            this.list_scroll
-                                .scroll_to_item(index, gpui_kit::ScrollStrategy::Center);
+                            this.list.scroll_to_reveal_item(index);
                         }
                         this.last_caption = current;
                         cx.notify();
@@ -332,8 +329,7 @@ impl StudyView {
             clear_retained_after_up: false,
             follow: memo.as_ref().is_none_or(|memo| memo.follow),
             last_caption: None,
-            list_scroll: gpui_kit::UniformListScrollHandle::new(),
-            transcript_motion: Default::default(),
+            list: gpui_kit::ListState::new(0, gpui_kit::ListAlignment::Top, px(600.)),
             rebind_request: None,
             search,
             marked_only: memo.as_ref().is_some_and(|memo| memo.marked_only),
@@ -356,6 +352,7 @@ impl StudyView {
             candidates_error: None,
             candidate_busy: false,
             rate_footprint: Default::default(),
+            settings_footprint: Default::default(),
             rate_open: false,
             settings_open: false,
             meaning_cues: vec![],
@@ -494,46 +491,42 @@ impl StudyView {
         ))
     }
     fn filter(&mut self, cx: &mut Context<Self>) {
-        self.transcript_motion.settle();
         self.visible = self.projected_rows(cx);
+        self.list
+            .splice(0..self.list.item_count(), self.visible.len());
         cx.notify();
     }
-    fn filter_from_user(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn filter_from_user(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         self.follow = false;
-        // A queued follow request must not override the new user-owned anchor.
-        self.list_scroll.0.borrow_mut().deferred_scroll_to_item = None;
         let next = self.projected_rows(cx);
         if next == self.visible {
             cx.notify();
             return;
         }
-        let scroll = self.list_scroll.0.borrow();
-        let (top, _) = scroll.base_handle.logical_scroll_top();
-        if let (Some(source), Some(item)) = (self.visible.get(top), scroll.last_item_size)
-            && !next.is_empty()
-        {
-            // Both projections are sorted source indices, so the insertion
-            // point is the nearest surviving successor, then predecessor.
-            let anchor = next
-                .binary_search(source)
-                .unwrap_or_else(|index| index.min(next.len() - 1));
-            let offset = scroll.base_handle.offset();
-            let within = offset.y + item.item.height * top as f32;
-            scroll.base_handle.set_offset(gpui_kit::point(
-                offset.x,
-                within - item.item.height * anchor as f32,
-            ));
-        }
+        let top = self.list.logical_scroll_top();
+        let anchor = self
+            .visible
+            .get(top.item_ix)
+            .filter(|_| !next.is_empty())
+            .map(|source| {
+                // Both projections are sorted source indices, so the insertion
+                // point is the nearest surviving successor, then predecessor.
+                next.binary_search(source)
+                    .unwrap_or_else(|index| index.min(next.len() - 1))
+            });
         self.visible = next;
-        self.transcript_motion
-            .viewport(window.viewport_size(), scroll.base_handle.offset());
-        drop(scroll);
-        self.transcript_motion.filter_changed();
+        self.list
+            .splice(0..self.list.item_count(), self.visible.len());
+        if let Some(index) = anchor {
+            self.list.scroll_to(gpui_kit::ListOffset {
+                item_ix: index,
+                offset_in_item: top.offset_in_item,
+            });
+        }
         self.save_study_memo(cx);
         cx.notify();
     }
     fn follow_playback(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.transcript_motion.settle();
         if let Some(index) = self.current_caption(cx) {
             if self.visible.binary_search(&index).is_err() {
                 self.marked_only = false;
@@ -542,8 +535,10 @@ impl StudyView {
                 self.filter(cx);
             }
             if let Ok(row) = self.visible.binary_search(&index) {
-                self.list_scroll
-                    .scroll_to_item(row, gpui_kit::ScrollStrategy::Center);
+                self.list.scroll_to(gpui_kit::ListOffset {
+                    item_ix: row,
+                    offset_in_item: px(0.),
+                });
             }
         }
         self.follow = true;
@@ -603,9 +598,10 @@ impl StudyView {
                     }
                 }
                 if let Ok(row) = self.visible.binary_search(&index) {
-                    self.transcript_motion.settle();
-                    self.list_scroll
-                        .scroll_to_item(row, gpui_kit::ScrollStrategy::Center);
+                    self.list.scroll_to(gpui_kit::ListOffset {
+                        item_ix: row,
+                        offset_in_item: px(0.),
+                    });
                 }
             }
             self.applied_scroll_target = Some(target.clone());
@@ -1033,10 +1029,6 @@ impl Render for StudyView {
             window,
             cx,
         );
-        let entry = Presence::new("study-chrome-entry", true)
-            .transition(motion::enter(motion::ENTER))
-            .sample(window, cx)
-            .progress;
         if self.companion_visible && !subtitle_panel {
             // Fullscreen can hide the panel independently of its toggle. Retire
             // its copy selection and focus before the old tree becomes inert.
@@ -1091,7 +1083,8 @@ impl Render for StudyView {
         let caption = current.and_then(|index| self.segments.get(index)).cloned();
         let caption_source = caption.as_ref().map(|cue| cue.id.clone());
         let surface_services = backend.state.clone();
-        let popup_footprint = self.rate_footprint.clone();
+        let rate_footprint = self.rate_footprint.clone();
+        let settings_footprint = self.settings_footprint.clone();
         let show_surface = self.playback_ready(cx);
         let video = div()
             .id("player-viewport")
@@ -1111,6 +1104,19 @@ impl Render for StudyView {
                             let _ = surface_services.hide_player_surface();
                             return;
                         }
+                        let mut occlusions = Vec::new();
+                        if let Some(rect) = rate_footprint.lock().unwrap().clone() {
+                            occlusions.push(crate::player::SurfaceOcclusion {
+                                rect,
+                                border_radius: RADIUS_LG as f64,
+                            });
+                        }
+                        if let Some(rect) = settings_footprint.lock().unwrap().clone() {
+                            occlusions.push(crate::player::SurfaceOcclusion {
+                                rect,
+                                border_radius: RADIUS_LG as f64,
+                            });
+                        }
                         let _ = surface_services.set_player_bounds(Bounds {
                             x: f32::from(rect.origin.x) as f64,
                             y: f32::from(rect.origin.y) as f64,
@@ -1118,16 +1124,7 @@ impl Render for StudyView {
                             height: f32::from(rect.size.height) as f64,
                             scale_factor: window.scale_factor() as f64,
                             clip: None,
-                            occlusions: popup_footprint
-                                .lock()
-                                .unwrap()
-                                .clone()
-                                .into_iter()
-                                .map(|rect| crate::player::SurfaceOcclusion {
-                                    rect,
-                                    border_radius: 12.,
-                                })
-                                .collect(),
+                            occlusions,
                             input_blocked: false,
                         });
                     },
@@ -1185,59 +1182,50 @@ impl Render for StudyView {
         let transport = div()
             .id("study-chrome-transport")
             .test_support()
-            .relative()
-            .top(px(8. * (1. - entry)))
-            .opacity(entry)
             .flex_shrink_0()
             .child(self.transport(&player, playback_disabled, window.is_fullscreen(), cx));
-        self.transcript_motion.viewport(
-            window.viewport_size(),
-            self.list_scroll.0.borrow().base_handle.offset(),
-        );
-        self.transcript_motion.begin_layout();
-        let row_motion = self.transcript_motion.clone();
-        let rows = uniform_list("subtitle-list", visible.len(), {
+        if self.list.item_count() != visible.len() {
+            self.list.splice(0..self.list.item_count(), visible.len());
+        }
+        let rows = gpui_kit::list(self.list.clone(), {
             let visible = visible.clone();
-            move |range, _, cx| {
-            range
-                .map(|visible_row| {
-                    let index = visible[visible_row];
-                    let cue = &segments[index];
-                    let select_view = view.clone();
-                    let play_view = view.clone();
-                    let time_play_view = view.clone();
-                    let meaning_view = view.clone();
-                    let inspect_view = view.clone();
-                    let save_view = view.clone();
-                    let selection_view = view.clone();
-                    let id = cue.id.clone();
-                    let time_id = id.clone();
-                    let selection_id = id.clone();
-                    let is_current = current == Some(index);
-                    let is_selected = selected.contains(&index);
-                    row_motion.row(cue.id.clone(), div()
-                        .id(format!("cue-row-{}", cue.id))
-                        .test_support()
-                        .role(gpui_kit::Role::Group)
-                        .w_full()
-                        .min_w(px(0.))
-                        .h(px(108.))
-                        .border_b_1()
-                        .border_color(cx.theme().border)
-                        .bg(if is_selected {
-                            cx.theme().accent
-                        } else if is_current {
-                            cx.theme().primary.opacity(0.08)
-                        } else {
-                            cx.theme().popover
-                        })
-                        .child(
-                            row()
-                                .size_full()
-                                .items_start()
-                                .gap_3()
-                                .px_3()
-                                .py_2()
+            move |visible_row, _, cx| {
+                let index = visible[visible_row];
+                let cue = &segments[index];
+                let select_view = view.clone();
+                let play_view = view.clone();
+                let time_play_view = view.clone();
+                let meaning_view = view.clone();
+                let inspect_view = view.clone();
+                let save_view = view.clone();
+                let selection_view = view.clone();
+                let id = cue.id.clone();
+                let time_id = id.clone();
+                let selection_id = id.clone();
+                let is_current = current == Some(index);
+                let is_selected = selected.contains(&index);
+                div()
+                    .id(format!("cue-row-{}", cue.id))
+                    .test_support()
+                    .role(gpui_kit::Role::Group)
+                    .w_full()
+                    .min_w(px(0.))
+                    .border_b_1()
+                    .border_color(cx.theme().border)
+                    .bg(if is_selected {
+                        cx.theme().accent
+                    } else if is_current {
+                        cx.theme().primary.opacity(0.08)
+                    } else {
+                        cx.theme().popover
+                    })
+                    .child(
+                        row()
+                            .w_full()
+                            .items_start()
+                            .gap_3()
+                            .px_3()
+                            .py_2p5()
                                 .when(is_current, |this| {
                                     this.border_l(px(3.)).border_color(cx.theme().primary)
                                 })
@@ -1274,8 +1262,8 @@ impl Render for StudyView {
                                                 .id(format!("cue-time-{}", cue.id))
                                                 .test_support()
                                                 .px_1()
-                                                .rounded(px(4.))
-                                                .text_size(px(12.))
+                                                .rounded(px(RADIUS_SM))
+                                                .text_size(px(TEXT_CAPTION))
                                                 .text_color(cx.theme().muted_foreground)
                                                 .font_features(tabular_numbers())
                                                 .when(!playback_disabled, |this| {
@@ -1302,7 +1290,6 @@ impl Render for StudyView {
                                     column()
                                         .flex_1()
                                         .min_w(px(0.))
-                                        .h(px(92.))
                                         .gap_1()
                                         .child(
                                             div()
@@ -1311,8 +1298,9 @@ impl Render for StudyView {
                                                 .role(gpui_kit::accesskit::Role::Group)
                                                 .accessibility_id(format!("cue-scroll-{}", cue.id))
                                                 .aria_label(t("字幕本文", "Subtitle text"))
-                                                .flex_1()
-                                                .min_h(px(0.))
+                                                .w_full()
+                                                .min_w(px(0.))
+                                                .max_h(px(180.))
                                                 .overflow_y_scroll()
                                                 .on_click(move |event, window, cx| {
                                                     let dragged = matches!(
@@ -1604,15 +1592,12 @@ impl Render for StudyView {
                                                 ),
                                         ),
                                 ),
-                        ))
-                })
-                .collect::<Vec<_>>()
-        }})
-        // A transcript wraps within its companion; the UniformList default
-        // measures the widest row and would push actions beyond the window.
-        .with_horizontal_sizing_behavior(gpui_kit::ListHorizontalSizingBehavior::FitList)
-        .track_scroll(&self.list_scroll)
+                        )
+                        .into_any_element()
+            }
+        })
         .w_full()
+        .min_w(px(0.))
         .flex_1()
         .min_h(px(0.));
         let query_empty = self.search.read(cx).value().is_empty();
@@ -1685,7 +1670,7 @@ impl Render for StudyView {
                             .label(t("注意のある箇所だけ表示", "Show marked passages only"))
                             .checked(self.marked_only)
                             .disabled(!self.marked_only && !self.has_marked)
-                            .text_size(px(12.))
+                            .text_size(px(TEXT_CAPTION))
                             .on_change(cx.listener(|this, checked: &bool, window, cx| {
                                 this.marked_only = *checked;
                                 this.follow = false;
@@ -1698,7 +1683,7 @@ impl Render for StudyView {
                                 .ghost()
                                 .h(px(26.))
                                 .px(px(6.))
-                                .text_size(px(12.))
+                                .text_size(px(TEXT_CAPTION))
                                 .label(t("リセット", "Reset"))
                                 .accessibility_label(t("絞り込みをリセット", "Reset filters"))
                                 .on_click(cx.listener(|this, _, window, cx| {
@@ -1798,7 +1783,6 @@ impl Render for StudyView {
                                                         "Import SRT / VTT",
                                                     ))
                                                     .w_full()
-                                                    .flat_surface()
                                                     .disabled(frozen)
                                                     .on_click(cx.listener(|this, _, _, cx| {
                                                         this.import_subtitles(cx)
@@ -1812,7 +1796,6 @@ impl Render for StudyView {
                                                         "Manage media / embedded tracks",
                                                     ))
                                                     .w_full()
-                                                    .flat_surface()
                                                     .disabled(frozen)
                                                     .on_click(cx.listener(|this, _, _, cx| {
                                                         let id = this.media_id.clone();
@@ -1829,7 +1812,6 @@ impl Render for StudyView {
                                                         "Transcribe with AI",
                                                     ))
                                                     .w_full()
-                                                    .flat_surface()
                                                     .disabled(frozen)
                                                     .on_click(cx.listener(
                                                         |this, _, window, cx| {
@@ -1899,7 +1881,7 @@ impl Render for StudyView {
                         .bg(cx.theme().accent)
                         .child(
                             div()
-                                .text_size(px(12.))
+                                .text_size(px(TEXT_CAPTION))
                                 .font_features(tabular_numbers())
                                 .child(if japanese {
                                     format!("{count} 件選択中")
@@ -1930,7 +1912,7 @@ impl Render for StudyView {
                     .border_color(cx.theme().border)
                     .child(
                         div()
-                            .text_size(px(12.))
+                            .text_size(px(TEXT_CAPTION))
                             .text_color(cx.theme().muted_foreground)
                             .child(t(
                                 "本文で確認、時刻から再生",
@@ -1962,7 +1944,7 @@ impl Render for StudyView {
                                     t("再生位置に戻る", "Follow playback"),
                                 ],
                             ))
-                            .text_size(px(12.))
+                            .text_size(px(TEXT_CAPTION))
                             .on_click(
                                 cx.listener(|this, _, window, cx| this.follow_playback(window, cx)),
                             ),
@@ -2250,6 +2232,7 @@ impl Render for StudyView {
                                                         );
                                                         this.show_translation =
                                                             !this.show_translation;
+                                                        this.list.remeasure();
                                                         this.save_study_memo(cx);
                                                         cx.notify();
                                                     })),
@@ -2476,6 +2459,7 @@ impl Render for StudyView {
                         && !event.prefer_character_input
                         && window.is_fullscreen()
                         && !this.rate_open
+                        && !this.settings_open
                         && !this.search.read(cx).focus_handle(cx).is_focused(window)
                     {
                         this.control("fullscreen", Some(0.), cx);
@@ -2488,6 +2472,7 @@ impl Render for StudyView {
                         && !event.prefer_character_input
                         && !window.is_fullscreen()
                         && !this.rate_open
+                        && !this.settings_open
                         && gpui_kit::base::active_focus_trap(window, cx).is_none()
                     {
                         use gpui_kit::EntityInputHandler;
@@ -2555,6 +2540,7 @@ impl Render for StudyView {
                         }
                         "t" if !event.is_held => {
                             this.show_translation = !this.show_translation;
+                            this.list.remeasure();
                             this.save_study_memo(cx);
                             cx.notify();
                         }
@@ -2685,14 +2671,14 @@ impl Render for StudyView {
                 .child(div().flex_1().child(t("AI依頼の新しい出典を選んでください。モデル設定と入力は保持されています。","Select new source subtitles for the saved AI request.")))
                 .child(button("confirm-ai-source").primary().label(t("選択した字幕を使う","Use selected subtitles")).disabled(self.selected.is_empty()||self.sources.read(cx).frozen()).on_click(cx.listener(|this,_,_,cx|this.confirm_ai_source(cx))))
                 .child(button("cancel-ai-rebind").label(t("選び直しを終了","Cancel reselection")).on_click(cx.listener(|this,_,_,cx|{this.rebind_request=None;cx.notify();})))))
-            .child(row().id("study-chrome-heading").test_support().relative().top(px(8. * (1. - entry))).opacity(entry).h(px(48.)).flex_shrink_0().gap_4()
+            .child(row().id("study-chrome-heading").test_support().h(px(44.)).flex_shrink_0().gap_3()
                 .child(icon_button("study-back",IconName::ArrowLeft,t("ライブラリへ","Back to library"))
                     .on_click(cx.listener(|this,_,_,cx|this.session.update(cx,|session,cx|session.navigate(super::session::Route::Library,cx)))))
                 .child(column().flex_1().min_w(px(0.)).gap_0()
-                    .child(div().text_size(px(20.)).font_weight(gpui_kit::FontWeight::SEMIBOLD).truncate().child(title_text))
+                    .child(div().text_size(px(TEXT_HEADING)).font_weight(gpui_kit::FontWeight::SEMIBOLD).truncate().child(title_text))
                     .child(div().id("player-metadata").test_support().role(gpui_kit::accesskit::Role::Label).accessibility_id("player-metadata")
                         .aria_value(format!("{} · {} × {}",timestamp(player.duration_ms),player.video_width,player.video_height))
-                        .child(div().text_size(px(13.)).text_color(cx.theme().muted_foreground).child(format!("{} / {}",language_name(self.session.read(cx).snapshot.as_ref().and_then(|s|s.media.iter().find(|m|m.id==self.media_id)).map(|m|m.learning_language.as_str()).unwrap_or("en"),japanese),timestamp(player.duration_ms)))))))
+                        .child(div().text_size(px(TEXT_CAPTION)).text_color(cx.theme().muted_foreground).font_features(tabular_numbers()).child(format!("{} / {}",language_name(self.session.read(cx).snapshot.as_ref().and_then(|s|s.media.iter().find(|m|m.id==self.media_id)).map(|m|m.learning_language.as_str()).unwrap_or("en"),japanese),timestamp(player.duration_ms)))))))
             .child(content)
             .when_some(self.load_error.clone(), |body, error| {
                 body.child(

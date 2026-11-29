@@ -9,13 +9,9 @@ use std::{cell::Cell, rc::Rc};
 struct IdleMotion {
     value: f32,
     reversed: bool,
-    rows: crate::ui::list_motion::ListMotion,
 }
 impl Render for IdleMotion {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.rows
-            .viewport(window.viewport_size(), point(px(0.), px(0.)));
-        self.rows.begin_layout();
         let fill = crate::ui::motion_controls::progress("idle-task", self.value, window, cx);
         let reveal = crate::ui::motion::reveal(
             "idle-reveal",
@@ -46,25 +42,6 @@ impl Render for IdleMotion {
                     .h(px(8.))
                     .w(px(100. * reveal)),
             )
-            .children(
-                if self.reversed {
-                    ["idle-b", "idle-a"]
-                } else {
-                    ["idle-a", "idle-b"]
-                }
-                .into_iter()
-                .map(|id| {
-                    self.rows.row(
-                        id,
-                        div()
-                            .id(id)
-                            .test_support()
-                            .w(px(200.))
-                            .h(px(60.))
-                            .flex_shrink_0(),
-                    )
-                }),
-            )
     }
 }
 
@@ -93,7 +70,6 @@ fn static_decorations_stop_requesting_frames_after_completion_and_midflight_redu
     let view = cx.new(|_| IdleMotion {
         value: 0.2,
         reversed: false,
-        rows: Default::default(),
     });
     let (_, visual) = cx.add_window_view(|window, app| Root::new(view.clone(), window, app));
     visual.update(|window, app| {
@@ -105,7 +81,6 @@ fn static_decorations_stop_requesting_frames_after_completion_and_midflight_redu
         view.update(app, |view, cx| {
             view.value = 0.8;
             view.reversed = true;
-            view.rows.filter_changed();
             cx.notify();
         });
         window.hover("idle-button", app);
@@ -121,7 +96,6 @@ fn static_decorations_stop_requesting_frames_after_completion_and_midflight_redu
         view.update(app, |view, cx| {
             view.value = 0.4;
             view.reversed = false;
-            view.rows.filter_changed();
             cx.notify();
         });
         window.pointer_move(point(px(300.), px(250.)), None, app);
@@ -145,30 +119,11 @@ fn static_decorations_stop_requesting_frames_after_completion_and_midflight_redu
 }
 
 #[gpui_kit::test]
-fn main_navigation_midflight_reduction_settles_and_does_not_replay(cx: &mut TestAppContext) {
+fn main_navigation_switches_pages_immediately_without_horizontal_carousel(cx: &mut TestAppContext) {
     let harness = Harness::open(cx);
     cx.update(|app| app.set_reduce_motion(false));
     cx.update_window(harness.window, |_, window, app| {
-        window.click("settings", app)
-    })
-    .unwrap();
-    cx.executor().advance_clock(Duration::from_millis(90));
-    cx.update_window(harness.window, |_, window, app| {
-        window.render_frame(app);
-        let moving = window.find(("main-page", 3usize)).bounds();
-        assert!(moving.left() > px(0.) && moving.left() < window.viewport_size().width);
-        assert!(window.try_find(("main-page", 0usize)).is_some());
-        app.set_reduce_motion(true);
-        window.render_frame(app);
-        assert_eq!(window.find(("main-page", 3usize)).bounds().left(), px(0.));
-        assert!(window.try_find(("main-page", 0usize)).is_none());
-        app.set_reduce_motion(false);
-        window.render_frame(app);
-        assert_eq!(window.find(("main-page", 3usize)).bounds().left(), px(0.));
-    })
-    .unwrap();
-    cx.executor().advance_clock(Duration::from_millis(400));
-    cx.update_window(harness.window, |_, window, app| {
+        window.click("settings", app);
         window.render_frame(app);
         assert_eq!(window.find(("main-page", 3usize)).bounds().left(), px(0.));
         assert!(window.try_find(("main-page", 0usize)).is_none());
@@ -178,9 +133,7 @@ fn main_navigation_midflight_reduction_settles_and_does_not_replay(cx: &mut Test
 }
 
 #[gpui_kit::test]
-fn preedit_navigation_does_not_dispatch_text_to_the_retained_outgoing_input(
-    cx: &mut TestAppContext,
-) {
+fn preedit_navigation_does_not_dispatch_text_to_the_outgoing_input(cx: &mut TestAppContext) {
     let harness = Harness::open(cx);
     cx.update(|app| app.set_reduce_motion(false));
     let input = cx
@@ -210,11 +163,9 @@ fn preedit_navigation_does_not_dispatch_text_to_the_retained_outgoing_input(
     });
     cx.update_window(harness.window, |_, window, app| {
         window.render_frame(app);
-        assert!(window.find(("main-page", 0usize)).visible());
+        assert!(window.try_find(("main-page", 0usize)).is_none());
         assert_eq!(window.find("settings").focused(), Some(true));
         let previous = input.read(app).value().to_string();
-        // This goes through the installed window handler, never a handler
-        // manufactured for the stale input after navigation.
         window.input("追加", app);
         assert_eq!(input.read(app).value().as_str(), previous);
         assert!(window.focused_input(app).is_none());
@@ -290,9 +241,7 @@ fn already_open_tooltip_is_removed_when_its_owner_becomes_inert(cx: &mut TestApp
 }
 
 #[gpui_kit::test]
-fn programmatic_navigation_hands_off_focus_before_the_outgoing_page_leaves(
-    cx: &mut TestAppContext,
-) {
+fn programmatic_navigation_hands_off_focus_immediately(cx: &mut TestAppContext) {
     let harness = Harness::open(cx);
     cx.update(|app| app.set_reduce_motion(false));
     cx.update_window(harness.window, |_, window, app| {
@@ -315,13 +264,13 @@ fn programmatic_navigation_hands_off_focus_before_the_outgoing_page_leaves(
     });
     cx.update_window(harness.window, |_, window, app| {
         window.render_frame(app);
-        assert!(window.find(("main-page", 0usize)).visible());
+        assert!(window.try_find(("main-page", 0usize)).is_none());
         assert_eq!(window.find("settings").focused(), Some(true));
         window.press("shift-tab", app);
         assert_eq!(
             window.find("review").focused(),
             Some(true),
-            "Tab remains routed through the fixed header during the slide"
+            "Tab remains routed through the fixed header after navigation"
         );
     })
     .unwrap();
@@ -346,7 +295,7 @@ fn fullscreen_navigation_keeps_tab_routed_when_the_header_is_hidden(cx: &mut Tes
         assert!(window.try_find("library").is_none(), "header is unmounted");
         window.press("tab", app);
         assert_eq!(
-            window.find("open-import").focused(),
+            window.find("library-transfer").focused(),
             Some(true),
             "fullscreen navigation must retain a live Tab dispatch path"
         );
@@ -356,7 +305,7 @@ fn fullscreen_navigation_keeps_tab_routed_when_the_header_is_hidden(cx: &mut Tes
 }
 
 #[gpui_kit::test]
-fn actual_navigation_retains_page_geometry_and_keeps_header_operable(cx: &mut TestAppContext) {
+fn actual_navigation_switches_routes_cleanly_and_keeps_header_operable(cx: &mut TestAppContext) {
     let harness = Harness::open(cx);
     cx.update(|app| app.set_reduce_motion(false));
     let header = cx
@@ -365,71 +314,27 @@ fn actual_navigation_retains_page_geometry_and_keeps_header_operable(cx: &mut Te
             window.find("settings").bounds()
         })
         .unwrap();
-    for (nav, index, elapsed) in [
-        ("settings", 3usize, 90),
-        ("review", 2, 45),
-        ("library", 0, 110),
-        ("cards", 1, 400),
+    for (nav, index) in [
+        ("settings", 3usize),
+        ("review", 2),
+        ("library", 0),
+        ("cards", 1),
     ] {
         cx.update_window(harness.window, |_, window, app| {
-            let before: Vec<_> = (0usize..4)
-                .filter_map(|id| {
-                    window
-                        .try_find(("main-page", id))
-                        .map(|page| (id, page.bounds()))
-                })
-                .collect();
             window.click(nav, app);
             window.render_frame(app);
             assert_eq!(window.find("settings").bounds(), header);
-            for (id, bounds) in before {
-                if bounds.right() > px(0.) && bounds.left() < window.viewport_size().width {
-                    assert_eq!(
-                        window.find(("main-page", id)).bounds(),
-                        bounds,
-                        "navigation moved a retained page before time advanced"
-                    );
-                }
-            }
-            assert!(window.try_find(("main-page", index)).is_some());
+            let page = window.find(("main-page", index)).bounds();
+            assert_eq!(page.left(), px(0.));
+            assert_eq!(page.right(), window.viewport_size().width);
+            assert!(
+                (0usize..4)
+                    .filter(|id| *id != index)
+                    .all(|id| window.try_find(("main-page", id)).is_none())
+            );
         })
         .unwrap();
-        for _ in 0..elapsed / 5 {
-            cx.executor().advance_clock(Duration::from_millis(5));
-            cx.run_until_parked();
-            cx.update_window(harness.window, |_, window, app| {
-                window.render_frame(app);
-                let mut pages: Vec<_> = (0usize..4)
-                    .filter_map(|id| window.try_find(("main-page", id)).map(|page| page.bounds()))
-                    .collect();
-                pages.sort_by(|a, b| f32::from(a.left()).total_cmp(&f32::from(b.left())));
-                let mut edge = px(0.);
-                for page in pages {
-                    if page.right() <= px(0.) || page.left() >= window.viewport_size().width {
-                        continue;
-                    }
-                    assert!(
-                        page.left() <= edge + px(0.1),
-                        "page gap: {page:?}, previous edge {edge:?}"
-                    );
-                    edge = edge.max(page.right());
-                }
-                assert!(edge >= window.viewport_size().width - px(0.1));
-            })
-            .unwrap();
-        }
     }
-    cx.update_window(harness.window, |_, window, app| {
-        app.set_reduce_motion(true);
-        window.render_frame(app);
-        assert_eq!(window.find(("main-page", 1usize)).bounds().left(), px(0.));
-        assert!(
-            [0usize, 2, 3]
-                .into_iter()
-                .all(|id| window.try_find(("main-page", id)).is_none())
-        );
-    })
-    .unwrap();
     harness.close(cx);
 }
 

@@ -641,7 +641,7 @@ impl Render for RequestDialog {
             .gap_2()
             .border_b_1()
             .border_color(theme.border)
-            .child(div().text_size(px(24.)).child(localized(cx, "AIの見積もり / AI estimate")))
+            .child(div().text_size(px(crate::ui::style::TEXT_HEADING)).font_weight(gpui_kit::FontWeight::SEMIBOLD).child(localized(cx, "AIの見積もり / AI estimate")))
             .child(div().font_weight(gpui_kit::FontWeight::SEMIBOLD).child(name))
             .child(
                 div()

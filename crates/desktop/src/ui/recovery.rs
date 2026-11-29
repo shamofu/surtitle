@@ -262,12 +262,11 @@ impl Render for RecoveryView {
             .child(muted(t("以前の入力を確認して再開できます。出典が変わった内容や保存済みの記録は自動適用されません。", "Review input before continuing; changed sources and archived text are never applied automatically.")))
             .child(row().items_start().flex_1().min_h(px(0.))
                 .child(column().id("recovery-list").w(px(300.)).h_full().overflow_y_scroll().gap_2()
-                    .child(state_message(if self.loading {t("読み込み中…", "Loading…")} else {t("未完了の入力はありません", "No unfinished input")}, &[t("読み込み中…", "Loading…"),t("未完了の入力はありません", "No unfinished input")]).text_size(px(13.)).opacity(0.75).when(!self.loading && !self.rows.is_empty(), |status| status.invisible()))
+                    .child(state_message(if self.loading {t("読み込み中…", "Loading…")} else {t("未完了の入力はありません", "No unfinished input")}, &[t("読み込み中…", "Loading…"),t("未完了の入力はありません", "No unfinished input")]).text_size(px(TEXT_CAPTION)).text_color(cx.theme().muted_foreground).when(!self.loading && !self.rows.is_empty(), |status| status.invisible()))
                     .children(self.rows.iter().map(|item| {
                         let id = item.id(); let selected = self.selected.as_deref() == Some(&id);
                         let label = item.label(ja);
                         button(SharedString::from(id.clone()))
-                            .flat_surface()
                             .w_full()
                             .justify_start()
                             .accessibility_id(format!("recovery-item-{id}"))

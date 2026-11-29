@@ -1575,7 +1575,7 @@ pub(super) fn quote_content(quote: &AiQuote, cx: &gpui_kit::App) -> gpui_kit::Di
         .item(
             text("対象区間", "Selected range"),
             format!(
-                "{} — {}",
+                "{}–{}",
                 policy::timestamp(quote.start_ms),
                 policy::timestamp(quote.end_ms)
             ),
@@ -1605,7 +1605,7 @@ pub(super) fn quote_content(quote: &AiQuote, cx: &gpui_kit::App) -> gpui_kit::Di
         )
         .child(
             div()
-                .text_size(px(23.))
+                .text_size(px(crate::ui::style::TEXT_HEADING))
                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                 .font_features(tabular_numbers())
                 .child(format!(

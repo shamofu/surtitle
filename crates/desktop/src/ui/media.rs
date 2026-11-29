@@ -415,7 +415,7 @@ impl Render for MediaView {
                 .child(compact_button(("use-track",stream.index as usize)).accessibility_id(format!("use-track-{}", stream.index)).label(if stream.kind=="audio"{t("この音声を使う", "Use audio")}else{t("字幕を抽出", "Extract subtitles")})
                 .disabled(disabled||(stream.kind!="audio"&&!stream.supported_text)).on_click(cx.listener(move|this,_,_,cx|this.action(action.clone(),cx))))
         }))
-        .child(div().pt_2().text_size(px(18.)).font_weight(gpui_kit::FontWeight::SEMIBOLD).child(t("保存された字幕の履歴", "Saved subtitle history")))
+        .child(div().pt_2().text_size(px(TEXT_SUBHEADING)).font_weight(gpui_kit::FontWeight::SEMIBOLD).child(t("保存された字幕の履歴", "Saved subtitle history")))
         .when(self.versions_loaded && self.versions.is_empty(), |body| body.child(muted(t("保存した字幕の履歴はありません。字幕を切り替えると、前の履歴がここに残ります。", "No saved subtitle history yet. Switching subtitles keeps the previous edition here."))))
         .children(self.versions.iter().enumerate().map(|(index,version)|{
             let id=version.id.clone();row().child(div().flex_1().child(format!("{} · {} · {} {}",format_timestamp(&version.created_at),version_label(&version.label, ja),version.segments.len(),t("行", "rows"))))

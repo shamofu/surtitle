@@ -30,7 +30,6 @@ pub(crate) struct LibraryView {
     imports: Entity<ImportWorkspace>,
     import_dialog: Option<AnyWindowHandle>,
     error: Option<String>,
-    row_motion: super::list_motion::ListMotion,
     row_filter: Option<String>,
     row_scroll: gpui_kit::UniformListScrollHandle,
     row_ids: Vec<String>,
@@ -67,7 +66,6 @@ impl LibraryView {
             imports,
             import_dialog: None,
             error: None,
-            row_motion: Default::default(),
             row_filter: None,
             row_scroll: gpui_kit::UniformListScrollHandle::new(),
             row_ids: Vec::new(),
@@ -131,17 +129,12 @@ impl Render for LibraryView {
         let t = move |j: &'static str, e: &'static str| if ja { j } else { e };
         let search = self.search.read(cx).value().to_string().to_lowercase();
         let filtering = !search.is_empty() || self.kind != "all";
-        self.row_motion.viewport(
-            window.viewport_size(),
-            self.row_scroll.0.borrow().base_handle.offset(),
-        );
         let row_filter = format!("{}:{search}", self.kind);
         let row_filter_changed = self
             .row_filter
             .as_ref()
             .is_some_and(|previous| previous != &row_filter);
         self.row_filter = Some(row_filter);
-        let row_motion = self.row_motion.clone();
         let rows: Vec<_> = session
             .snapshot
             .as_ref()
@@ -162,7 +155,7 @@ impl Render for LibraryView {
                 .base_handle
                 .logical_scroll_top()
                 .0;
-            if let Some(index) = super::list_motion::retained_anchor(&self.row_ids, top, &row_ids) {
+            if let Some(index) = retained_anchor(&self.row_ids, top, &row_ids) {
                 let scroll = self.row_scroll.0.borrow();
                 if let Some(item) = scroll.last_item_size {
                     let offset = scroll.base_handle.offset();
@@ -173,11 +166,6 @@ impl Render for LibraryView {
                     ));
                 }
             }
-            self.row_motion.viewport(
-                window.viewport_size(),
-                self.row_scroll.0.borrow().base_handle.offset(),
-            );
-            self.row_motion.filter_changed();
         }
         self.row_ids = row_ids;
         let continuing = session
@@ -224,6 +212,7 @@ impl Render for LibraryView {
         let foreground = theme.foreground;
         let border = theme.border;
         let surface = theme.popover;
+        let raised = theme.secondary;
         let subdued = theme.muted_foreground;
         let accent = theme.primary;
         let accent_soft = theme.accent;
@@ -233,7 +222,7 @@ impl Render for LibraryView {
         let imports = self.imports.read(cx).view();
         let wide = window.viewport_size().width >= px(1100.);
         let spacious = window.viewport_size().width >= px(1600.);
-        let table_max_height = (46. + total as f32 * 104.).max(150.);
+        let table_max_height = (40. + total as f32 * 68.).max(120.);
         let row_tone = gpui_kit::component::button::ButtonCustomVariant::new(cx)
             .color(surface)
             .foreground(foreground)
@@ -253,10 +242,9 @@ impl Render for LibraryView {
                 (media, fill)
             })
             .collect();
-        self.row_motion.begin_layout();
         column().id("library-view").size_full().min_h(px(0.))
-            .px(px(24.)).pt(px(if spacious { 40. } else { 32. })).pb(px(32.))
-            .gap(px(24.)).bg(background).text_color(foreground)
+            .px(px(24.)).pt(px(if spacious { 28. } else { 20. })).pb(px(24.))
+            .gap(px(18.)).bg(background).text_color(foreground)
             .border_2().border_color(transparent)
             .drag_over::<ExternalPaths>(|style, _, _, cx| style.border_2().border_color(cx.theme().primary))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
@@ -265,33 +253,32 @@ impl Render for LibraryView {
                     paths.paths().iter().map(|path| path.to_string_lossy().into_owned()).collect(), true, cx));
                 this.open_import(cx);
             }))
-            .child(row().flex_shrink_0().flex_wrap().justify_between().gap(px(24.)).child(
-                column().flex_1().min_w(px(0.)).gap(px(8.)).child(title(t("ライブラリ", "Library")))
-                    .child(div().text_size(px(15.)).text_color(subdued).child(t(
-                        "好きな作品を観ながら、気になる言葉を確かめる。",
-                        "Watch something you enjoy. Take a closer look at the words that catch your attention.")))
-            ).child(button("open-import").primary().icon(IconName::Plus)
-                .label(t("動画・音声を追加する", "Add video or audio"))
-                .accessibility_id("library-add-media").disabled(imports.frozen)
-                .on_click(cx.listener(|this, _, _, cx| this.open_import(cx)))))
-            .child(row().flex_shrink_0().flex_wrap().justify_between().gap(px(12.)).child(row().gap(px(8.)).text_color(subdued).text_size(px(13.))
-                .child(Icon::new(IconName::Upload).size(px(15.))).child(t(
-                    "動画・音声ファイルをここへドロップして追加できます。",
-                    "Drop video or audio files here to add them.")))
-                .child(
-                    row().flex_wrap().gap_2().child(
+            .child(row().flex_shrink_0().flex_wrap().justify_between().items_end().gap(px(16.)).child(
+                column().flex_1().min_w(px(0.)).gap(px(4.)).child(title(t("ライブラリ", "Library")))
+                    .child(row().gap(px(8.)).text_color(subdued).text_size(px(TEXT_CAPTION))
+                        .child(Icon::new(IconName::Upload).size(px(14.)))
+                        .child(t(
+                            "動画・音声ファイルをここへドロップして追加できます。",
+                            "Drop video or audio files here to add them.")))
+            ).child(
+                row().flex_wrap().gap_2()
+                    .child(
                         button("library-transfer")
                             .ghost()
                             .icon(IconName::ArrowDownToLine)
-                            .label(t("データ管理", "Your data"))
+                            .label(t("バックアップ・書き出し", "Backups & export"))
                             .accessibility_id("library-your-data")
                             .disabled(imports.frozen)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.session
                                     .update(cx, |session, cx| session.request_transfer(cx))
                             })),
-                    ),
-                ))
+                    )
+                    .child(button("open-import").primary().icon(IconName::Plus)
+                        .label(t("動画・音声を追加", "Add media"))
+                        .accessibility_id("library-add-media").disabled(imports.frozen)
+                        .on_click(cx.listener(|this, _, _, cx| this.open_import(cx))))
+            ))
             .when(!broken_media.is_empty(), |body| {
                 let first_id = broken_media[0].0.clone();
                 let message = if broken_media.len() == 1 {
@@ -354,36 +341,29 @@ impl Render for LibraryView {
                 )
             })
             .when(!continuing_items.is_empty(), |body| body.child(
-                column().flex_shrink_0().gap(px(16.)).child(div().text_size(px(17.)).font_weight(FontWeight::SEMIBOLD)
-                    .child(t("視聴途中", "Continue watching")))
-                    .child(column().gap_0().border_1().border_color(border).rounded(px(8.)).overflow_hidden()
+                column().flex_shrink_0().gap(px(10.)).child(section_title(t("視聴途中", "Continue watching")))
+                    .child(row().w_full().flex_wrap().gap(px(12.))
                         .children(continuing_items.into_iter().map(|(media, progress_fill)| {
                             let id = media.id.clone();
                             let progress_id = media.id.clone();
-                            Button::new(SharedString::from(format!("resume-{id}"))).flat_surface().custom(row_tone).surface_colors(surface, hover, accent_soft)
-                                .w_full().h(px(104.)).px(px(24.)).rounded(px(0.))
-                                .border_l(px(3.)).border_color(accent)
+                            Button::new(SharedString::from(format!("resume-{id}"))).custom(row_tone).surface_colors(surface, hover, accent_soft)
+                                .flex_1().min_w(px(260.)).h(px(76.)).px(px(16.)).rounded(px(RADIUS_MD))
+                                .border_1().border_l(px(3.)).border_color(border)
                                 .accessibility_id(format!("library-resume-{id}"))
-                                .accessibility_label(format!("{} — {}", media.title, t("続きを再生", "Continue")))
-                                .child(row().w_full().gap(px(16.))
-                                    .child(div().size(px(44.)).flex_shrink_0().rounded(px(22.)).bg(accent_soft)
+                                .accessibility_label(format!("{}: {}", media.title, t("続きを再生", "Continue")))
+                                .child(row().w_full().gap(px(12.))
+                                    .child(div().size(px(36.)).flex_shrink_0().rounded_full().bg(accent_soft)
                                         .text_color(accent).flex().items_center().justify_center()
-                                        .child(Icon::new(IconName::Play).size(px(19.))))
-                                    .child(column().flex_1().min_w(px(0.)).gap(px(6.))
-                                        .child(div().text_size(px(20.)).font_weight(FontWeight::SEMIBOLD)
+                                        .child(Icon::new(IconName::Play).size(px(16.))))
+                                    .child(column().flex_1().min_w(px(0.)).gap(px(4.))
+                                        .child(div().text_size(px(TEXT_SUBHEADING)).font_weight(FontWeight::SEMIBOLD)
                                             .truncate().child(media.title))
-                                        .child(row().gap(px(12.)).text_size(px(13.)).text_color(subdued).font_features(tabular_numbers())
+                                        .child(row().gap(px(10.)).text_size(px(TEXT_CAPTION)).text_color(subdued).font_features(tabular_numbers())
                                             .child(language_name(&media.learning_language, ja))
                                             .child(if media.duration_ms > 0 {
-                                                if ja {
-                                                    format!("{} / {} から再開", timestamp(media.last_position_ms), timestamp(media.duration_ms))
-                                                } else {
-                                                    format!("Resume at {} / {}", timestamp(media.last_position_ms), timestamp(media.duration_ms))
-                                                }
-                                            } else if ja {
-                                                format!("{} から再開", timestamp(media.last_position_ms))
+                                                format!("{} / {}", timestamp(media.last_position_ms), timestamp(media.duration_ms))
                                             } else {
-                                                format!("Resume at {}", timestamp(media.last_position_ms))
+                                                timestamp(media.last_position_ms)
                                             }))
                                         .when_some(progress_fill, |col, fill| col.child(
                                             div().id(SharedString::from(format!("library-resume-progress-{progress_id}")))
@@ -394,19 +374,16 @@ impl Render for LibraryView {
                                                 .aria_min_numeric_value(0.).aria_max_numeric_value(media.duration_ms as f64)
                                                 .w_full().h(px(3.)).bg(border).rounded(px(2.))
                                                 .child(div().h_full().bg(accent).w(relative(fill)))
-                                        )))
-                                    .child(div().text_size(px(13.)).text_color(accent).child(
-                                        if media.kind == "audio" { t("続きを聴く", "Continue listening") }
-                                        else { t("続きを観る", "Continue watching") })))
+                                        ))))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.session.update(cx, |session, cx| session.navigate(Route::Study(id.clone()), cx))
                                 }))
                         }))
                     )
             ))
-            .child(row().flex_shrink_0().flex_wrap().justify_between().gap(px(12.)).child(row().gap(px(12.))
-                .child(div().text_size(px(17.)).font_weight(FontWeight::SEMIBOLD).child(t("教材一覧", "Your materials")))
-                .child(count_tag(
+            .child(row().flex_shrink_0().flex_wrap().justify_between().gap(px(12.)).child(row().gap(px(10.))
+                .child(section_title(t("教材一覧", "Your materials")))
+                .child(inline_count(
                     if filtering {
                         format!("{total} / {overall}")
                     } else {
@@ -481,7 +458,7 @@ impl Render for LibraryView {
                                         IconName::LibraryBig
                                     })),
                             )
-                            .title(EmptyTitle::new().text_size(px(22.)).child(if filtering {
+                            .title(EmptyTitle::new().text_size(px(TEXT_HEADING)).child(if filtering {
                                 t("教材が見つかりません", "No matching materials")
                             } else {
                                 t("最初の教材を追加する", "Add your first material")
@@ -518,14 +495,15 @@ impl Render for LibraryView {
                     .into_any_element()
             } else {
                 column().gap_0().flex_1().min_h(px(0.)).max_h(px(table_max_height))
-                    .border_1().border_color(border).rounded(px(8.)).overflow_hidden()
-                    .child(row().h(px(46.)).flex_shrink_0().pl(px(22.)).pr(px(78.)).gap(px(20.))
-                        .text_size(px(12.)).text_color(subdued)
+                    .border_1().border_color(border).rounded(px(RADIUS_MD)).overflow_hidden()
+                    .child(row().h(px(40.)).flex_shrink_0().pl(px(18.)).pr(px(70.)).gap(px(16.))
+                        .bg(raised)
+                        .text_size(px(TEXT_CAPTION)).text_color(subdued)
                         .child(div().flex_1().child(t("タイトル", "Title")))
-                        .when(wide, |row| row.child(div().w(px(100.)).child(t("学習言語", "Learning language"))))
+                        .when(wide, |row| row.child(div().w(px(100.)).child(t("学習言語", "Language"))))
                         .child(div().w(px(105.)).child(t("字幕", "Subtitles")))
                         .when(wide, |row| row.child(div().w(px(105.)).child(t("フレーズ", "Phrases"))))
-                        .child(div().w(px(150.)).child(t("再生位置 / 長さ", "Position / duration"))))
+                        .child(div().w(px(150.)).child(t("再生位置 / 長さ", "Position / length"))))
                     .child(uniform_list("library-media", rows.len(), move |range,window,cx| range.map(|index| {
                         let media = &rows[index];
                         let id = media.id.clone();
@@ -539,31 +517,29 @@ impl Render for LibraryView {
                             "importing" => t("読み込み中", "Importing"),
                             _ => t("ローカルファイル", "Local file"),
                         };
-                        row_motion.row(
-                            id.clone(),
-                            row().w_full().h(px(104.)).gap_0().bg(surface).border_t_1().border_color(border)
-                                .child(
-                                    Button::new(("study", index)).flat_surface().motion_identity(format!("study-{id}")).custom(row_tone).surface_colors(surface, hover, accent_soft)
-                                        .accessibility_id(format!("study-{id}")).accessibility_label(media.title.clone())
-                                        .flex_1().min_w(px(0.)).h_full().px(px(22.)).rounded(px(0.))
-                                        .child(row().w_full().gap(px(20.)).text_size(px(13.)).text_color(subdued)
-                                            .child(row().flex_1().min_w(px(0.)).gap(px(16.))
-                                                .child(div().w(px(28.)).flex_shrink_0().child(
+                        row().w_full().h(px(68.)).gap_0().bg(surface).border_t_1().border_color(border)
+                            .child(
+                                Button::new(("study", index)).motion_identity(format!("study-{id}")).custom(row_tone).surface_colors(surface, hover, accent_soft)
+                                    .accessibility_id(format!("study-{id}")).accessibility_label(media.title.clone())
+                                    .flex_1().min_w(px(0.)).h_full().px(px(18.)).rounded(px(0.))
+                                    .child(row().w_full().gap(px(16.)).text_size(px(TEXT_CAPTION)).text_color(subdued)
+                                            .child(row().flex_1().min_w(px(0.)).gap(px(12.))
+                                                .child(div().w(px(24.)).flex_shrink_0().child(
                                                     if issue {
-                                                        Icon::new(IconName::TriangleAlert).size(px(21.)).text_color(danger)
+                                                        Icon::new(IconName::TriangleAlert).size(px(19.)).text_color(danger)
                                                     } else {
                                                         Icon::new(if media.kind == "audio" {
                                                             IconName::Headphones
                                                         } else {
                                                             IconName::FileVideoCamera
                                                         })
-                                                        .size(px(21.))
+                                                        .size(px(19.))
                                                     },
                                                 ))
-                                                .child(column().flex_1().min_w(px(0.)).gap(px(5.))
-                                                    .child(div().truncate().text_size(px(17.)).font_weight(FontWeight::SEMIBOLD)
+                                                .child(column().flex_1().min_w(px(0.)).gap(px(2.))
+                                                    .child(div().truncate().text_size(px(TEXT_SUBHEADING)).font_weight(FontWeight::SEMIBOLD)
                                                         .text_color(foreground).child(media.title.clone()))
-                                                    .child(row().gap(px(12.)).text_size(px(12.))
+                                                    .child(row().gap(px(10.)).text_size(px(TEXT_CAPTION))
                                                         .child(if media.kind == "audio" { t("音声","Audio") } else { t("動画","Video") })
                                                         .child(
                                                             div()
@@ -572,20 +548,20 @@ impl Render for LibraryView {
                                                                         .font_weight(FontWeight::MEDIUM)
                                                                 })
                                                                 .child(status),
-                                                        ))
-                                                    .when(!wide, |column| column.child(row().gap(px(12.)).text_size(px(12.))
-                                                        .child(language_name(&media.learning_language,ja))
-                                                        .child(if ja {format!("保存したフレーズ {} 件", media.card_count)} else {format!("{} saved phrases", media.card_count)})))))
+                                                        )
+                                                        .when(!wide, |r| r
+                                                            .child(language_name(&media.learning_language,ja))
+                                                            .child(div().font_features(tabular_numbers()).child(if ja {format!("{} 件", media.card_count)} else {format!("{} saved", media.card_count)}))))))
                                             .when(wide, |row| row.child(div().w(px(100.)).child(language_name(&media.learning_language,ja))))
-                                            .child(div().w(px(105.)).child(if media.segment_count == 0 {
+                                            .child(div().w(px(105.)).font_features(tabular_numbers()).child(if media.segment_count == 0 {
                                                 t("字幕なし", "No subtitles").into()
                                             } else if ja { format!("{} 行", media.segment_count) }
                                             else { format!("{} lines", media.segment_count) }))
-                                            .when(wide, |row| row.child(div().w(px(105.)).child(if ja {
+                                            .when(wide, |row| row.child(div().w(px(105.)).font_features(tabular_numbers()).child(if ja {
                                                 format!("{} 件", media.card_count)
                                             } else { format!("{} saved", media.card_count) })))
-                                            .child(column().w(px(150.)).gap(px(10.))
-                                                .child(row().gap(px(4.)).text_size(px(14.)).font_features(tabular_numbers())
+                                            .child(column().w(px(150.)).gap(px(6.))
+                                                .child(row().gap(px(4.)).text_size(px(TEXT_CAPTION)).font_features(tabular_numbers())
                                                     .child(div().text_color(foreground).child(timestamp(media.last_position_ms)))
                                                     .child(format!("/ {}", if media.duration_ms > 0 { timestamp(media.duration_ms) } else { "—".into() })))
                                                 .when(media.duration_ms > 0, |col| col.child(div().id(SharedString::from(format!("library-progress-{}",media.id)))
@@ -607,22 +583,21 @@ impl Render for LibraryView {
                                         .items_center()
                                         .justify_center()
                                         .bg(surface)
-                                        .child(
-                                            icon_button(
-                                                SharedString::from(format!("manage-media-{manage_id}")),
-                                                IconName::Settings2,
-                                                t("教材の管理", "Manage media"),
-                                            )
-                                            .accessibility_id(format!("manage-media-{manage_id}"))
-                                            .disabled(imports.frozen)
-                                            .on_click(move |_, _, cx| {
-                                                manage_model.update(cx, |session, cx| {
-                                                    session.manage_media(manage_id.clone(), cx);
-                                                });
-                                            }),
-                                        ),
-                                ),
-                        )
+                                    .child(
+                                        icon_button(
+                                            SharedString::from(format!("manage-media-{manage_id}")),
+                                            IconName::Settings2,
+                                            t("教材の管理", "Manage media"),
+                                        )
+                                        .accessibility_id(format!("manage-media-{manage_id}"))
+                                        .disabled(imports.frozen)
+                                        .on_click(move |_, _, cx| {
+                                            manage_model.update(cx, |session, cx| {
+                                                session.manage_media(manage_id.clone(), cx);
+                                            });
+                                        }),
+                                    ),
+                            )
                     }).collect::<Vec<_>>()).track_scroll(&self.row_scroll).with_horizontal_sizing_behavior(gpui_kit::ListHorizontalSizingBehavior::FitList).w_full().flex_1().min_h(px(0.)))
                     .into_any_element()
             })

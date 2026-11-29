@@ -28,15 +28,18 @@ fn study_translation_and_search_keep_transcript_and_actions_in_place(cx: &mut Te
             window.find("caption-translation").bounds(),
             caption_translation
         );
+        let with_translation = window.find("cue-scroll-ui-cue").bounds();
+        assert_eq!(with_translation.origin, transcript.origin);
+        assert!(with_translation.size.height >= transcript.size.height);
         assert!(window.try_find("reset-subtitle-filters").is_none());
         window.click("subtitle-search", app);
         window.input("safe", app);
         assert_eq!(window.find("follow-subtitles").bounds(), following);
-        assert_eq!(window.find("cue-scroll-ui-cue").bounds(), transcript);
+        assert_eq!(window.find("cue-scroll-ui-cue").bounds(), with_translation);
         assert!(window.find("reset-subtitle-filters").visible());
         window.click("reset-subtitle-filters", app);
         assert!(window.try_find("reset-subtitle-filters").is_none());
-        assert_eq!(window.find("cue-scroll-ui-cue").bounds(), transcript);
+        assert_eq!(window.find("cue-scroll-ui-cue").bounds(), with_translation);
     })
     .unwrap();
     harness.close(cx);
