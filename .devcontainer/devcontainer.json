@@ -1,27 +1,48 @@
 {
-  "name": "Surtitle • Ubuntu 24.04",
+  "name": "Surtitle • Ubuntu 24.04 (Hardened)",
   "build": {
     "dockerfile": "Dockerfile",
     "context": ".."
   },
+  "containerUser": "vscode",
   "remoteUser": "vscode",
+  "updateRemoteUserUID": true,
   "workspaceFolder": "/workspaces/surtitle",
   "workspaceMount": "source=${localWorkspaceFolder},target=/workspaces/surtitle,type=bind",
   "mounts": [
-    "source=surtitle-${devcontainerId}-work,target=/workspaces/surtitle/work,type=volume,volume-nocopy"
+    "source=surtitle-${devcontainerId}-work,target=/workspaces/surtitle/work,type=volume"
   ],
-  "updateRemoteUserUID": true,
+  "runArgs": [
+    "--cap-drop=ALL",
+    "--ulimit=nofile=1024:8192",
+    "--ulimit=nproc=2048:4096",
+    "--tmpfs=/tmp:rw,nosuid,nodev,exec,size=2g"
+  ],
   "containerEnv": {
+    "LANG": "C.UTF-8",
     "RUST_BACKTRACE": "1",
+    "RUSTUP_HOME": "/usr/local/rustup",
+    "CARGO_HOME": "/workspaces/surtitle/work/cargo-home",
     "CARGO_TARGET_DIR": "/workspaces/surtitle/work/target",
-    "SURTITLE_RESOURCE_DIR": "/workspaces/surtitle/work/resources"
+    "SURTITLE_RESOURCE_DIR": "/workspaces/surtitle/work/resources",
+    "SURTITLE_TEST_FFMPEG": "/usr/local/bin/ffmpeg"
   },
-  "postCreateCommand": "sudo chown --no-dereference \"$(id -u):$(id -g)\" work",
+  "remoteEnv": {
+    "SSH_AUTH_SOCK": "",
+    "GIT_TERMINAL_PROMPT": "0",
+    "GCM_INTERACTIVE": "never"
+  },
   "customizations": {
     "vscode": {
       "extensions": [
-        "rust-lang.rust-analyzer"
-      ]
+        "rust-lang.rust-analyzer",
+        "saoudrizwan.claude-dev"
+      ],
+      "settings": {
+        "git.autofetch": false,
+        "git.confirmSync": true,
+        "terminal.integrated.defaultProfile.linux": "bash"
+      }
     }
   }
 }
