@@ -5,12 +5,22 @@ use surtitle_core::{
 
 type IpcResult<T> = std::result::Result<T, String>;
 
+pub fn capture_candidate(
+    state: &AppState,
+    cues: &[SubtitleSegment],
+    term: Option<&str>,
+) -> IpcResult<(EditorDraftView, bool)> {
+    lock(&state.db)
+        .and_then(|db| db.capture_candidate(cues, term))
+        .map_err(err)
+}
+
 pub fn prepare_candidate_editor_draft(
     state: &AppState,
     candidate: &super::ai::VocabularyCandidate,
     source_cues: Vec<SubtitleSegment>,
     expected_media_signature: String,
-) -> IpcResult<EditorDraftView> {
+) -> IpcResult<(EditorDraftView, bool)> {
     (|| {
         // Keep source verification and creation under the same lock. A relink,
         // audio change or subtitle edit must not replace the reviewed source
@@ -30,8 +40,13 @@ pub fn prepare_candidate_editor_draft(
         ensure!(
             !source_cues.is_empty()
                 && candidate.source_cue_ids.first() == Some(&candidate.segment_id)
-                && source_cues.iter().all(|cue| cue.media_id == candidate.media_id)
-                && source_cues.iter().map(|cue| &cue.id).eq(candidate.source_cue_ids.iter()),
+                && source_cues
+                    .iter()
+                    .all(|cue| cue.media_id == candidate.media_id)
+                && source_cues
+                    .iter()
+                    .map(|cue| &cue.id)
+                    .eq(candidate.source_cue_ids.iter()),
             "The candidate source subtitles do not match; refresh the candidates before continuing"
         );
         let current = db.card_source_cues(&SaveCard {
@@ -45,7 +60,11 @@ pub fn prepare_candidate_editor_draft(
             translation: candidate.translation.clone(),
             explanation: Some(candidate.explanation.clone()),
         })?;
-        let start = current[0].start_ms;
+        let start = current
+            .iter()
+            .map(|cue| cue.start_ms)
+            .min()
+            .context("missing source")?;
         let end = current.iter().map(|cue| cue.end_ms).max().unwrap();
         ensure!(
             serde_json::to_value(&current)? == serde_json::to_value(&source_cues)?
@@ -53,36 +72,29 @@ pub fn prepare_candidate_editor_draft(
                 && candidate.end_ms == end,
             "The candidate source subtitles changed; refresh the candidates before continuing"
         );
-        let source_key = serde_json::to_string(&candidate.source_cue_ids)?;
-        ensure!(
-            !db.list_editor_drafts(&candidate.media_id)?.iter().any(|view| {
-                view.draft.kind == "phrase" && view.draft.source_key == source_key
-            }),
-            "This source already has unfinished phrase input. Resume or discard it before using another candidate"
-        );
         let mut fields: std::collections::BTreeMap<String, String> = [
             ("term".into(), candidate.term.clone()),
             ("meaning".into(), candidate.meaning.clone()),
             ("example".into(), candidate.example.clone()),
             ("explanation".into(), candidate.explanation.clone()),
-        ].into();
-        if current.iter().any(|cue| cue.timing_precision == "source_block") {
-            // This only opens an editor; the user confirms the bounded audio
-            // range with its normal Save action before a card can be created.
-            fields.insert("audioStart".into(), format!("{}.{:03}", start / 1000, start % 1000));
+        ]
+        .into();
+        if current.len() == 1 && current[0].timing_precision == "source_block" {
+            // Preserve the reviewed replay range for later promotion in the notebook.
+            let [start, end] = current[0].listen_range();
+            fields.insert(
+                "audioStart".into(),
+                format!("{}.{:03}", start / 1000, start % 1000),
+            );
             let end = end.min(start.saturating_add(180_000));
-            fields.insert("audioEnd".into(), format!("{}.{:03}", end / 1000, end % 1000));
+            fields.insert(
+                "audioEnd".into(),
+                format!("{}.{:03}", end / 1000, end % 1000),
+            );
         }
-        db.save_editor_draft(&SaveEditorDraft {
-            id: surtitle_core::id(),
-            media_id: candidate.media_id.clone(),
-            kind: "phrase".into(),
-            source_key,
-            expected_version: 0,
-            fields,
-            source_cues,
-        })
-    })().map_err(err)
+        db.save_study_candidate(&source_cues, fields)
+    })()
+    .map_err(err)
 }
 
 pub fn list_editor_drafts(state: AppState, media_id: String) -> IpcResult<Vec<EditorDraftView>> {

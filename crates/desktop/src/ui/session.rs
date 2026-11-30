@@ -120,6 +120,8 @@ pub(crate) enum Route {
 
 #[derive(Debug, Clone)]
 pub(crate) enum UiEvent {
+    PlayMedia(String),
+    CloseStudyAi,
     PrepareCandidate(CandidateRequest),
     Changed(DataChange),
     Snapshot,
@@ -132,12 +134,16 @@ pub(crate) enum UiEvent {
     Recovery,
     DraftStudy(String),
     OpenAiJob(String),
+    AiEstimateDiscarded(String),
+    AiApproved {
+        source: super::ai::AiPanel,
+        job_id: String,
+    },
     ManageMedia(String),
     ManageSubtitles {
         media_id: String,
         stream_index: u32,
     },
-    OpenSourceDraft(surtitle_core::EditorDraftView),
     RebindAi {
         continuation_id: String,
         media_id: String,
@@ -163,9 +169,10 @@ pub(crate) struct CandidateRequest {
     pub media_signature: String,
     reply: Arc<std::sync::Mutex<Option<CandidateReply>>>,
 }
-type CandidateReply = tokio::sync::oneshot::Sender<Result<surtitle_core::EditorDraftView, String>>;
+type CandidateResult = Result<(surtitle_core::EditorDraftView, bool), String>;
+type CandidateReply = tokio::sync::oneshot::Sender<CandidateResult>;
 impl CandidateRequest {
-    pub fn finish(&self, result: Result<surtitle_core::EditorDraftView, String>) {
+    pub fn finish(&self, result: CandidateResult) {
         if let Ok(mut reply) = self.reply.lock()
             && let Some(reply) = reply.take()
         {
@@ -179,13 +186,14 @@ pub(crate) struct Session {
     pub snapshot: Option<Arc<AppSnapshot>>,
     pub player: PlayerState,
     pub error: Option<String>,
-    pub preparation: Option<surtitle_ai::PreparationProgress>,
+    pub preparation: Option<(String, surtitle_ai::PreparationProgress)>,
     pub ai_runtimes:
         std::collections::BTreeMap<String, crate::application::ai::runtime::RuntimeSnapshot>,
     pub operations: Vec<crate::application::operations::OperationProgress>,
     pub pending_study_target: Option<StudyTarget>,
     pub study_memo: Option<StudyUiMemo>,
     pub review_return_route: Option<Route>,
+    pub review_source: Option<String>,
     checkpoint: Option<ChangeCheckpoint>,
     last_event: Option<(String, u64)>,
     refreshing: bool,
@@ -207,6 +215,7 @@ impl Session {
             pending_study_target: None,
             study_memo: None,
             review_return_route: None,
+            review_source: None,
             checkpoint: None,
             last_event: None,
             refreshing: false,
@@ -235,7 +244,7 @@ impl Session {
         cues: Vec<surtitle_core::SubtitleSegment>,
         media_signature: String,
         cx: &mut Context<Self>,
-    ) -> tokio::sync::oneshot::Receiver<Result<surtitle_core::EditorDraftView, String>> {
+    ) -> tokio::sync::oneshot::Receiver<CandidateResult> {
         let (reply, receiver) = tokio::sync::oneshot::channel();
         cx.emit(UiEvent::PrepareCandidate(CandidateRequest {
             candidate,
@@ -279,13 +288,6 @@ impl Session {
     }
     pub fn manage_media(&mut self, id: String, cx: &mut Context<Self>) {
         cx.emit(UiEvent::ManageMedia(id));
-    }
-    pub fn open_source_draft(
-        &mut self,
-        draft: surtitle_core::EditorDraftView,
-        cx: &mut Context<Self>,
-    ) {
-        cx.emit(UiEvent::OpenSourceDraft(draft));
     }
     pub fn request_rebind_ai(
         &mut self,
@@ -338,6 +340,7 @@ impl Session {
         self.pending_study_target = None;
         self.study_memo = None;
         self.review_return_route = None;
+        self.review_source = None;
         self.player = PlayerState::default();
         self.refresh(cx);
         cx.notify();
@@ -362,7 +365,12 @@ impl Session {
                 cx.emit(UiEvent::Playback);
             }
             DesktopEvent::PlayerSurfaceClick => cx.emit(UiEvent::SurfaceClick),
-            DesktopEvent::PreparationProgress(progress) => self.preparation = Some(progress),
+            DesktopEvent::PreparationProgress {
+                operation_id,
+                progress,
+            } => {
+                self.preparation = Some((operation_id, progress));
+            }
             DesktopEvent::AiRuntime(snapshot) => {
                 let replace = self
                     .ai_runtimes

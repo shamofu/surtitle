@@ -3,6 +3,111 @@ use std::{path::Path, sync::Arc, time::Duration};
 use surtitle_ai::test_support::{Checkpoint, OfflineVertexService, Scenario, Stage};
 use surtitle_core::{Media, SubtitleSegment};
 
+#[cfg(feature = "e2e-test")]
+#[tokio::test]
+async fn mock_desktop_dispatch_publishes_text_results_and_keeps_profile_settings_on_restart() {
+    use crate::application::{ai::fixtures, models};
+    let directory = tempfile::tempdir().unwrap();
+    let state = Services::open(directory.path().to_owned()).unwrap();
+    fixtures::configure_mock(&state, MockScenario::Success).unwrap();
+    fixtures::seed_saved_translation(&state).unwrap();
+    assert_eq!(state.settings().unwrap().locale, "en");
+    for provider in [AiProvider::Vertex, AiProvider::Openai] {
+        let mut settings = state.settings().unwrap();
+        settings.active_provider = provider;
+        settings.locale = "ja".into();
+        settings.ai_pacing_interval_ms = 0;
+        models::update_settings(state.clone(), settings).unwrap();
+        let catalog = match provider {
+            AiProvider::Vertex => models::list_vertex_models(state.clone(), None).await,
+            AiProvider::Openai => models::list_openai_models(state.clone()).await,
+        }
+        .unwrap();
+        for (kind, focus_term) in [
+            ("translate", None),
+            ("vocabulary", None),
+            ("vocabulary", Some("Hello")),
+        ] {
+            let quote = create_quote(
+                state.clone(),
+                QuoteRequest {
+                    source_cue_ids: vec![],
+                    provider: Some(provider),
+                    ai_configuration_generation: None,
+                    media_id: "e2e-ai-recovery".into(),
+                    kind: kind.into(),
+                    start_ms: 0,
+                    end_ms: 2000,
+                    focus_term: focus_term.map(String::from),
+                    model: None,
+                },
+            )
+            .await
+            .unwrap();
+            assert!(quote.can_approve, "{:?}", quote.blocked_reason);
+            assert!(catalog.iter().any(|model| model.id == quote.model));
+            assert_eq!(state.ai.quote(&quote.id).unwrap().usage.started_sends, 0);
+            let approved = approve_for_execution_with_retry(
+                &state,
+                &quote.id,
+                &quote.digest,
+                false,
+                true,
+                ApprovalReview {
+                    ai_configuration_generation: Some(quote.ai_configuration_generation),
+                    retry_policy_version: None,
+                },
+            )
+            .unwrap();
+            run_approved(state.clone(), quote.id.clone(), approved)
+                .await
+                .unwrap();
+            assert_eq!(state.ai.quote(&quote.id).unwrap().usage.token_reports, 1);
+            if kind == "translate" {
+                let cue = lock(&state.db)
+                    .unwrap()
+                    .segment("e2e-ai-recovery-1")
+                    .unwrap();
+                assert_eq!(cue.translation.as_deref(), Some("模擬訳：Hello."));
+            } else {
+                let candidates = results::vocabulary_candidates(
+                    state.clone(),
+                    "e2e-ai-recovery".into(),
+                    Some(&quote.id),
+                )
+                .unwrap();
+                assert_eq!(candidates.len(), 1);
+            }
+            let history = super::super::runtime::get_ai_runtime(state.clone(), quote.id)
+                .unwrap()
+                .unwrap();
+            assert!(
+                history
+                    .events
+                    .iter()
+                    .any(|event| event.attempt_id.is_some())
+            );
+        }
+    }
+    drop(state);
+    let reopened = Services::open(directory.path().to_owned()).unwrap();
+    fixtures::configure_mock(&reopened, MockScenario::MissingUsage).unwrap();
+    assert_eq!(
+        reopened.settings().unwrap().active_provider,
+        AiProvider::Openai
+    );
+    assert_eq!(reopened.settings().unwrap().locale, "ja");
+    assert_eq!(
+        reopened
+            .root
+            .join("credentials")
+            .read_dir()
+            .unwrap()
+            .count(),
+        0
+    );
+}
+
 impl JobExecutor for Arc<OfflineVertexService> {
     async fn execute_next_with_guard(
         &self,
@@ -26,8 +131,9 @@ impl Fixture {
     async fn new() -> Self {
         let directory = tempfile::tempdir().unwrap();
         let state = Services::open(directory.path().to_path_buf()).unwrap();
-        let mut execution = crate::application::models::fixture_execution();
-        execution.price.as_mut().unwrap().observed_at_ms = chrono::Utc::now().timestamp_millis();
+        // These worker tests drive the provider checkpoints, not wall-clock pacing.
+        state.ai.set_pacing_interval_ms(0).unwrap();
+        let execution = crate::application::models::fixture_execution();
         state
             .preferences
             .update(|preferences| {
@@ -42,16 +148,9 @@ impl Fixture {
                 Ok(())
             })
             .unwrap();
-        state
-            .ai
-            .set_budget(BudgetLimits {
-                per_job_microusd: 1_000_000,
-                daily_microusd: 1_000_000,
-                monthly_microusd: 1_000_000,
-            })
-            .unwrap();
         let cues = (0..31)
             .map(|index| SubtitleSegment {
+                reading: None,
                 timing_precision: "cue".into(),
                 id: format!("fixture-cue-{index:02}"),
                 media_id: "offline-app-media".into(),
@@ -92,6 +191,7 @@ impl Fixture {
         let quote = create_quote(
             state.clone(),
             QuoteRequest {
+                source_cue_ids: vec![],
                 provider: None,
                 ai_configuration_generation: None,
                 media_id: "offline-app-media".into(),
@@ -114,15 +214,7 @@ impl Fixture {
     }
 
     fn approve(&self) -> ApprovedExecution {
-        approve_for_execution(
-            &self.state,
-            &self.quote.id,
-            &self.quote.digest,
-            false,
-            false,
-            true,
-        )
-        .unwrap()
+        approve_for_execution(&self.state, &self.quote.id, &self.quote.digest, false, true).unwrap()
     }
 
     fn offline(&self, scenario: Scenario) -> Arc<OfflineVertexService> {
@@ -142,7 +234,7 @@ impl Fixture {
     }
 
     fn connection(&self) -> rusqlite::Connection {
-        rusqlite::Connection::open(self.directory.path().join("charges.sqlite")).unwrap()
+        rusqlite::Connection::open(self.directory.path().join("data-v1/ai-usage.sqlite")).unwrap()
     }
 
     fn assert_attempts(&self, expected: &[&str]) {
@@ -237,9 +329,9 @@ fn assert_applied(state: &AppState, job: &str, ordinal: u32) {
 }
 
 fn attempt_snapshot(root: &Path) -> Vec<(String, u32, String, Option<i64>)> {
-    let connection = rusqlite::Connection::open(root.join("charges.sqlite")).unwrap();
+    let connection = rusqlite::Connection::open(root.join("data-v1/ai-usage.sqlite")).unwrap();
     connection
-        .prepare("SELECT id,ordinal,state,charged_microusd FROM ai_attempts ORDER BY ordinal,created_at_ms")
+        .prepare("SELECT id,ordinal,state,dispatched_at_ms FROM ai_attempts ORDER BY ordinal,created_at_ms")
         .unwrap()
         .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))
         .unwrap()
@@ -266,9 +358,7 @@ async fn approved_batches_use_the_real_worker_and_persist_each_application_once(
             .map(|index| Some(format!("固定の翻訳 {index:02}。")))
             .collect::<Vec<_>>()
     );
-    let spend = fixture.state.ai.summary().unwrap();
-    assert_eq!(spend.daily_actual_charged_microusd, 880);
-    assert_eq!(spend.daily_held_microusd, 0);
+    assert_eq!(fixture.state.ai.summary().unwrap().totals.started_sends, 2);
     for ordinal in 0..2 {
         assert_applied(&fixture.state, &fixture.quote.id, ordinal);
     }
@@ -286,12 +376,108 @@ async fn approved_batches_use_the_real_worker_and_persist_each_application_once(
         assert_applied(&reopened, &quote.id, ordinal);
     }
     super::super::results::apply_saved_ai_result(reopened.clone(), quote.id.clone(), 0).unwrap();
-    assert_eq!(
-        reopened.ai.summary().unwrap().daily_actual_charged_microusd,
-        880
-    );
     assert_eq!(sent, [0, 1]);
     assert_eq!(attempt_snapshot(directory.path()), attempts);
+}
+
+#[tokio::test]
+async fn source_changed_before_approval_reports_only_the_selected_language() {
+    let fixture = Fixture::new().await;
+    fixture.edit_source();
+    for (locale, prefix) in [("en", "The source changed."), ("ja", "元の字幕または動画")] {
+        fixture
+            .state
+            .preferences
+            .update(|prefs| {
+                prefs.settings.locale = locale.to_owned();
+                Ok(())
+            })
+            .unwrap();
+        let view =
+            super::super::quotes::review_ai_job(fixture.state.clone(), fixture.quote.id.clone())
+                .unwrap();
+        assert!(!view.can_approve);
+        let reason = view.blocked_reason.unwrap();
+        assert!(
+            reason.starts_with(prefix) && !reason.contains(" / "),
+            "{reason}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn approved_scope_and_remaining_retry_targets_stay_distinct_after_settlement() {
+    let fixture = Fixture::new().await;
+    let provider = fixture.offline(Scenario::Translation);
+    let approved = fixture.approve();
+    let plan = fixture.state.ai.prepared_job(&fixture.quote.id).unwrap();
+    let RequestTask::Translation {
+        cues: last_targets, ..
+    } = &plan.requests[1]
+    else {
+        panic!("translation expected")
+    };
+    let execute = |approval: &ApprovedExecution| {
+        let id = approval.approval_id.clone();
+        let provider = provider.clone();
+        let job = fixture.quote.id.clone();
+        async move {
+            provider
+                .execute_next_scoped_with_guard(&job, &id, || Ok(()))
+                .await
+                .unwrap()
+                .unwrap()
+        }
+    };
+    execute(&approved).await;
+    fixture.state.ai.pause(&fixture.quote.id).unwrap();
+    let review = || {
+        super::super::quotes::review_ai_job(fixture.state.clone(), fixture.quote.id.clone())
+            .unwrap()
+    };
+    let retry = review();
+    assert_eq!(
+        (retry.request_count, retry.target_cue_count),
+        (1, last_targets.len())
+    );
+    let first = retry.approved_scope.unwrap();
+    assert_eq!((first.request_count, first.target_cue_count), (2, 31));
+    let next = approve_for_execution(
+        &fixture.state,
+        &fixture.quote.id,
+        &fixture.quote.digest,
+        true,
+        true,
+    )
+    .unwrap();
+    execute(&next).await;
+    fixture.edit_source();
+    let completed = review();
+    assert_eq!(
+        (completed.request_count, completed.target_cue_count),
+        (0, 0)
+    );
+    assert!(!completed.can_approve);
+    assert!(completed.blocked_reason.is_none());
+    let latest = completed.approved_scope.unwrap();
+    assert_eq!(
+        (latest.request_count, latest.target_cue_count),
+        (1, last_targets.len())
+    );
+    assert_eq!(
+        (latest.plan_request_count, latest.plan_target_cue_count),
+        (2, 31)
+    );
+    assert_eq!(
+        fixture
+            .state
+            .ai
+            .quote(&fixture.quote.id)
+            .unwrap()
+            .usage
+            .started_sends,
+        2
+    );
 }
 
 #[tokio::test]
@@ -304,6 +490,7 @@ async fn another_job_can_start_during_a_request_and_gets_the_next_dispatch_turn(
     let quote = create_quote(
         fixture.state.clone(),
         QuoteRequest {
+            source_cue_ids: vec![],
             provider: None,
             ai_configuration_generation: None,
             media_id: "offline-app-media".into(),
@@ -317,8 +504,7 @@ async fn another_job_can_start_during_a_request_and_gets_the_next_dispatch_turn(
     .await
     .unwrap();
     let approved =
-        approve_for_execution(&fixture.state, &quote.id, &quote.digest, false, false, true)
-            .unwrap();
+        approve_for_execution(&fixture.state, &quote.id, &quote.digest, false, true).unwrap();
     let interactive = Arc::new(
         OfflineVertexService::new(
             fixture.state.ai.clone(),
@@ -373,6 +559,7 @@ async fn queued_pause_cancel_or_new_unknown_outcome_never_dispatches_waiting_wor
         let quote = create_quote(
             fixture.state.clone(),
             QuoteRequest {
+                source_cue_ids: vec![],
                 provider: None,
                 ai_configuration_generation: None,
                 media_id: "offline-app-media".into(),
@@ -386,8 +573,7 @@ async fn queued_pause_cancel_or_new_unknown_outcome_never_dispatches_waiting_wor
         .await
         .unwrap();
         let approved =
-            approve_for_execution(&fixture.state, &quote.id, &quote.digest, false, false, true)
-                .unwrap();
+            approve_for_execution(&fixture.state, &quote.id, &quote.digest, false, true).unwrap();
         let service = Arc::new(
             OfflineVertexService::new(
                 fixture.state.ai.clone(),
@@ -434,7 +620,6 @@ async fn queued_pause_cancel_or_new_unknown_outcome_never_dispatches_waiting_wor
             assert!(bulk_result.is_err());
             let summary = fixture.state.ai.summary().unwrap();
             assert_eq!(summary.unknown_attempts.len(), 1);
-            assert!(summary.daily_held_microusd > 0);
             assert_eq!(
                 fixture.state.ai.job_issue(&quote.id).unwrap().unwrap().code,
                 "unknown_outcome"
@@ -459,7 +644,7 @@ async fn simultaneous_approvals_start_only_one_worker() {
             let digest = fixture.quote.digest.clone();
             std::thread::spawn(move || {
                 barrier.wait();
-                approve_for_execution(&state, &id, &digest, false, false, true)
+                approve_for_execution(&state, &id, &digest, false, true)
             })
         })
         .collect::<Vec<_>>();
@@ -496,7 +681,6 @@ async fn recovered_and_superseded_worker_cannot_publish_response_or_failure() {
             &fixture.quote.id,
             &fixture.quote.digest,
             true,
-            false,
             true,
         )
         .unwrap();
@@ -594,7 +778,6 @@ async fn reapproval_clears_old_preview_before_worker_start_even_if_history_write
             &fixture.quote.id,
             &fixture.quote.digest,
             true,
-            false,
             true,
         )
         .unwrap();
@@ -628,9 +811,7 @@ async fn duplicate_busy_worker_does_not_publish_a_false_runtime_stop() {
     let approval_id = approved.approval_id.clone();
     let worker = fixture.start(approved, service.clone());
     reached(&mut checkpoint).await;
-    let attempt = fixture.state.ai.summary().unwrap().unknown_attempts[0]
-        .id
-        .clone();
+    let attempt = attempt_snapshot(fixture.directory.path()).remove(0).0;
     super::super::runtime::observer(fixture.state.clone())(surtitle_ai::ExecutionEvent {
         job_id: fixture.quote.id.clone(),
         approval_id: Some(approval_id),
@@ -706,19 +887,12 @@ async fn source_or_settings_change_during_auth_prevents_the_first_send() {
             "needs_review"
         );
         assert!(fixture.translations().iter().all(Option::is_none));
-        let spend = fixture.state.ai.summary().unwrap();
-        assert_eq!(
-            (
-                spend.daily_actual_charged_microusd,
-                spend.daily_held_microusd
-            ),
-            (0, 0)
-        );
+        assert_eq!(fixture.state.ai.summary().unwrap().totals.started_sends, 0);
     }
 }
 
 #[tokio::test]
-async fn provider_switch_during_auth_keeps_approved_vertex_work_and_charges_on_vertex() {
+async fn provider_switch_during_auth_keeps_approved_vertex_work_and_usage_on_vertex() {
     let fixture = Fixture::new().await;
     let service = fixture.offline(Scenario::Translation);
     let mut checkpoint = service.checkpoint(Stage::BeforeDispatch, 0);
@@ -738,24 +912,6 @@ async fn provider_switch_during_auth_keeps_approved_vertex_work_and_charges_on_v
     finished(worker).await.unwrap();
     assert_eq!(service.sent_ordinals(), [0, 1]);
     fixture.assert_attempts(&["settled", "settled"]);
-    assert!(
-        fixture
-            .state
-            .ai
-            .summary_for(surtitle_core::AiProvider::Vertex)
-            .unwrap()
-            .monthly_actual_charged_microusd
-            > 0
-    );
-    assert_eq!(
-        fixture
-            .state
-            .ai
-            .summary_for(surtitle_core::AiProvider::Openai)
-            .unwrap()
-            .monthly_actual_charged_microusd,
-        0
-    );
     assert!(fixture.translations().iter().all(Option::is_some));
 }
 
@@ -786,7 +942,6 @@ async fn provider_round_trip_requires_reviewing_an_unapproved_quote_again() {
             &fixture.quote.id,
             &fixture.quote.digest,
             false,
-            false,
             true
         )
         .is_err()
@@ -798,6 +953,7 @@ async fn provider_round_trip_requires_reviewing_an_unapproved_quote_again() {
     let stale_request = create_quote(
         fixture.state.clone(),
         QuoteRequest {
+            source_cue_ids: vec![],
             provider: Some(surtitle_core::AiProvider::Vertex),
             ai_configuration_generation: Some(0),
             media_id: "offline-app-media".into(),
@@ -816,7 +972,6 @@ async fn provider_round_trip_requires_reviewing_an_unapproved_quote_again() {
             &fixture.quote.id,
             &fixture.quote.digest,
             true,
-            false,
             true
         )
         .is_err(),
@@ -825,6 +980,7 @@ async fn provider_round_trip_requires_reviewing_an_unapproved_quote_again() {
     let renewed = create_quote(
         fixture.state.clone(),
         QuoteRequest {
+            source_cue_ids: vec![],
             provider: None,
             ai_configuration_generation: None,
             media_id: "offline-app-media".into(),
@@ -848,7 +1004,6 @@ async fn provider_round_trip_requires_reviewing_an_unapproved_quote_again() {
             &fixture.quote.id,
             &fixture.quote.digest,
             false,
-            false,
             true,
             ApprovalReview {
                 ai_configuration_generation: Some(fixture.quote.ai_configuration_generation),
@@ -862,7 +1017,6 @@ async fn provider_round_trip_requires_reviewing_an_unapproved_quote_again() {
         &fixture.state,
         &renewed.id,
         &renewed.digest,
-        false,
         false,
         true,
         ApprovalReview {
@@ -897,7 +1051,7 @@ async fn changing_frozen_provider_credential_stops_dispatch_after_switching_away
 }
 
 #[tokio::test]
-async fn openai_unknown_acknowledgement_keeps_its_hold_and_releases_its_blocker() {
+async fn openai_unknown_acknowledgement_keeps_its_history_and_releases_its_blocker() {
     let fixture = Fixture::new().await;
     let original = fixture.state.ai.prepared_job(&fixture.quote.id).unwrap();
     let mut execution = original.execution.clone();
@@ -915,34 +1069,26 @@ async fn openai_unknown_acknowledgement_keeps_its_hold_and_releases_its_blocker(
     let quote = fixture.state.ai.prepare(plan).unwrap();
     fixture.state.ai.approve(&quote.id, &quote.digest).unwrap();
     let attempt = fixture.state.ai.reserve_next(&quote.id).unwrap().unwrap();
+    fixture.state.ai.validate_dispatch(&attempt).unwrap();
     fixture.state.ai.mark_unknown(&attempt.attempt_id).unwrap();
     let before = fixture
         .state
         .ai
         .summary_for(surtitle_core::AiProvider::Openai)
         .unwrap();
-    assert!(before.monthly_held_microusd > 0);
     resolve_unknown_attempt(fixture.state.clone(), attempt.attempt_id.clone()).unwrap();
     let after = fixture
         .state
         .ai
         .summary_for(surtitle_core::AiProvider::Openai)
         .unwrap();
-    assert_eq!(after.monthly_held_microusd, before.monthly_held_microusd);
+    assert_eq!(before.totals.started_sends, 1);
+    assert_eq!(after.totals, before.totals);
     assert!(
         after
             .unknown_attempts
             .iter()
             .all(|attempt| attempt.state != "unknown")
-    );
-    assert_eq!(
-        fixture
-            .state
-            .ai
-            .summary_for(surtitle_core::AiProvider::Vertex)
-            .unwrap()
-            .monthly_held_microusd,
-        0
     );
     assert_eq!(
         fixture
@@ -968,15 +1114,6 @@ async fn source_change_after_send_retains_paid_response_and_stops_the_next_batch
     assert!(finished(worker).await.is_err());
     assert_eq!(service.sent_ordinals(), [0]);
     fixture.assert_attempts(&["settled"]);
-    assert_eq!(
-        fixture
-            .state
-            .ai
-            .summary()
-            .unwrap()
-            .daily_actual_charged_microusd,
-        440
-    );
     assert_eq!(
         fixture.state.ai.quote(&fixture.quote.id).unwrap().state,
         "needs_review"
@@ -1016,7 +1153,8 @@ async fn failed_application_rolls_back_then_recovers_without_resending_paid_outp
     let worker = fixture.start(fixture.approve(), service.clone());
     reached(&mut checkpoint).await;
     let connection =
-        rusqlite::Connection::open(fixture.directory.path().join("learning.sqlite")).unwrap();
+        rusqlite::Connection::open(fixture.directory.path().join("data-v1/learning.sqlite"))
+            .unwrap();
     connection.execute_batch("CREATE TRIGGER reject_translation BEFORE UPDATE ON segments WHEN NEW.id='fixture-cue-01' BEGIN SELECT RAISE(ABORT, 'translation fixture failure'); END;").unwrap();
     checkpoint.resume();
     assert!(finished(worker).await.is_err());
@@ -1065,21 +1203,27 @@ async fn failed_application_rolls_back_then_recovers_without_resending_paid_outp
     let issue = reopened.ai.job_issue(&quote.id).unwrap().unwrap();
     assert_eq!(issue.code, "local_apply");
     assert_eq!(issue.next_action, "retry_local");
+    let translation_state = || {
+        super::super::snapshot::get_app_snapshot(reopened.clone())
+            .unwrap()
+            .jobs
+            .into_iter()
+            .find(|job| job.id == quote.id)
+            .unwrap()
+            .result_state
+    };
+    assert_eq!(translation_state(), super::super::JobResultState::Ready);
     retry_ai_application(reopened.clone(), quote.id.clone()).unwrap();
     retry_ai_application(reopened.clone(), quote.id.clone()).unwrap();
     assert!(reopened.ai.job_issue(&quote.id).unwrap().is_none());
+    assert_eq!(translation_state(), super::super::JobResultState::Applied);
     assert_applied(&reopened, &quote.id, 0);
-    assert_eq!(
-        reopened.ai.summary().unwrap().daily_actual_charged_microusd,
-        440
-    );
     assert_eq!(sent, [0]);
     assert_eq!(attempt_snapshot(directory.path()), attempts);
     let retry =
         super::super::quotes::create_retry_quote(reopened.clone(), quote.id.clone()).unwrap();
     assert_eq!(retry.request_count, 1);
-    let plan =
-        approve_for_execution(&reopened, &retry.id, &retry.digest, true, false, true).unwrap();
+    let plan = approve_for_execution(&reopened, &retry.id, &retry.digest, true, true).unwrap();
     let retry_service = Arc::new(
         OfflineVertexService::new(reopened.ai.clone(), &retry.id, Scenario::Translation).unwrap(),
     );
@@ -1090,10 +1234,6 @@ async fn failed_application_rolls_back_then_recovers_without_resending_paid_outp
     .await
     .unwrap();
     assert_eq!(retry_service.sent_ordinals(), [1]);
-    assert_eq!(
-        reopened.ai.summary().unwrap().daily_actual_charged_microusd,
-        880
-    );
     assert_eq!(reopened.ai.quote(&retry.id).unwrap().state, "completed");
     assert_applied(&reopened, &retry.id, 1);
     let retried_attempts = attempt_snapshot(directory.path());
@@ -1123,22 +1263,13 @@ async fn pause_and_cancel_after_send_keep_settlement_without_sending_the_next_ba
             fixture.state.ai.quote(&fixture.quote.id).unwrap().state,
             if cancelled { "cancelled" } else { "paused" }
         );
-        assert_eq!(
-            fixture
-                .state
-                .ai
-                .summary()
-                .unwrap()
-                .daily_actual_charged_microusd,
-            440
-        );
         assert_applied(&fixture.state, &fixture.quote.id, 0);
         assert!(fixture.translations()[30].is_none());
     }
 }
 
 #[tokio::test]
-async fn unknown_send_outcome_holds_the_reservation_and_never_sends_another_batch() {
+async fn unknown_send_outcome_remains_unresolved_and_never_sends_another_batch() {
     let fixture = Fixture::new().await;
     let service = fixture.offline(Scenario::SendFailure);
     assert!(
@@ -1153,8 +1284,6 @@ async fn unknown_send_outcome_holds_the_reservation_and_never_sends_another_batc
         "needs_review"
     );
     let summary = fixture.state.ai.summary().unwrap();
-    assert_eq!(summary.daily_actual_charged_microusd, 0);
-    assert!(summary.daily_held_microusd > 0);
     assert_eq!(summary.unknown_attempts.len(), 1);
     let issue = fixture
         .state

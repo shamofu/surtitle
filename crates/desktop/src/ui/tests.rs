@@ -13,6 +13,8 @@ mod library_playback;
 mod motion;
 #[cfg(windows)]
 mod native_aperture;
+#[cfg(feature = "e2e-test")]
+mod notebook_flow;
 mod review_motion;
 mod study_accessibility;
 mod study_fullscreen;
@@ -48,7 +50,7 @@ struct Harness {
 fn candidate_creation_waits_for_unsaved_source_input_and_preserves_it(cx: &mut TestAppContext) {
     let harness = Harness::open(cx);
     let cues = commands::subtitles::list_segments(&harness.state, "ui-media".into()).unwrap();
-    let media = Store::open(harness.root.path().join("learning.sqlite"))
+    let media = Store::open(harness.root.path().join("data-v1/learning.sqlite"))
         .unwrap()
         .media("ui-media")
         .unwrap();
@@ -102,7 +104,8 @@ fn candidate_creation_waits_for_unsaved_source_input_and_preserves_it(cx: &mut T
             .view(&key)
             .is_some_and(|view| view.ready)
     });
-    let database = rusqlite::Connection::open(harness.root.path().join("learning.sqlite")).unwrap();
+    let database =
+        rusqlite::Connection::open(harness.root.path().join("data-v1/learning.sqlite")).unwrap();
     database.execute_batch("BEGIN IMMEDIATE").unwrap();
     let mut reply = harness.update(cx, |root, _, cx| {
         let mut fields = root.sources.read(cx).view(&key).unwrap().fields.clone();
@@ -121,15 +124,17 @@ fn candidate_creation_waits_for_unsaved_source_input_and_preserves_it(cx: &mut T
         Err(tokio::sync::oneshot::error::TryRecvError::Empty)
     ));
     database.execute_batch("COMMIT").unwrap();
-    harness.wait(
-        cx,
-        "candidate collision completes after raw flush",
-        |root, _| !root.transfer_pending,
+    harness.wait(cx, "candidate save completes after raw flush", |root, _| {
+        !root.transfer_pending
+    });
+    let (candidate, created) = reply.try_recv().unwrap().unwrap();
+    assert!(created);
+    assert_eq!(
+        candidate.draft.fields["term"],
+        "Candidate must not replace raw input"
     );
-    let error = reply.try_recv().unwrap().unwrap_err();
-    assert!(error.contains("unfinished phrase input"), "{error}");
     let drafts = commands::editor_drafts::list_editor_drafts(&harness.state, media.id).unwrap();
-    assert_eq!(drafts.len(), 1);
+    assert_eq!(drafts.len(), 2);
     assert_eq!(drafts[0].draft.fields["term"], "  私の入力は保持する  ");
     assert!(!cx.read(|app| harness.view.read(app).sources.read(app).frozen()));
     harness.close(cx);
@@ -289,6 +294,39 @@ impl Harness {
         self.window
     }
 
+    #[cfg(feature = "e2e-test")]
+    fn pause_playback_at(&self, cx: &mut TestAppContext, position_ms: u64) {
+        self.drain_callbacks(cx);
+        for (action, value) in [("pause", None), ("seek", Some(position_ms as f64))] {
+            self.host
+                .runtime()
+                .block_on(commands::playback::player_control_for_media(
+                    self.host.clone(),
+                    &self.state,
+                    "ui-media".into(),
+                    crate::player::Control {
+                        action: action.into(),
+                        value,
+                        start_ms: None,
+                        end_ms: None,
+                        bounds: None,
+                        track_kind: None,
+                    },
+                ))
+                .unwrap();
+        }
+        let player = self.state.player_state().unwrap();
+        self.host.emit(DesktopEvent::PlayerState(player));
+        self.wait(
+            cx,
+            "paused fixture clock at the selected position",
+            |root, app| {
+                let player = &root.session.read(app).player;
+                player.paused && player.position_ms.abs_diff(position_ms) < 100
+            },
+        );
+    }
+
     fn drain_callbacks(&self, cx: &mut TestAppContext) {
         let backend = cx.read(|app| self.view.read(app).session.read(app).backend.clone());
         let operations = backend.in_flight.clone();
@@ -368,7 +406,7 @@ impl Harness {
             .unwrap()
             .card;
         change(&mut card);
-        Store::open(self.root.path().join("learning.sqlite"))
+        Store::open(self.root.path().join("data-v1/learning.sqlite"))
             .unwrap()
             .put_card(&card)
             .unwrap();
@@ -417,7 +455,7 @@ impl Drop for Harness {
 fn seed(root: &std::path::Path) {
     let file = root.join("local-fixture.mp4");
     std::fs::write(&file, b"UI model fixture; never decoded").unwrap();
-    let mut store = Store::open(root.join("learning.sqlite")).unwrap();
+    let mut store = Store::open(root.join("data-v1/learning.sqlite")).unwrap();
     let media = Media {
         id: "ui-media".into(),
         title: "Local practice".into(),
@@ -437,6 +475,7 @@ fn seed(root: &std::path::Path) {
     };
     store.put_media(&media).unwrap();
     let cue = SubtitleSegment {
+        reading: None,
         timing_precision: "cue".into(),
         id: "ui-cue".into(),
         media_id: media.id.clone(),
@@ -558,7 +597,8 @@ fn input_edit_events_keep_newer_typing_after_delayed_autosave_and_navigation(
 ) {
     let harness = Harness::open(cx);
     harness.route(cx, "settings");
-    let lock = rusqlite::Connection::open(harness.root.path().join("workspace.sqlite")).unwrap();
+    let lock =
+        rusqlite::Connection::open(harness.root.path().join("data-v1/workspace.sqlite")).unwrap();
     lock.execute_batch("BEGIN IMMEDIATE").unwrap();
     harness.type_language(cx, "de");
     assert_eq!(
@@ -692,7 +732,7 @@ fn successful_bookmark_card_callback_consumes_its_draft_before_the_combined_gate
         let registry = harness.view.read(app).editors.read(app);
         registry.view(&key).unwrap().fields.clone()
     });
-    let learning = harness.root.path().join("learning.sqlite");
+    let learning = harness.root.path().join("data-v1/learning.sqlite");
     let completed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let delivered = completed.clone();
     let (submit, submitted) = tokio::sync::oneshot::channel::<()>();
@@ -753,7 +793,8 @@ fn successful_bookmark_card_callback_consumes_its_draft_before_the_combined_gate
 
     // Delay the real draft deletion after the admitted domain write finishes.
     // The root must collect both that callback and its persistence cleanup.
-    let lock = rusqlite::Connection::open(harness.root.path().join("workspace.sqlite")).unwrap();
+    let lock =
+        rusqlite::Connection::open(harness.root.path().join("data-v1/workspace.sqlite")).unwrap();
     lock.execute_batch("BEGIN IMMEDIATE").unwrap();
     submit.send(()).unwrap();
     harness.wait(
@@ -921,12 +962,12 @@ fn detached_bookmark_opens_safe_actions_without_creating_a_card_editor(cx: &mut 
         loaded.is_finished()
     });
     backend.host.runtime().block_on(loaded).unwrap();
-    let dialog = cx.read(|app| {
-        app.windows()
-            .into_iter()
-            .find(|window| *window != harness.window)
-            .unwrap()
+    assert_eq!(cx.read(|app| app.windows().len()), 1);
+    harness.wait(cx, "bookmark in its media's Study area", |root, app| {
+        matches!(&root.route, Route::Study(id) if id == "ui-media")
+            && root.ai.read(app).current_panel().is_some()
     });
+    let dialog = harness.window;
     cx.update_window(dialog, |_, window, app| {
         window.render_frame(app);
         window.click("open-bookmark-ui-selection", app);
@@ -1071,11 +1112,12 @@ fn study_route_search_marked_rows_and_long_text_keep_the_selected_source(cx: &mu
         .remove(0);
     let cues = vec![
         SubtitleSegment {
-            text: (0..40)
-                .map(|line| {
-                    format!("Long caption line {line}: the full source remains available.\n")
-                })
-                .collect(),
+            text: format!("{}\n{}", "𠮷".repeat(180), "UnseparatedEnglish".repeat(60))
+                + &(0..40)
+                    .map(|line| {
+                        format!("Long caption line {line}: the full source remains available.\n")
+                    })
+                    .collect::<String>(),
             ..original.clone()
         },
         SubtitleSegment {
@@ -1096,7 +1138,7 @@ fn study_route_search_marked_rows_and_long_text_keep_the_selected_source(cx: &mu
             ..original
         },
     ];
-    let mut store = Store::open(harness.root.path().join("learning.sqlite")).unwrap();
+    let mut store = Store::open(harness.root.path().join("data-v1/learning.sqlite")).unwrap();
     let mut media = store.media("ui-media").unwrap();
     media.duration_ms = 3000;
     store.put_media(&media).unwrap();
@@ -1112,7 +1154,7 @@ fn study_route_search_marked_rows_and_long_text_keep_the_selected_source(cx: &mu
     .unwrap();
     harness.wait_window(cx, harness.window, "actual Study subtitle rows", |window| {
         window
-            .try_find("cue-select-ui-cue-marked")
+            .try_find("cue-scroll-ui-cue")
             .is_some_and(|item| item.visible())
     });
     harness.drain_callbacks(cx);
@@ -1120,30 +1162,19 @@ fn study_route_search_marked_rows_and_long_text_keep_the_selected_source(cx: &mu
         window.render_frame(app);
         let caption = window.find("caption-selection");
         assert!(caption.visible());
-        assert!(caption.bounds().size.height <= px(126.));
-        let scroll = window.find("cue-scroll-ui-cue");
+        let reading = window.find("study-caption-reading").bounds();
+        assert!(caption.bounds().size.height > reading.size.height);
         let before = window.find("cue-content-ui-cue").bounds();
-        assert_eq!(scroll.label(), Some("Subtitle text"));
-        assert!(scroll.visible());
-        assert!(before.size.height > scroll.bounds().size.height);
+        let row = window.find("cue-scroll-ui-cue");
+        assert_eq!(row.label(), Some("Subtitle text"));
+        assert!(before.size.height > px(180.));
+        assert!(row.bounds().size.height >= before.size.height);
         window.scroll(
-            "cue-scroll-ui-cue",
+            "transcript-reading-list",
             ScrollDelta::Pixels(point(px(0.), px(-120.))),
             app,
         );
-        let after = window.find("cue-content-ui-cue").bounds();
-        assert!(
-            after.origin.y < before.origin.y,
-            "long source text must scroll inside its row"
-        );
-        assert_eq!(window.find("cue-scroll-ui-cue").bounds(), scroll.bounds());
-        assert!(
-            window.find("cue-select-ui-cue").visible(),
-            "row={:?}, scroll={:?}, select={:?}",
-            window.find("cue-row-ui-cue"),
-            window.find("cue-scroll-ui-cue"),
-            window.find("cue-select-ui-cue")
-        );
+        assert!(window.find("cue-content-ui-cue").bounds().origin.y < before.origin.y);
 
         window.click("subtitle-search", app);
         window.input("  NEEDLE ", app);
@@ -1183,16 +1214,10 @@ fn study_route_search_marked_rows_and_long_text_keep_the_selected_source(cx: &mu
         "reset preserves source selection",
         |window| {
             window.find("subtitle-search").value() == Some("")
-                && ["ui-cue", "ui-cue-second", "ui-cue-marked"]
-                    .into_iter()
-                    .all(|id| study_row_visible(window, id))
+                && window.try_find("clear-cue-selection").is_some()
         },
     );
     cx.update_window(harness.window, |_, window, app| {
-        assert_eq!(
-            window.find("cue-select-ui-cue-marked").label(),
-            Some("Deselect")
-        );
         window.click("explore-meaning", app);
     })
     .unwrap();

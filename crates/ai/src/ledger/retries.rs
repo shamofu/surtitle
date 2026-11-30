@@ -1,6 +1,4 @@
 //! Approval-bound, bounded retries of explicit HTTP 429 responses only.
-//! A 429 rate-limit rejection releases its pre-dispatch monetary hold so retry attempts
-//! or subsequent requests do not double-count unconsumed budget.
 use super::{audit, AiStore, ReservedRequest};
 use crate::{AiError, PreparedJob, Result};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
@@ -40,7 +38,7 @@ pub(super) fn initialize(conn: &Connection) -> Result<()> {
 
 pub(super) fn current_approval(conn: &Connection, job: &str) -> Result<Option<String>> {
     let json: Option<String> = conn.query_row(
-        "SELECT approval_json FROM ai_jobs WHERE id=?",
+        "SELECT CASE WHEN deleted_at_ms IS NULL THEN approval_json END FROM ai_jobs WHERE id=?",
         [job],
         |row| row.get(0),
     )?;
@@ -72,6 +70,29 @@ pub(super) fn retry_floor(conn: &Connection, job: &str, at: i64) -> Result<Optio
 impl AiStore {
     pub fn current_approval_id(&self, job_id: &str) -> Result<Option<String>> {
         current_approval(&self.connect()?, job_id)
+    }
+
+    /// Ordinals and retry allowance actually reviewed in the current approval.
+    /// Older approvals without a recorded scope have no attributed block counts.
+    pub fn approved_request_scope(&self, job_id: &str) -> Result<Option<(Vec<u32>, u32)>> {
+        let conn = self.connect()?;
+        let Some(id) = current_approval(&conn, job_id)? else {
+            return Ok(None);
+        };
+        let mut statement = conn.prepare(
+            "SELECT ordinal,max_retries FROM ai_approval_requests WHERE approval_id=? AND job_id=? ORDER BY ordinal",
+        )?;
+        let rows = statement.query_map(params![id, job_id], |row| {
+            Ok((row.get::<_, u32>(0)?, row.get::<_, u32>(1)?))
+        })?;
+        let mut ordinals = Vec::new();
+        let mut max_retries = 0;
+        for row in rows {
+            let (ordinal, retries) = row?;
+            ordinals.push(ordinal);
+            max_retries = retries;
+        }
+        Ok((!ordinals.is_empty()).then_some((ordinals, max_retries)))
     }
 
     pub fn approval_is_current(&self, job_id: &str, approval_id: &str) -> Result<bool> {
@@ -147,7 +168,7 @@ impl AiStore {
                 },
             )?;
             tx.execute(
-                "UPDATE ai_attempts SET state='rejected_429',charged_microusd=0,settled_at_ms=? WHERE id=? AND state='reserved'",
+                "UPDATE ai_attempts SET state='rejected_429',settled_at_ms=? WHERE id=? AND state='reserved'",
                 params![at, reservation.attempt_id],
             )?;
             tx.execute(
@@ -209,7 +230,7 @@ impl AiStore {
             floor
         };
         let next = next.into_iter().chain(pacing_floor).max();
-        tx.execute("UPDATE ai_attempts SET state='rejected_429',charged_microusd=0,settled_at_ms=? WHERE id=? AND state='reserved'", params![at,reservation.attempt_id])?;
+        tx.execute("UPDATE ai_attempts SET state='rejected_429',settled_at_ms=? WHERE id=? AND state='reserved'", params![at,reservation.attempt_id])?;
         tx.execute(
             "UPDATE ai_requests SET state=?,error_code='rate_limited' WHERE job_id=? AND ordinal=?",
             params![

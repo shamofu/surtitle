@@ -1,5 +1,5 @@
 //! Prepare one immutable text/audio request without generation.
-use super::arguments::{Arguments, format_usd, parse_audio_seconds, parse_execution};
+use super::arguments::{Arguments, parse_audio_seconds, parse_execution};
 use super::context::{Context, Manifest, manifest_path, read_manifest, valid_case_id};
 use super::files::{absolute, read_bounded, read_document, reject_link, write_json_new, write_new};
 use super::{MAX_AUDIO_SECONDS, Result, ai_error};
@@ -85,7 +85,7 @@ pub(super) fn prepare(root: &Path, mut args: Arguments) -> Result<Value> {
     )?;
     let quote = context.store.prepare(prepared.clone()).map_err(ai_error)?;
     let manifest = Manifest {
-        schema_version: 2,
+        schema_version: 1,
         job_id: quote.id.clone(),
         case_id,
         plan_digest: quote.digest.clone(),
@@ -101,7 +101,7 @@ pub(super) fn prepare(root: &Path, mut args: Arguments) -> Result<Value> {
         write_json_new(&path, &manifest)?;
     }
     Ok(
-        json!({"manifest":manifest,"quote":quote,"approveChargeUsd":quote.additional_reservation_microusd.map(format_usd),"budget":context.store.budget().map_err(ai_error)?,"validation":context.store.validation_totals().map_err(ai_error)?,"networkRequests":0}),
+        json!({"manifest":manifest,"requestScope":quote,"validation":context.store.validation_totals().map_err(ai_error)?,"networkRequests":0}),
     )
 }
 
@@ -196,7 +196,7 @@ pub(super) fn bind_measured_audio(
     duration_ms: u64,
 ) -> Result<AudioAttachment> {
     let audio = AudioAttachment::from_file(path, 0, duration_ms).map_err(ai_error)?;
-    // Duration and the quoted audio identity must describe the same snapshot.
+    // Duration and the prepared audio identity must describe the same snapshot.
     // The staged file may have been replaced after it was written or checked.
     if audio.sha256 != sha256_bytes(measured_bytes) || audio.byte_len != measured_bytes.len() as u64
     {

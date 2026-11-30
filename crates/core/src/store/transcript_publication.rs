@@ -35,6 +35,12 @@ struct PublicationSession {
     deferred_segment_ids: Vec<String>,
     projection_sha256: String,
     version_saved: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    refined_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    refined_ranges: Vec<TranscriptPublicationRange>,
+    #[serde(default)]
+    skipped_refinement_ranges: usize,
 }
 
 pub(super) fn initialize(connection: &Connection) -> Result<()> {
@@ -68,12 +74,19 @@ fn overlaps(a: TranscriptPublicationRange, b: TranscriptPublicationRange) -> boo
     a.start_ms < b.end_ms && a.end_ms > b.start_ms
 }
 
-fn normalize(mut ranges: Vec<TranscriptPublicationRange>) -> Vec<TranscriptPublicationRange> {
+fn normalize(ranges: Vec<TranscriptPublicationRange>) -> Vec<TranscriptPublicationRange> {
+    merge_ranges(ranges, true)
+}
+
+fn merge_ranges(
+    mut ranges: Vec<TranscriptPublicationRange>,
+    adjacent: bool,
+) -> Vec<TranscriptPublicationRange> {
     ranges.sort_by_key(|range| (range.start_ms, range.end_ms));
     let mut merged: Vec<TranscriptPublicationRange> = Vec::new();
     for range in ranges {
         if let Some(previous) = merged.last_mut()
-            && range.start_ms <= previous.end_ms
+            && (range.start_ms < previous.end_ms || adjacent && range.start_ms == previous.end_ms)
         {
             previous.end_ms = previous.end_ms.max(range.end_ms);
         } else {
@@ -89,15 +102,27 @@ fn covered(whole: TranscriptPublicationRange, ranges: &[TranscriptPublicationRan
         .any(|range| range.start_ms <= whole.start_ms && range.end_ms >= whole.end_ms)
 }
 
-fn read_segments(connection: &Connection, media_id: &str) -> Result<Vec<SubtitleSegment>> {
-    let mut statement =
-        connection.prepare("SELECT data FROM segments WHERE media_id=? ORDER BY start_ms,id")?;
+pub(super) fn read_segments(
+    connection: &Connection,
+    media_id: &str,
+) -> Result<Vec<SubtitleSegment>> {
+    let mut statement = connection.prepare(&format!(
+        "SELECT data FROM segments WHERE media_id=? ORDER BY {SUBTITLE_READING_ORDER}"
+    ))?;
     let json = statement
         .query_map([media_id], |row| row.get::<_, String>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     json.iter()
         .map(|value| Ok(serde_json::from_str(value)?))
         .collect()
+}
+
+fn sort_segments(rows: &mut [SubtitleSegment]) {
+    rows.sort_by(|a, b| {
+        TranscriptReading::key(a.reading, a.start_ms)
+            .cmp(&TranscriptReading::key(b.reading, b.start_ms))
+            .then_with(|| a.id.cmp(&b.id))
+    });
 }
 
 /// Retire a previous issue only when its complete interval has been received
@@ -195,7 +220,9 @@ pub(super) fn protect_ranges_on(
     changed: &[TranscriptPublicationRange],
 ) -> Result<()> {
     let rows = {
-        let mut statement = connection.prepare("SELECT job_id,data FROM transcript_publications WHERE media_id=? AND detached=0 AND finished=0")?;
+        let mut statement = connection.prepare(
+            "SELECT job_id,data FROM transcript_publications WHERE media_id=? AND detached=0",
+        )?;
         statement
             .query_map([media_id], |row| {
                 Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
@@ -289,6 +316,9 @@ impl Store {
             deferred_segment_ids: vec![],
             projection_sha256: String::new(),
             version_saved: false,
+            refined_digest: None,
+            refined_ranges: vec![],
+            skipped_refinement_ranges: 0,
         };
         tx.execute(
             "INSERT INTO transcript_publications(job_id,job_digest,media_id,data) VALUES(?,?,?,?)",
@@ -326,7 +356,7 @@ impl Store {
             end_ms: session.end_ms,
         };
         let prior = {
-            let mut statement = tx.prepare("SELECT job_id,data FROM transcript_publications WHERE media_id=? AND job_id<>? AND detached=0 AND finished=0 AND activated=1")?;
+            let mut statement = tx.prepare("SELECT job_id,data FROM transcript_publications WHERE media_id=? AND job_id<>? AND detached=0 AND activated=1")?;
             statement
                 .query_map(params![media_id, job_id], |row| {
                     Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
@@ -364,6 +394,192 @@ impl Store {
             params![job_id, job_digest],
             |row| row.get(0),
         )?)
+    }
+
+    pub fn can_refine_transcript(&self, job: &str, digest: &str, candidate: &str) -> Result<bool> {
+        let session = self.conn.query_row(
+            "SELECT detached=0 AND activated=1 AND json_array_length(data,'$.owned')>0 AND COALESCE(json_extract(data,'$.refinedDigest'),'')<>? FROM transcript_publications WHERE job_id=? AND job_digest=?",
+            params![candidate, job, digest], |r| r.get::<_,bool>(0)).optional()?;
+        Ok(match session {
+            Some(eligible) => eligible,
+            None => self.transcript_adopted(job, digest)?.is_some(),
+        })
+    }
+
+    pub fn unchanged_refinement_ranges(&self, job: &str, candidate: &str) -> Result<u32> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT COALESCE(json_extract(data,'$.skippedRefinementRanges'),0)
+            FROM transcript_publications WHERE job_id=? AND json_extract(data,'$.refinedDigest')=?",
+                params![job, candidate],
+                |row| row.get(0),
+            )
+            .optional()?
+            .unwrap_or(0))
+    }
+
+    /// Explicit post-publication repair. Each submitted block is compared against the
+    /// rows last published by this job in the same transaction as its replacement.
+    #[allow(clippy::too_many_arguments)]
+    pub fn refine_transcript(
+        &mut self,
+        job: &str,
+        digest: &str,
+        candidate: &str,
+        media: &str,
+        ranges: &[TranscriptPublicationRange],
+        original: &[SubtitleSegment],
+        replacement: &[SubtitleSegment],
+    ) -> Result<bool> {
+        ensure!(
+            !ranges.is_empty()
+                && ranges.len() <= 10_000
+                && original.len() <= 100_000
+                && replacement.len() <= 100_000,
+            "Invalid refinement size"
+        );
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let current = read_segments(&tx, media)?;
+        let saved = tx.query_row("SELECT detached,activated,data FROM transcript_publications WHERE job_id=? AND job_digest=? AND media_id=?", params![job,digest,media], |r| Ok((r.get::<_,bool>(0)?,r.get::<_,bool>(1)?,r.get::<_,String>(2)?))).optional()?;
+        let mut session = match saved {
+            Some((false, true, json)) => serde_json::from_str::<PublicationSession>(&json)?,
+            Some(_) => anyhow::bail!("This publication was detached from the current subtitles"),
+            None => {
+                let adopted: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM transcript_adoptions WHERE job_id=? AND job_digest=?)", params![job,digest], |r| r.get(0))?;
+                ensure!(
+                    adopted,
+                    "Original adoption is unavailable in the current library"
+                );
+                // Older explicit adoptions predate publication ownership. Their
+                // immutable generated output provides the comparison baseline.
+                PublicationSession {
+                    start_ms: ranges.iter().map(|r| r.start_ms).min().unwrap(),
+                    end_ms: ranges.iter().map(|r| r.end_ms).max().unwrap(),
+                    baseline: vec![],
+                    expected: current.clone(),
+                    owned: original.to_vec(),
+                    latest_projection: original.to_vec(),
+                    protected_ranges: vec![],
+                    received_ranges: vec![],
+                    deferred_segment_ids: vec![],
+                    projection_sha256: String::new(),
+                    version_saved: true,
+                    refined_digest: None,
+                    refined_ranges: vec![],
+                    skipped_refinement_ranges: 0,
+                }
+            }
+        };
+        if session.refined_digest.as_deref() == Some(candidate) {
+            return Ok(false);
+        }
+        let media_data: Media = serde_json::from_str(&tx.query_row(
+            "SELECT data FROM media WHERE id=?",
+            [media],
+            |r| r.get::<_, String>(0),
+        )?)?;
+        let prefix = format!("{job}-");
+        let mut unique = HashSet::new();
+        for cue in replacement {
+            validate_segment(cue)?;
+            ensure!(
+                cue.media_id == media
+                    && cue.id.starts_with(&prefix)
+                    && unique.insert(&cue.id)
+                    && cue.end_ms <= media_data.duration_ms,
+                "Invalid replacement subtitle"
+            );
+        }
+        record_changes(&mut session, &current)?;
+        let current_by_id: BTreeMap<_, _> = current.iter().map(|c| (&c.id, c)).collect();
+        let mut changed = false;
+        let mut applied_ranges = 0;
+        let ranges = merge_ranges(ranges.to_vec(), false);
+        for &submitted in &ranges {
+            ensure!(
+                submitted.start_ms < submitted.end_ms && submitted.end_ms <= media_data.duration_ms,
+                "Invalid source interval"
+            );
+            if session
+                .protected_ranges
+                .iter()
+                .any(|r| overlaps(*r, submitted))
+            {
+                continue;
+            }
+            let previous: Vec<_> = session
+                .owned
+                .iter()
+                .filter(|c| overlaps(range(c), submitted))
+                .collect();
+            if previous.is_empty() {
+                continue;
+            }
+            let previous_ids: HashSet<_> = previous.iter().map(|c| c.id.as_str()).collect();
+            let next: Vec<_> = replacement
+                .iter()
+                .filter(|c| overlaps(range(c), submitted))
+                .collect();
+            let mut pristine = true;
+            for cue in &previous {
+                pristine &= match current_by_id.get(&cue.id) {
+                    Some(current) => hash(current)? == hash(cue)?,
+                    None => false,
+                } && covered(range(cue), &[submitted]);
+            }
+            if !pristine
+                || current
+                    .iter()
+                    .any(|c| overlaps(range(c), submitted) && !previous_ids.contains(c.id.as_str()))
+                || next.iter().any(|c| {
+                    !covered(range(c), &[submitted])
+                        || current_by_id.contains_key(&c.id)
+                            && !previous_ids.contains(c.id.as_str())
+                })
+            {
+                continue;
+            }
+            applied_ranges += 1;
+            session.refined_ranges.push(submitted);
+            if serde_json::to_value(&previous)? == serde_json::to_value(&next)? {
+                continue;
+            }
+            for cue in previous {
+                tx.execute(
+                    "DELETE FROM segments WHERE id=? AND media_id=?",
+                    params![cue.id, media],
+                )?;
+            }
+            for cue in &next {
+                tx.execute(
+                    "INSERT INTO segments(id,media_id,start_ms,data) VALUES(?,?,?,?)",
+                    params![
+                        cue.id,
+                        media,
+                        i64::try_from(cue.start_ms)?,
+                        serde_json::to_string(cue)?
+                    ],
+                )?;
+            }
+            session.owned.retain(|c| !overlaps(range(c), submitted));
+            session.owned.extend(next.into_iter().cloned());
+            changed = true;
+        }
+        ensure!(
+            applied_ranges > 0,
+            "対象の字幕は編集・置換済みです。保存結果で再解析候補を確認できます。 / Target subtitles were edited or replaced. The candidate remains available for comparison."
+        );
+        session.expected = read_segments(&tx, media)?;
+        session.latest_projection = replacement.to_vec();
+        session.refined_ranges = normalize(session.refined_ranges);
+        session.refined_digest = Some(candidate.into());
+        session.skipped_refinement_ranges = ranges.len() - applied_ranges;
+        tx.execute("INSERT INTO transcript_publications(job_id,job_digest,media_id,finished,activated,data) VALUES(?,?,?,1,1,?) ON CONFLICT(job_id) DO UPDATE SET data=excluded.data",params![job,digest,media,serde_json::to_string(&session)?])?;
+        tx.commit()?;
+        Ok(changed)
     }
 
     pub fn transcript_publication_active(&self, job_id: &str, job_digest: &str) -> Result<bool> {
@@ -529,6 +745,7 @@ impl Store {
             let protected = session
                 .protected_ranges
                 .iter()
+                .chain(&session.refined_ranges)
                 .any(|protected| overlaps(cue_range, *protected));
             let owned_block = cue.timing_precision == "source_block"
                 && session.owned.iter().any(|owned| owned.id == cue.id);
@@ -568,6 +785,7 @@ impl Store {
                 || session
                     .protected_ranges
                     .iter()
+                    .chain(&session.refined_ranges)
                     .any(|protected| overlaps(owned_range, *protected))
                 || kept.iter().any(|old| {
                     old.id == cue.id
@@ -588,7 +806,7 @@ impl Store {
             .collect::<Vec<_>>();
         let mut next = kept;
         next.extend(published.iter().cloned());
-        next.sort_by(|a, b| (a.start_ms, &a.id).cmp(&(b.start_ms, &b.id)));
+        sort_segments(&mut next);
         let changed = serde_json::to_vec(&current)? != serde_json::to_vec(&next)?;
         if changed {
             if !session.version_saved {
@@ -653,6 +871,18 @@ impl Store {
         )?;
         super::transcript_issues::upsert_transcript_issues_on(&tx, &active_issues)?;
         session.expected = next;
+        published.extend(
+            session
+                .owned
+                .iter()
+                .filter(|cue| {
+                    session
+                        .refined_ranges
+                        .iter()
+                        .any(|r| overlaps(*r, range(cue)))
+                })
+                .cloned(),
+        );
         session.owned = published;
         session.latest_projection = projection.to_vec();
         session.deferred_segment_ids = deferred;

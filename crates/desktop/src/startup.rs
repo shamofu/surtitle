@@ -42,6 +42,8 @@ pub(crate) fn open_services(
             )
         },
     )?;
+    #[cfg(feature = "e2e-test")]
+    crate::application::ai::fixtures::configure_mock_from_environment(&services)?;
     Ok((root, services))
 }
 
@@ -103,6 +105,10 @@ mod tests {
     fn e2e_startup_opens_only_the_explicit_absolute_test_profile() {
         let temporary = tempfile::tempdir().unwrap();
         let isolated = temporary.path().join("isolated-profile");
+        std::fs::create_dir_all(&isolated).unwrap();
+        for filename in ["learning.sqlite", "workspace.sqlite", "charges.sqlite"] {
+            std::fs::write(isolated.join(filename), b"original profile database").unwrap();
+        }
         let (root, _state) = open_services(
             Some(isolated.clone().into_os_string()),
             || panic!("E2E startup must not consult the installed profile"),
@@ -110,8 +116,21 @@ mod tests {
         )
         .unwrap();
         assert_eq!(root, isolated);
-        assert!(isolated.join("learning.sqlite").exists());
-        assert!(isolated.join("charges.sqlite").exists());
+        for filename in ["learning", "workspace", "ai-usage"] {
+            let db =
+                rusqlite::Connection::open(isolated.join(format!("data-v1/{filename}.sqlite")))
+                    .unwrap();
+            let version: u32 = db
+                .query_row("PRAGMA user_version", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(version, 1);
+        }
+        for filename in ["learning.sqlite", "workspace.sqlite", "charges.sqlite"] {
+            assert_eq!(
+                std::fs::read(isolated.join(filename)).unwrap(),
+                b"original profile database"
+            );
+        }
     }
 
     #[test]

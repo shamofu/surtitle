@@ -55,6 +55,107 @@ fn publish(
 }
 
 #[test]
+fn explicit_reparse_keeps_edited_neighbors_and_orders_untimed_sentences_after_reopen() {
+    let (directory, mut store) = fixture(&[]);
+    let digest = "a".repeat(64);
+    let old = cue("job-old", 0, 1000, "One. Two.");
+    let neighbor = cue("job-edited", 1000, 2000, "Original neighbor");
+    let original = vec![old.clone(), neighbor.clone()];
+    begin(&mut store, "job", 0, 2000);
+    publish(&mut store, "job", 0, 2000, &original);
+    store.finish_transcript_publication("job", &digest).unwrap();
+    let mut edited = neighbor.clone();
+    edited.text = "Authored text".into();
+    store.edit_segment(&edited).unwrap();
+    let mut first = cue("job-z", 100, 200, "One.");
+    let mut second = cue("job-a", 0, 1000, "Two.");
+    first.reading = Some(TranscriptReading {
+        submission_start_ms: 0,
+        submission_end_ms: 1000,
+        ordinal: 0,
+        listen_range_ms: None,
+    });
+    second.timing_precision = "source_block".into();
+    second.reading = Some(TranscriptReading {
+        ordinal: 1,
+        ..first.reading.unwrap()
+    });
+    let ranges = [
+        TranscriptPublicationRange {
+            start_ms: 0,
+            end_ms: 1000,
+        },
+        TranscriptPublicationRange {
+            start_ms: 1000,
+            end_ms: 2000,
+        },
+    ];
+    let next = vec![
+        first,
+        second,
+        cue("job-new-neighbor", 1100, 1200, "Replacement neighbor"),
+    ];
+    assert!(
+        store
+            .refine_transcript("job", &digest, "v4", "media", &ranges, &original, &next)
+            .unwrap()
+    );
+    assert!(!store.can_refine_transcript("job", &digest, "v4").unwrap());
+    drop(store);
+    let mut store = Store::open(directory.path().join("learning.sqlite")).unwrap();
+    assert!(
+        !store
+            .refine_transcript("job", &digest, "v4", "media", &ranges, &original, &next)
+            .unwrap()
+    );
+    let rows = store.list_segments("media").unwrap();
+    assert_eq!(
+        rows.iter().map(|r| r.text.as_str()).collect::<Vec<_>>(),
+        ["One.", "Two.", "Authored text"]
+    );
+    begin(&mut store, "newer", 0, 1000);
+    assert!(
+        store
+            .refine_transcript("job", &digest, "v5", "media", &ranges, &original, &next)
+            .is_err()
+    );
+}
+
+#[test]
+fn continuing_a_partial_publication_keeps_the_explicitly_refined_block() {
+    let (_directory, mut store) = fixture(&[]);
+    let digest = "a".repeat(64);
+    let old = cue("job-old", 100, 900, "Original.");
+    let next = cue("job-refined", 200, 800, "Recovered.");
+    begin(&mut store, "job", 0, 2000);
+    publish(&mut store, "job", 0, 1000, std::slice::from_ref(&old));
+    store
+        .refine_transcript(
+            "job",
+            &digest,
+            "v4",
+            "media",
+            &[TranscriptPublicationRange {
+                start_ms: 0,
+                end_ms: 1000,
+            }],
+            std::slice::from_ref(&old),
+            std::slice::from_ref(&next),
+        )
+        .unwrap();
+    publish(
+        &mut store,
+        "job",
+        1000,
+        2000,
+        &[old.clone(), cue("job-second", 1200, 1800, "Second.")],
+    );
+    assert_eq!(store.segment(&next.id).unwrap().text, "Recovered.");
+    assert!(store.segment(&old.id).is_err());
+    assert_eq!(store.segment("job-second").unwrap().text, "Second.");
+}
+
+#[test]
 fn partial_publication_is_atomic_restartable_and_saves_one_original_version() {
     let old = cue("old", 100, 900, "Original");
     let outside = cue("outside", 10000, 11000, "Unreceived");

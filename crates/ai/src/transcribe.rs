@@ -121,12 +121,39 @@ mod diagnostic_tests {
         }
     }
 }
+mod local;
+pub use local::{diagnose_transcribe_response, TranscriptTimingDiagnostics};
 use serde_json::Value;
 
+pub(crate) const MAX_TRANSCRIBE_WORDS: usize = 50_000;
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ParserVersion {
+    V2,
+    V3,
+    Current,
+}
+
+#[cfg(any(test, feature = "development-validation"))]
 pub(crate) fn parse_transcribe_parts(
     audio: &AudioAttachment,
     parts: &[Value],
 ) -> Result<ParsedOutput> {
+    parse_transcribe_parts_version(audio, parts, ParserVersion::Current)
+}
+pub(crate) fn parse_transcribe_parts_version(
+    audio: &AudioAttachment,
+    parts: &[Value],
+    version: ParserVersion,
+) -> Result<ParsedOutput> {
+    parse_transcribe_parts_detailed(audio, parts, version).map(|(output, _)| output)
+}
+
+fn parse_transcribe_parts_detailed(
+    audio: &AudioAttachment,
+    parts: &[Value],
+    version: ParserVersion,
+) -> Result<(ParsedOutput, TranscriptTimingDiagnostics)> {
+    let mut diagnostics = TranscriptTimingDiagnostics::default();
     let mut cues = Vec::new();
     let mut found = false;
     for part in parts {
@@ -149,11 +176,16 @@ pub(crate) fn parse_transcribe_parts(
             .and_then(Value::as_str)
             .or_else(|| part.get("text").and_then(Value::as_str))
             .ok_or_else(|| invalid("transcription text is absent"))?;
+        let max_words = if version != ParserVersion::V2 {
+            MAX_TRANSCRIBE_WORDS
+        } else {
+            20_000
+        };
         if text.len() > 1024 * 1024
             || tx
                 .get("words")
                 .and_then(Value::as_array)
-                .is_some_and(|words| words.len() > 20_000)
+                .is_some_and(|words| words.len() > max_words)
         {
             return Err(invalid("transcription is excessive"));
         }
@@ -167,25 +199,54 @@ pub(crate) fn parse_transcribe_parts(
             }
             continue;
         }
-        match parse_timed_transcribe_parts(audio, std::slice::from_ref(part)) {
-            Ok(ParsedOutput::Transcript { cues: timed }) => cues.extend(timed),
-            _ => cues.push(GeneratedCue {
-                start_ms: audio.source_start_ms,
-                end_ms: audio
-                    .source_start_ms
-                    .checked_add(audio.duration_ms)
-                    .ok_or_else(|| invalid("timestamp overflow"))?,
-                text: text.to_owned(),
-                timing_precision: "source_block".into(),
-                word_anchors: vec![],
-            }),
+        if version != ParserVersion::V2 {
+            let (part_cues, part_diagnostics) =
+                local::parse_transcribe_part_local(audio, text, tx, version)?;
+            diagnostics.add_words(part_diagnostics);
+            cues.extend(part_cues);
+            if cues.len() > MAX_TRANSCRIBE_WORDS {
+                return Err(invalid("too many transcript rows"));
+            }
+        } else {
+            match parse_timed_transcribe_parts(audio, std::slice::from_ref(part)) {
+                Ok(ParsedOutput::Transcript { cues: timed }) => cues.extend(timed),
+                _ => cues.push(local::whole_chunk_source_block(audio, text)?),
+            }
         }
     }
     if !found {
         return Err(invalid("structured audioTranscription is absent"));
     }
-    cues.sort_by_key(|cue| cue.start_ms);
-    Ok(ParsedOutput::Transcript { cues })
+    if version == ParserVersion::Current {
+        let removed = local::check_part_order(audio, &mut cues)?;
+        diagnostics.out_of_order += removed;
+        diagnostics.valid_anchors = diagnostics.valid_anchors.saturating_sub(removed);
+        diagnostics.timed_cues = cues.iter().filter(|r| r.timing_precision == "cue").count();
+        diagnostics.source_blocks = cues.len() - diagnostics.timed_cues;
+    }
+    match version {
+        ParserVersion::V2 => cues.sort_by_key(|cue| cue.start_ms),
+        ParserVersion::V3 => cues.sort_by_key(|cue| (cue.start_ms, cue.end_ms)),
+        ParserVersion::Current
+            if cues
+                .iter()
+                .any(|row| row.timing_precision == "source_block") =>
+        {
+            for (ordinal, row) in cues.iter_mut().enumerate() {
+                row.reading = Some(surtitle_core::TranscriptReading {
+                    submission_start_ms: audio.source_start_ms,
+                    submission_end_ms: audio
+                        .source_start_ms
+                        .checked_add(audio.duration_ms)
+                        .ok_or_else(|| invalid("timestamp overflow"))?,
+                    ordinal: ordinal as u32,
+                    listen_range_ms: row.reading.and_then(|r| r.listen_range_ms),
+                });
+            }
+        }
+        ParserVersion::Current => cues.sort_by_key(|cue| cue.start_ms),
+    }
+    Ok((ParsedOutput::Transcript { cues }, diagnostics))
 }
 
 fn parse_timed_transcribe_parts(audio: &AudioAttachment, parts: &[Value]) -> Result<ParsedOutput> {
@@ -323,6 +384,7 @@ fn parse_timed_transcribe_parts(audio: &AudioAttachment, parts: &[Value]) -> Res
                     .checked_add(group_end)
                     .ok_or_else(|| invalid("timestamp overflow"))?,
                 text: cue_text,
+                reading: None,
                 timing_precision: "cue".into(),
                 word_anchors: {
                     let raw = &text[start_byte..next_byte];
@@ -347,7 +409,7 @@ fn parse_timed_transcribe_parts(audio: &AudioAttachment, parts: &[Value]) -> Res
 }
 
 /// Development-only reinterpretation of already saved provider evidence. It
-/// cannot execute a request, authorize spending, or alter a saved ledger result.
+/// cannot authorize or execute a request, or alter a saved ledger result.
 #[cfg(feature = "development-validation")]
 pub fn reparse_validation_transcribe_evidence(
     audio: &AudioAttachment,
@@ -558,9 +620,7 @@ mod tests {
         for tx in [
             json!({"text":"No, no.","words":[{"word":"No","startOffset":"1s","endOffset":"1s"},{"word":"no","startOffset":"1s","endOffset":"1s"}]}),
             json!({"text":"No.","words":[{"word":"No","startOffset":"0.1009s","endOffset":"0.1001s"}]}),
-            json!({"text":"No no.","words":[{"word":"No","startOffset":"0.1009s","endOffset":"0.2s"},{"word":"no","startOffset":"0.1001s","endOffset":"0.3s"}]}),
             json!({"text":"No.","words":[{"word":"No","startOffset":"3.1s","endOffset":"3.1s"}]}),
-            json!({"text":"No extra.","words":[{"word":"No","startOffset":"0s","endOffset":"0.5s"}]}),
         ] {
             let text = tx["text"].as_str().unwrap().to_owned();
             let ParsedOutput::Transcript { cues } =
@@ -576,10 +636,101 @@ mod tests {
         }
     }
     #[test]
+    fn reading_rows_preserve_order_without_turning_preview_ranges_into_cue_times() {
+        let mut audio = attachment();
+        audio.duration_ms = 600_000;
+        let words = json!([
+            {"word":"Before","startOffset":"30s","endOffset":"31s"},
+            {"word":"Bad","startOffset":"50s","endOffset":"49s"},
+            {"word":"After","startOffset":"70s","endOffset":"71s"}
+        ]);
+        let parse = |text: &str, words: Value| {
+            let ParsedOutput::Transcript { cues } = parse_transcribe_parts(
+                &audio,
+                &[json!({"audioTranscription":{"text":text,"words":words}})],
+            )
+            .unwrap() else {
+                panic!()
+            };
+            cues
+        };
+        let rows = parse("Before. Bad. After.", words);
+        assert_eq!(
+            rows.iter().map(|row| row.text.as_str()).collect::<Vec<_>>(),
+            ["Before.", "Bad.", "After."]
+        );
+        assert_eq!(
+            (rows[1].start_ms, rows[1].end_ms),
+            (audio.source_start_ms, audio.source_start_ms + 600_000)
+        );
+        assert_eq!(
+            rows[1].reading.unwrap().listen_range_ms,
+            Some([
+                audio.source_start_ms + 31_000,
+                audio.source_start_ms + 70_000
+            ])
+        );
+        let words = json!([{"word":"Long","startOffset":"0s","endOffset":"600s"}]);
+        assert_eq!(parse("Long.", words)[0].timing_precision, "source_block");
+        let text = format!("First. Second! {}", "長".repeat(777));
+        let rows = parse(&text, json!([]));
+        assert!(rows.len() >= 5);
+        assert!(rows.iter().all(|row| row.timing_precision == "source_block"
+            && row.reading.unwrap().listen_range_ms.is_none()));
+        assert_eq!(
+            rows.iter().map(|row| row.text.as_str()).collect::<String>(),
+            text.replace(' ', "")
+        );
+    }
+
+    #[test]
+    fn word_times_rewinding_between_structured_parts_preserve_the_complete_spoken_text_order() {
+        let parts: Vec<_> = [
+            ("Before", "0.1s", "0.2s"),
+            ("Spike", "2.5s", "2.6s"),
+            ("Later", "1s", "1.1s"),
+            ("Final", "2s", "2.1s"),
+        ]
+        .into_iter()
+        .map(|(text, start, end)| {
+            json!({"audioTranscription":{"text":format!("{text}."),
+                "finished":true,"words":[{"word":text,"startOffset":start,"endOffset":end}]}})
+        })
+        .collect();
+        let audio = attachment();
+        let ParsedOutput::Transcript { cues } = parse_transcribe_parts(&audio, &parts).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(
+            cues.iter().map(|c| c.text.as_str()).collect::<Vec<_>>(),
+            ["Before.", "Spike.", "Later.", "Final."]
+        );
+        assert_eq!(cues[1].timing_precision, "source_block");
+        assert_eq!(
+            (cues[1].start_ms, cues[1].end_ms),
+            (
+                audio.source_start_ms,
+                audio.source_start_ms + audio.duration_ms
+            )
+        );
+        assert!(cues[1].word_anchors.is_empty());
+        let response = json!({"candidates":[{"finishReason":"STOP","content":{"parts":parts}}]});
+        let diagnostics = diagnose_transcribe_response(audio.duration_ms, &response).unwrap();
+        assert_eq!(
+            (
+                diagnostics.valid_anchors,
+                diagnostics.out_of_order,
+                diagnostics.timed_cues,
+                diagnostics.source_blocks
+            ),
+            (3, 1, 3, 1)
+        );
+    }
+    #[test]
     fn missing_timing_or_unanchored_speech_remains_usable() {
         for tx in [
             json!({"text":"hello"}),
-            json!({"text":"well hello","words":[{"word":"hello","startOffset":"0s","endOffset":"1s"}]}),
             json!({"text":"hello","words":[{"word":"hello","startOffset":"-1s","endOffset":"1s"}]}),
         ] {
             let text = tx["text"].as_str().unwrap().to_owned();
@@ -594,27 +745,34 @@ mod tests {
             assert!(cues[0].word_anchors.is_empty());
             assert_eq!((cues[0].start_ms, cues[0].end_ms), (7_200_000, 7_203_000));
         }
+        let partial = json!({"text":"well hello","words":[{"word":"hello","startOffset":"1s","endOffset":"2s"}]});
+        let ParsedOutput::Transcript { cues } =
+            parse_transcribe_parts(&attachment(), &[json!({"audioTranscription":partial})])
+                .unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(cues.len(), 2);
+        assert_eq!(cues[0].text, "well");
+        assert_eq!(cues[0].timing_precision, "source_block");
+        assert_eq!(cues[1].text, "hello");
+        assert_eq!(cues[1].timing_precision, "cue");
     }
     #[test]
     fn historical_bad_timings_keep_text_without_inventing_word_times() {
-        // Sanitized lexical fixtures retain the observed failure shapes without
-        // redistributing evaluation recordings or provider responses.
-        for tx in [
-            json!({"text":"確認する。","words":[{"word":"確認","startOffset":"1.4s","endOffset":"1.2s"},{"word":"する","startOffset":"1.5s","endOffset":"1.8s"}]}),
-            json!({"text":"End.","words":[{"word":"End","startOffset":"2.5s","endOffset":"3.015s"}]}),
-        ] {
-            let parts = vec![json!({"audioTranscription":tx})];
-            let original = parts.clone();
-            let ParsedOutput::Transcript { cues } =
-                parse_transcribe_parts(&attachment(), &parts).unwrap()
-            else {
-                panic!()
-            };
-            assert_eq!(cues[0].text, original[0]["audioTranscription"]["text"]);
-            assert_eq!(cues[0].timing_precision, "source_block");
-            assert!(cues[0].word_anchors.is_empty());
-            assert_eq!(parts, original);
-        }
+        let tx = json!({"text":"End.","words":[{"word":"End","startOffset":"2.5s","endOffset":"3.015s"}]});
+        let parts = vec![json!({"audioTranscription":tx})];
+        let original = parts.clone();
+        let ParsedOutput::Transcript { cues } =
+            parse_transcribe_parts(&attachment(), &parts).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(cues.len(), 1);
+        assert_eq!(cues[0].text, original[0]["audioTranscription"]["text"]);
+        assert_eq!(cues[0].timing_precision, "source_block");
+        assert!(cues[0].word_anchors.is_empty());
+        assert_eq!(parts, original);
     }
     #[test]
     fn duration_rounding_is_outward_and_integer() {
@@ -663,22 +821,89 @@ mod tests {
             .collect();
         assert_eq!(anchor_words, vec!["Hello", "yes", "確認", "done", "テスト"]);
 
-        for unanchored in [
-            json!({"text":"well hello","words":[{"word":"hello","startOffset":"0s","endOffset":"1s"}]}),
-            json!({"text":"そうー","words":[{"word":"そう","startOffset":"0s","endOffset":"1s"}]}),
-            json!({"text":"日々","words":[{"word":"日","startOffset":"0s","endOffset":"1s"}]}),
+        for (unanchored, expected_untimed) in [
+            (
+                json!({"text":"well hello","words":[{"word":"hello","startOffset":"1s","endOffset":"2s"}]}),
+                "well",
+            ),
+            (
+                json!({"text":"そうー","words":[{"word":"そう","startOffset":"0s","endOffset":"1s"}]}),
+                "ー",
+            ),
+            (
+                json!({"text":"日々","words":[{"word":"日","startOffset":"0s","endOffset":"1s"}]}),
+                "々",
+            ),
         ] {
-            let expected = unanchored["text"].as_str().unwrap().to_owned();
             let ParsedOutput::Transcript { cues } =
                 parse_transcribe_parts(&attachment(), &[json!({"audioTranscription":unanchored})])
                     .unwrap()
             else {
                 panic!()
             };
-            assert_eq!(cues.len(), 1);
-            assert_eq!(cues[0].text, expected);
-            assert_eq!(cues[0].timing_precision, "source_block");
-            assert!(cues[0].word_anchors.is_empty());
+            assert_eq!(cues.len(), 2);
+            assert!(cues
+                .iter()
+                .any(|cue| cue.timing_precision == "source_block" && cue.text == expected_untimed));
+            assert!(cues.iter().any(|cue| cue.timing_precision == "cue"));
         }
+    }
+
+    #[test]
+    fn local_fallback_preserves_valid_cues_around_reversed_out_of_order_or_overlong_words() {
+        let reversed_prefix = json!({
+            "text":"確認する。",
+            "words":[
+                {"word":"確認","startOffset":"1.4s","endOffset":"1.2s"},
+                {"word":"する","startOffset":"1.5s","endOffset":"1.8s"}
+            ]
+        });
+        let ParsedOutput::Transcript { cues } = parse_transcribe_parts(
+            &attachment(),
+            &[json!({"audioTranscription":reversed_prefix})],
+        )
+        .unwrap() else {
+            panic!()
+        };
+        assert_eq!(cues.len(), 2);
+        assert_eq!(cues[0].text, "確認");
+        assert_eq!(cues[0].timing_precision, "source_block");
+        assert_eq!((cues[0].start_ms, cues[0].end_ms), (7_200_000, 7_203_000));
+        assert!(cues[0].reading.unwrap().listen_range_ms.is_none());
+        assert_eq!(cues[1].text, "する。");
+        assert_eq!(cues[1].timing_precision, "cue");
+        assert_eq!((cues[1].start_ms, cues[1].end_ms), (7_201_500, 7_201_800));
+
+        let spike = json!({
+            "text":"Alpha. Spike. Omega.",
+            "words":[
+                {"word":"Alpha","startOffset":"0.1s","endOffset":"0.5s"},
+                {"word":"Spike","startOffset":"2.8s","endOffset":"2.9s"},
+                {"word":"Omega","startOffset":"1.2s","endOffset":"1.8s"}
+            ]
+        });
+        let resp = json!({"candidates":[{"finishReason":"STOP","content":{"parts":[{"audioTranscription":spike}]}}]});
+        let diag = diagnose_transcribe_response(3000, &resp).unwrap();
+        assert_eq!(diag.total_words, 3);
+        assert_eq!(diag.out_of_order, 1);
+        assert_eq!(diag.timed_cues, 2);
+        assert_eq!(diag.source_blocks, 1);
+        let ParsedOutput::Transcript { cues } =
+            parse_transcribe_parts(&attachment(), &[json!({"audioTranscription":spike})]).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(cues.len(), 3);
+        assert_eq!(cues[0].text, "Alpha.");
+        assert_eq!(cues[0].timing_precision, "cue");
+        assert_eq!(cues[1].text, "Spike.");
+        assert_eq!(cues[1].timing_precision, "source_block");
+        assert_eq!((cues[1].start_ms, cues[1].end_ms), (7_200_000, 7_203_000));
+        assert_eq!(
+            cues[1].reading.unwrap().listen_range_ms,
+            Some([7_200_500, 7_201_200])
+        );
+        assert_eq!(cues[2].text, "Omega.");
+        assert_eq!(cues[2].timing_precision, "cue");
     }
 }

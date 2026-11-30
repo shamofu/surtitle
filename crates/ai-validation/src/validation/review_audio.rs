@@ -63,7 +63,7 @@ pub(super) fn reparse(
     derived["outputProvenance"] = json!({"kind":"offline-transcribe-reparse","attemptId":attempt_id,"originalState":request["state"],"originalOutput":request["output"],"sourceReportSha256":sha256_bytes(&original),"parserContract":"point-word-anchors-positive-subtitle-spans-v1"});
     let artifact = json!({"schemaVersion":1,"reportKind":"surtitle-offline-transcribe-reparse","evidenceKind":source["evidenceKind"],"requests":[derived],
         "inputs":{"resultsSha256":sha256_bytes(&original),"audioSha256":audio.sha256},"networkRequests":0,"ledgerChanges":0,"modelQualified":false,
-        "note":"Derived by reparsing saved evidence only. Original execution state, attempt usage and cost are unchanged; this output was not adopted or written back to the ledger."});
+        "note":"Derived by reparsing saved evidence only. Original execution state, attempt usage are unchanged; this output was not adopted or written back to the ledger."});
     let bytes =
         serde_json::to_vec_pretty(&artifact).map_err(|_| "Cannot encode reparse artifact")?;
     if bytes.len() as u64 > MAX_REPORT_BYTES {

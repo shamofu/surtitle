@@ -4,27 +4,36 @@ pub(super) fn load_draft(
     state: &AppState,
     binding: &TranscriptJob,
 ) -> Result<(AudioPreparationReceipt, TranscriptDraft, String)> {
+    load_draft_with_source(state, binding, true)
+}
+
+pub(super) fn load_draft_with_source(
+    state: &AppState,
+    binding: &TranscriptJob,
+    use_selected: bool,
+) -> Result<(AudioPreparationReceipt, TranscriptDraft, String)> {
     let receipt = receipt_for_job(state, binding)?;
     let mut responses = Vec::new();
     let mut reparsed = Vec::new();
     for ordinal in 0..receipt.chunks.len() {
-        let output = match state.ai.response(&binding.job_id, ordinal as u32)? {
-            Some(original) => Some(original),
-            None => {
-                let output = state
-                    .ai
-                    .selected_transcript_reparse(&binding.job_id, ordinal as u32)?;
-                if output.is_some() {
-                    reparsed.push(ordinal as u32);
-                }
-                output
+        let ordinal = ordinal as u32;
+        let original = state.ai.response(&binding.job_id, ordinal)?;
+        let selected = if use_selected {
+            state
+                .ai
+                .selected_transcript_reparse(&binding.job_id, ordinal)?
+        } else {
+            None
+        };
+        let output = match selected {
+            Some(output) => {
+                reparsed.push(ordinal);
+                Some(output)
             }
+            None => original,
         };
         if let Some(output) = output {
-            responses.push(ChunkResponse {
-                ordinal: ordinal as u32,
-                output,
-            });
+            responses.push(ChunkResponse { ordinal, output });
         }
     }
     let base = build_transcript_draft(&receipt, &responses)?;
@@ -46,6 +55,28 @@ pub(super) fn load_draft(
     Ok((receipt, draft, base_digest))
 }
 
+/// A paused, partially published job may refine a previously successful block
+/// without adopting or marking its remaining requests complete.
+fn partial_refinement(
+    state: &AppState,
+    binding: &TranscriptJob,
+    draft: &TranscriptDraft,
+) -> Result<bool> {
+    if !binding.progressive || draft.pending_ranges.is_empty() {
+        return Ok(false);
+    }
+    for chunk in draft
+        .chunks
+        .iter()
+        .filter(|chunk| chunk.source == surtitle_ai::TranscriptRangeSource::LocalReparse)
+    {
+        if state.ai.response(&binding.job_id, chunk.ordinal)?.is_some() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 pub(super) fn view(state: &AppState, job_id: &str) -> Result<TranscriptReview> {
     let binding = load_binding(state, job_id)?;
     let (receipt, draft, _) = load_draft(state, &binding)?;
@@ -55,7 +86,14 @@ pub(super) fn view(state: &AppState, job_id: &str) -> Result<TranscriptReview> {
         || lock(&state.db)?
             .transcript_adopted(job_id, &binding.job_digest)?
             .is_some();
-    let checked = if applied {
+    let refining = (applied || partial_refinement(state, &binding, &draft)?)
+        && !binding.publication_detached
+        && draft
+            .chunks
+            .iter()
+            .any(|chunk| chunk.source == surtitle_ai::TranscriptRangeSource::LocalReparse)
+        && lock(&state.db)?.can_refine_transcript(job_id, &binding.job_digest, &draft.digest)?;
+    let checked = if applied || refining {
         Ok(())
     } else if binding.repair_parent.is_some() {
         Err(anyhow::anyhow!(
@@ -65,7 +103,7 @@ pub(super) fn view(state: &AppState, job_id: &str) -> Result<TranscriptReview> {
         (|| {
             manual_editing_allowed(state, &binding)?;
             validate_transcript_adoption(&draft, &draft.digest)?;
-            verify_source(state, &receipt, true)?;
+            verify_source(state, &receipt, false)?;
             Ok(())
         })()
     };
@@ -81,12 +119,16 @@ pub(super) fn view(state: &AppState, job_id: &str) -> Result<TranscriptReview> {
             draft: alternative,
         });
     }
+    let skipped_refinement_ranges =
+        lock(&state.db)?.unchanged_refinement_ranges(job_id, &draft.digest)?;
     Ok(TranscriptReview {
         job_id: job_id.into(),
         media_id: draft.media_id.clone(),
+        skipped_refinement_ranges,
         draft,
         applied,
-        can_apply: !applied && checked.is_ok(),
+        refinement: refining,
+        can_apply: (!applied || refining) && checked.is_ok(),
         blocked_reason: checked.err().map(|e| e.to_string()),
         repair_alternatives,
         results: state.ai.transcript_result_reviews(job_id)?,
@@ -106,67 +148,11 @@ pub async fn get_transcript_review(
         .clone()
         .spawn_blocking(move || {
             let _review = lock(&state.ai_session.transcript_review)?;
-            recover_saved_text(&state, &job_id)?;
             view(&state, &job_id)
         })
         .await
         .map_err(|_| "transcript review was interrupted".to_string())?
         .map_err(err)
-}
-
-/// Opening saved results can recover text locally, without changing original charges.
-fn recover_saved_text(state: &AppState, job_id: &str) -> Result<()> {
-    let binding = load_binding(state, job_id)?;
-    if state.ai.quote(job_id)?.state == "approved" {
-        return Ok(());
-    }
-    if state
-        .ai
-        .transcript_application_recorded(job_id, &binding.job_digest)?
-        || lock(&state.db)?
-            .transcript_adopted(job_id, &binding.job_digest)?
-            .is_some()
-    {
-        return Ok(());
-    }
-    for result in state.ai.transcript_result_reviews(job_id)? {
-        if result.state != TranscriptResultState::Invalid
-            || state
-                .ai
-                .selected_transcript_reparse(job_id, result.ordinal)?
-                .is_some()
-        {
-            continue;
-        }
-        let Some(hash) = result.evidence_sha256 else {
-            continue;
-        };
-        let detail = state.ai.transcript_result_detail(job_id, result.ordinal)?;
-        if detail.attempt_state.as_deref() != Some("settled")
-            || !detail
-                .evidence
-                .as_ref()
-                .is_some_and(|evidence| evidence.complete)
-        {
-            continue;
-        }
-        let candidate = state
-            .ai
-            .reparse_transcript_evidence(job_id, result.ordinal, &hash)?;
-        if matches!(
-            candidate.state,
-            TranscriptResultState::Received | TranscriptResultState::Empty
-        ) {
-            match state
-                .ai
-                .select_transcript_reparse(job_id, result.ordinal, &candidate.id)
-            {
-                Ok(()) | Err(AiError::InFlight) => {}
-                Err(error) => return Err(error.into()),
-            }
-        }
-    }
-    Ok(())
 }
 
 pub async fn get_transcript_result_detail(
@@ -183,7 +169,7 @@ pub async fn get_transcript_result_detail(
             load_binding(&state, &job_id)?;
             state
                 .ai
-                .transcript_result_detail(&job_id, ordinal)
+                .transcript_comparison(&job_id, ordinal)
                 .map_err(anyhow::Error::from)
         })
         .await
@@ -233,15 +219,15 @@ pub async fn select_transcript_reparse(
                 draft.digest == draft_digest,
                 "The transcript review changed; reload it before selecting a candidate"
             );
+            let quote = state.ai.quote(&job_id)?;
             ensure!(
-                lock(&state.db)?
-                    .transcript_adopted(&job_id, &binding.job_digest)?
-                    .is_none(),
-                "Adopted transcript decisions cannot be replaced"
+                quote.state != "approved" && quote.request_counts.in_flight == 0,
+                "Pause execution and resolve unknown requests before selecting a local parse"
             );
             ensure!(
-                state.ai.response(&job_id, ordinal)?.is_none(),
-                "The original valid result is already available"
+                !draft.chunks.iter().any(|c| c.ordinal == ordinal
+                    && c.source == surtitle_ai::TranscriptRangeSource::Manual),
+                "This block uses an authored revision. Compare the candidate in the saved result."
             );
             state
                 .ai
@@ -340,14 +326,62 @@ pub(super) fn apply_review(
         "repair results are alternatives; resolve the parent boundary explicitly"
     );
     let adopted = lock(&state.db)?.transcript_adopted(job_id, &binding.job_digest)?;
-    if let Some(applied_digest) = adopted {
-        ensure!(
-            applied_digest == expected_digest,
-            "this job was adopted with a different reviewed draft"
-        );
+    let (receipt, draft, _) = load_draft(state, &binding)?;
+    ensure!(
+        draft.digest == expected_digest,
+        "Transcript comparison changed. Reload the saved result."
+    );
+    if adopted.is_some()
+        || state
+            .ai
+            .transcript_application_recorded(job_id, &binding.job_digest)?
+        || partial_refinement(state, &binding, &draft)?
+    {
+        let ranges: Vec<_> = draft
+            .chunks
+            .iter()
+            .filter(|c| c.source == surtitle_ai::TranscriptRangeSource::LocalReparse)
+            .map(|c| surtitle_core::store::TranscriptPublicationRange {
+                start_ms: c.request_start_ms,
+                end_ms: c.request_end_ms,
+            })
+            .collect();
+        if !ranges.is_empty() {
+            ensure!(!binding.publication_detached, "This source was replaced");
+            let quote = state.ai.quote(job_id)?;
+            ensure!(
+                quote.state != "approved" && quote.request_counts.in_flight == 0,
+                "Pause the job before applying a reparse"
+            );
+            let identity = verify_publication_audio(state, &receipt, true)?;
+            let (_, original, _) = load_draft_with_source(state, &binding, false)?;
+            let mut db = lock(&state.db)?;
+            let media = db.media(&draft.media_id)?;
+            ensure!(
+                media.path == identity.path
+                    && media.learning_language == identity.language
+                    && media.audio_stream_index == receipt.audio_stream_index,
+                AiError::PreparationChanged
+            );
+            db.refine_transcript(
+                job_id,
+                &binding.job_digest,
+                &draft.digest,
+                &draft.media_id,
+                &ranges,
+                &automatic::generated_segments(job_id, &original),
+                &automatic::generated_segments(job_id, &draft),
+            )?;
+            drop(db);
+            crate::application::playback::refresh_current_subtitles(state, &draft.media_id)?;
+        } else if let Some(previous) = adopted {
+            ensure!(
+                previous == expected_digest,
+                "This job was adopted with a different draft"
+            );
+        }
         return view(state, job_id);
     }
-    let (receipt, draft, _) = load_draft(state, &binding)?;
     manual_editing_allowed(state, &binding)?;
     validate_transcript_adoption(&draft, expected_digest)?;
     let source_identity = verify_source_identity(state, &receipt, true)?;

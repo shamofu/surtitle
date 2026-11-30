@@ -149,59 +149,6 @@ impl SettingsView {
             Err(error) => self.error = Some(error),
         }
     }
-    fn model_request_key(&self, provider: &str, purpose: &str, cx: &Context<Self>) -> String {
-        let fields = self.fields(cx);
-        format!(
-            "{}:{}:{}",
-            self.catalogue_key(cx),
-            serde_json::to_string(&forms::model(&fields, provider, purpose)).unwrap_or_default(),
-            serde_json::to_string(&forms::model_values(&fields, provider, purpose))
-                .unwrap_or_default()
-        )
-    }
-    fn public_price(&mut self, purpose: &str, cx: &mut Context<Self>) {
-        let name = format!("price:{purpose}");
-        if self.frozen(cx) || self.pending.contains(&name) {
-            return;
-        }
-        let fields = self.fields(cx);
-        let model = forms::model(&fields, "vertex", purpose);
-        if model.model_id.trim().is_empty() {
-            return;
-        }
-        let requested = self.model_request_key("vertex", purpose, cx);
-        let purpose = purpose.to_owned();
-        let backend = self.session.read(cx).backend.clone();
-        let state = backend.state.clone();
-        let location = fields.get("vertexLocation").cloned();
-        self.pending.insert(name.clone());
-        session::run(
-            &backend,
-            cx,
-            async move {
-                commands::models::lookup_vertex_price(
-                    &state,
-                    model.model_id.trim().into(),
-                    location,
-                )
-                .await
-            },
-            move |this, result, cx| {
-                this.pending.remove(&name);
-                if this.model_request_key("vertex", &purpose, cx) != requested {
-                    return;
-                }
-                let message=match result {
-                Ok(result)=>if let Some(price)=result.price {
-                    match forms::price_patch(&this.fields(cx),"vertex",&purpose,price){Ok(patch)=>this.change(patch,cx),Err(error)=>this.error=Some(error)}
-                    this.t("公式SKUの最大単価を設定しました。","Applied the maximum public SKU rates.",cx)
-                } else {this.t("適用単価を特定できませんでした。手動で設定するか料金未設定で利用できます。","Applicable rates could not be identified. Enter rates manually or use unknown pricing.",cx)},
-                Err(error)=>format!("{} {error}",this.t("公式料金を取得できませんでした。Cloud Billing APIの設定を確認してください。","Could not retrieve public prices. Check your Cloud Billing API configuration.",cx)),
-            };
-                this.model_notices.insert(purpose, message);
-            },
-        );
-    }
     fn model_choices(
         &self,
         provider: &str,
@@ -211,7 +158,7 @@ impl SettingsView {
         choices: Vec<(&'static str, String)>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let disabled = self.frozen(cx) || self.pending.contains(&format!("price:{purpose}"));
+        let disabled = self.frozen(cx);
         let selected_index = choices.iter().position(|(value, _)| *value == current);
         let values: Vec<&'static str> = choices.iter().map(|(value, _)| *value).collect();
         let options: Vec<SegmentedOption> = choices
@@ -255,7 +202,7 @@ impl SettingsView {
         let (provider, purpose) = model;
         let values = forms::model_values(&self.fields(cx), provider, purpose);
         let raw = values.get(key).cloned().unwrap_or_default();
-        let disabled = self.frozen(cx) || self.pending.contains(&format!("price:{purpose}"));
+        let disabled = self.frozen(cx);
         let error = match key {
             "maxOutputTokens" if forms::valid_tokens(&raw, 1, 1_048_576).is_none() => Some(self.t(
                 "1〜1,048,576の整数を入力してください。",
@@ -267,13 +214,6 @@ impl SettingsView {
                 "Enter a whole number from 0 to 65,536.",
                 cx,
             )),
-            "input" | "output" | "audio" if !raw.is_empty() && forms::rate(&raw).is_none() => {
-                Some(self.t(
-                    "0〜1,000,000 USD、小数点以下6桁以内で入力してください。",
-                    "Enter 0–1,000,000 USD with up to six decimal places.",
-                    cx,
-                ))
-            }
             _ => None,
         };
         column()
@@ -306,7 +246,7 @@ impl SettingsView {
         let credential_busy = self.pending.contains("credential");
         let snapshot = self.session.read(cx).snapshot.clone();
         let mut panel=column().gap_5().child(self.segmented_choices("activeProvider",self.t("新しい依頼に使うAIサービス","AI provider for new requests",cx),vec![("vertex","Vertex AI".into()),("openai","OpenAI".into())],cx))
-            .child(muted(self.t("設定と予算はサービスごとに保持します。実行中の依頼は元のサービスで続けます。","Each provider keeps its settings and budget. Existing jobs continue with their original provider.",cx)));
+            .child(muted(self.t("設定はサービスごとに保存します。実行中の依頼は元のサービスで続けます。","Each service keeps its own settings. Existing jobs continue with their original provider.",cx)));
         if provider == "openai" {
             let configured = snapshot
                 .as_ref()
@@ -400,6 +340,7 @@ impl SettingsView {
                     ))
                     .child(
                         button("vertex-credential-import")
+                            .accessibility_id("vertex-credential-import")
                             .self_start()
                             .label(self.t(
                                 "サービスアカウントJSONを読み込む",
@@ -495,6 +436,7 @@ impl SettingsView {
             })
             .child(
                 button("model-discovery")
+                    .accessibility_id("model-discovery")
                     .self_start()
                     .label(self.t("サービスからモデル候補を取得", "Fetch model candidates", cx))
                     .disabled(frozen || self.pending.contains("models"))
@@ -530,6 +472,7 @@ impl SettingsView {
                     .child(muted(self.t("モデル候補", "Model candidates", cx)))
                     .child(
                         compact_button("model-discovery-dismiss")
+                            .accessibility_id("model-discovery-dismiss")
                             .ghost()
                             .label(self.t("候補を閉じる", "Dismiss candidates", cx))
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -597,9 +540,50 @@ impl SettingsView {
         }
         if !audio {
             let p = provider.to_owned();
-            model_section=model_section.child(self.model_input((provider,purpose),"maxOutputTokens",self.t("1要求の出力トークン上限","Maximum output tokens per request",cx),Some(self.t("小さすぎると回答が途中で切れます。大きい値は最大費用の見積もりを増やします。","A small limit can truncate an answer. A large limit increases the maximum cost estimate.",cx)),window,cx))
-                .child(button("model-standard-tokens").self_start().label(format!("{} ({})",self.t("標準に戻す","Use standard limit",cx),forms::recommended_tokens(purpose))).disabled(frozen)
-                    .on_click(cx.listener(move|this,_,_,cx|this.model_change(&p,purpose,"standardTokens","",cx))));
+            let standard_limit = forms::recommended_tokens(
+                provider,
+                purpose,
+                &model.model_id,
+                &model.transcription_mode,
+            );
+            model_section = model_section.child(
+                button("model-standard-tokens")
+                    .self_start()
+                    .label(format!(
+                        "{} ({standard_limit})",
+                        self.t("モデル推奨値を使用", "Use model recommendation", cx)
+                    ))
+                    .selected(model.recommended_output_tokens)
+                    .disabled(frozen)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.model_change(&p, purpose, "standardTokens", "", cx)
+                    })),
+            );
+            if model.recommended_output_tokens {
+                let p = provider.to_owned();
+                model_section = model_section.child(
+                    button("model-custom-tokens")
+                        .self_start()
+                        .label(self.t("数値を指定", "Set custom limit", cx))
+                        .disabled(frozen)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.model_change(&p, purpose, "customTokens", "", cx)
+                        })),
+                );
+            } else {
+                model_section = model_section.child(self.model_input(
+                    (provider, purpose),
+                    "maxOutputTokens",
+                    self.t(
+                        "1要求の出力トークン上限",
+                        "Maximum output tokens per request",
+                        cx,
+                    ),
+                    None,
+                    window,
+                    cx,
+                ));
+            }
         }
         if provider == "vertex" {
             let is_gemini_4 = model
@@ -664,83 +648,33 @@ impl SettingsView {
             }
             model_section=model_section.child(muted(self.t("未対応の設定はAPIエラーになります。設定を変えて自動再送することはありません。","Unsupported settings produce an API error; settings are not changed and retried automatically.",cx)));
         }
-        model_section = model_section.child(
-            div()
-                .text_size(px(17.))
-                .child(self.t("料金", "Pricing", cx)),
+        let seconds = fields
+            .get("aiPacingIntervalMs")
+            .and_then(|raw| raw.parse::<u32>().ok())
+            .unwrap_or(surtitle_core::DEFAULT_AI_PACING_INTERVAL_MS)
+            / 1000;
+        if self.pacing_slider.read(cx).value().end() != seconds as f32 {
+            self.pacing_slider.update(cx, |slider, cx| {
+                slider.set_value(seconds as f32, window, cx)
+            });
+        }
+        let label = self.t(
+            "同じモデルへの送信の最小間隔",
+            "Minimum interval between sends to the same model",
+            cx,
         );
-        if audio {
-            model_section = model_section.child(self.model_input(
-                (provider, purpose),
-                "audio",
-                self.t("音声 USD / 分", "Audio USD / minute", cx),
-                None,
-                window,
-                cx,
-            ));
-        } else {
-            model_section = model_section
-                .child(self.model_input(
-                    (provider, purpose),
-                    "input",
-                    self.t("入力 USD / 100万トークン", "Input USD / million tokens", cx),
-                    None,
-                    window,
-                    cx,
-                ))
-                .child(self.model_input(
-                    (provider, purpose),
-                    "output",
-                    self.t(
-                        "出力 USD / 100万トークン",
-                        "Output USD / million tokens",
-                        cx,
-                    ),
-                    None,
-                    window,
-                    cx,
-                ));
-        }
-        let p = provider.to_owned();
-        let mut prices = row().flex_wrap();
-        if provider == "vertex" {
-            prices = prices.child(
-                button("public-model-pricing")
-                    .label(self.t("公式料金を取得", "Retrieve public prices", cx))
-                    .disabled(
-                        frozen
-                            || model.model_id.trim().is_empty()
-                            || self.pending.contains(&format!("price:{purpose}")),
-                    )
-                    .on_click(cx.listener(move |this, _, _, cx| this.public_price(purpose, cx))),
-            );
-        }
-        prices = prices.child(
-            button("clear-model-pricing")
-                .label(self.t("料金未設定に戻す", "Clear pricing", cx))
-                .disabled(frozen || model.price.is_none())
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.model_change(&p, purpose, "clearPrice", "", cx)
-                })),
-        );
-        model_section=model_section.child(prices).child(muted(if let Some(price)=&model.price{
-            let source = if price.source == "user" {
-                self.t("ユーザー指定", "User-defined", cx)
-            } else {
-                self.t("公式プリセット", "Official preset", cx)
-            };
-            if audio {format!("{source}: ${:.6} / min",price.audio_microusd_per_minute.unwrap_or(0) as f64/1_000_000.)}
-            else {format!("{source}: ${:.6} / ${:.6} (1M tokens)",price.input_microusd_per_million as f64/1_000_000.,price.output_microusd_per_million as f64/1_000_000.)}
-        }else{self.t("料金未設定です。送信範囲を承認して利用できますが、金額上限は算定できません。","Pricing is unset. You can approve a request scope, but a dollar limit cannot be calculated.",cx)}));
-        if provider == "openai" {
-            model_section=model_section.child(muted(self.t("OpenAI APIから料金は取得できません。公式料金を確認して入力してください。","The OpenAI API does not provide pricing. Check official prices and enter rates manually.",cx)));
-        }
-        if let Some(notice) = self.model_notices.get(purpose) {
-            model_section = model_section.child(muted(notice.clone()));
-        }
+        let value_label = format!("{seconds} {}", self.t("秒", "s", cx));
+        let pacing_section = section(label.clone(), cx)
+            .child(row().gap_3().items_center()
+                .child(crate::ui::keyboard::Slider::new(&self.pacing_slider)
+                    .disabled(frozen).accessibility_label(label).accessibility_value(value_label.clone()).w(px(230.)))
+                .child(state_label(value_label, &["60 秒", "60 s"]).font_features(tabular_numbers())))
+            .child(muted(self.t(
+                "前回の送信からこの間隔が空いていれば、すぐに送信します。混雑時は待機が延びます。",
+                "Requests send immediately when the interval has elapsed. Congestion can extend the wait.",cx)));
         panel
             .child(model_section)
-            .child(self.budget_panel(window, cx))
+            .child(pacing_section)
             .child(
                 button("settings-paused-jobs")
                     .self_start()

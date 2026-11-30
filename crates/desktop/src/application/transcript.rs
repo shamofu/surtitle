@@ -61,6 +61,8 @@ pub struct TranscriptReview {
     pub(crate) media_id: String,
     pub(crate) draft: TranscriptDraft,
     pub(crate) applied: bool,
+    pub(crate) refinement: bool,
+    pub(crate) skipped_refinement_ranges: u32,
     pub(crate) can_apply: bool,
     pub(crate) blocked_reason: Option<String>,
     pub(crate) repair_alternatives: Vec<RepairAlternative>,
@@ -76,6 +78,7 @@ pub struct RepairAlternative {
     pub(crate) draft: TranscriptDraft,
 }
 
+pub(crate) mod deletion;
 pub(crate) mod storage;
 use storage::*;
 pub(crate) mod policy;

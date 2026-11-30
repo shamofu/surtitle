@@ -7,12 +7,33 @@ use surtitle_ai::*;
 #[serde(rename_all = "camelCase")]
 pub struct AppSnapshot {
     pub(crate) media: Vec<surtitle_core::Media>,
+    pub(crate) candidates: Vec<surtitle_core::EditorDraftView>,
+    pub(crate) recently_watched: Vec<String>,
     pub(crate) cards: Vec<surtitle_core::StudyCard>,
     pub(crate) tools: Vec<crate::application::tool_runtime::ToolStatus>,
     pub(crate) settings: surtitle_core::AppSettings,
     pub(crate) jobs: Vec<JobSummary>,
-    pub(crate) budgets: std::collections::BTreeMap<surtitle_core::AiProvider, BudgetSummary>,
+    pub(crate) prepared_requests: Vec<PreparedRequest>,
+    pub(crate) usage: std::collections::BTreeMap<surtitle_core::AiProvider, ProviderUsageSummary>,
 }
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PreparedRequest {
+    pub media_id: String,
+    pub id: String,
+    pub title: String,
+    pub model: String,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum JobResultState {
+    None,
+    Ready,
+    Received,
+    Applied,
+    AppliedWithWarnings,
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct JobSummary {
@@ -22,6 +43,7 @@ pub struct JobSummary {
     pub(crate) kind: String,
     pub(crate) status: String,
     pub(crate) progress: f64,
+    pub(crate) usage: UsageTotals,
     pub(crate) request_counts: RequestCounts,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) execution_outcome: Option<String>,
@@ -31,7 +53,7 @@ pub struct JobSummary {
     pub(crate) transcript_review: bool,
     pub(crate) has_transcript_result: bool,
     pub(crate) needs_attention: bool,
-    pub(crate) result_state: String,
+    pub(crate) result_state: JobResultState,
     pub(crate) issue: Option<surtitle_ai::JobIssue>,
     pub(crate) automatic_transcript: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -50,13 +72,9 @@ pub(crate) struct TranscriptionRangeSummary {
 }
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct BudgetSummary {
-    pub(crate) spent_usd: f64,
-    pub(crate) reserved_usd: f64,
-    pub(crate) limit_usd: f64,
+pub struct ProviderUsageSummary {
+    pub(crate) totals: UsageTotals,
     pub(crate) unknown_attempts: Vec<UnknownAttemptSummary>,
-    pub(crate) unpriced_attempts: u64,
-    pub(crate) monetary_totals_complete: bool,
 }
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -64,7 +82,6 @@ pub struct UnknownAttemptSummary {
     pub(crate) id: String,
     pub(crate) job_id: String,
     pub(crate) ordinal: u32,
-    pub(crate) held_usd: Option<f64>,
     pub(crate) created_at: String,
     #[serde(default)]
     pub(crate) job_title: String,
@@ -81,6 +98,8 @@ pub struct QuoteRequest {
     pub(crate) provider: Option<surtitle_core::AiProvider>,
     #[serde(default)]
     pub(crate) ai_configuration_generation: Option<u64>,
+    #[serde(default)]
+    pub(crate) source_cue_ids: Vec<String>,
     pub(crate) media_id: String,
     pub(crate) kind: String,
     pub(crate) start_ms: u64,
@@ -93,6 +112,8 @@ pub struct QuoteRequest {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AiQuote {
+    pub(crate) approved_scope: Option<ApprovedQuoteScope>,
+    pub(crate) translation_target: Option<String>,
     pub(crate) ai_configuration_generation: u64,
     pub(crate) provider: surtitle_core::AiProvider,
     pub(crate) id: String,
@@ -101,9 +122,6 @@ pub struct AiQuote {
     pub(crate) start_ms: u64,
     pub(crate) end_ms: u64,
     pub(crate) model: String,
-    pub(crate) estimated_usd: Option<f64>,
-    pub(crate) maximum_usd: Option<f64>,
-    pub(crate) input_tokens: u64,
     pub(crate) max_output_tokens: u32,
     pub(crate) expires_at: String,
     pub(crate) warnings: Vec<String>,
@@ -120,14 +138,25 @@ pub struct AiQuote {
     pub(crate) maximum_request_count: usize,
     pub(crate) maximum_send_duration_ms: u64,
     pub(crate) maximum_total_output_tokens: u64,
-    pub(crate) pricing_source: Option<String>,
-    pub(crate) unpriced: bool,
     pub(crate) location: String,
     pub(crate) apply_policy: TranscriptApplyPolicy,
     #[serde(default)]
     pub(crate) target_cue_count: usize,
     #[serde(default)]
     pub(crate) skipped_unusable_cues: usize,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ApprovedQuoteScope {
+    pub(crate) approval_recorded: bool,
+    pub(crate) plan_target_cue_count: usize,
+    pub(crate) plan_request_count: usize,
+    pub(crate) target_cue_count: usize,
+    pub(crate) request_count: usize,
+    pub(crate) send_duration_ms: u64,
+    pub(crate) total_output_tokens: u64,
+    pub(crate) max_retries: u32,
 }
 
 #[derive(Serialize)]
@@ -195,7 +224,7 @@ use quotes::*;
 pub(crate) mod jobs;
 pub(crate) mod results;
 use results::*;
-#[cfg(feature = "e2e-test")]
+#[cfg(any(test, feature = "e2e-test"))]
 pub(crate) mod fixtures;
 pub(crate) mod preparation;
 

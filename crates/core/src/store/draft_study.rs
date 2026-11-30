@@ -125,6 +125,7 @@ fn confirmed_source(
         "Card audio must be at most 180 seconds"
     );
     let cue = SubtitleSegment {
+        reading: None,
         timing_precision: if selection.timing == "source_block" {
             "source_block"
         } else {

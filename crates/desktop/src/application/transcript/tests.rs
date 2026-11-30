@@ -44,7 +44,6 @@ fn whole_openai_receipt(state: &AppState) -> AudioPreparationReceipt {
                 true,
             );
             model.model_id = "gpt-transcribe".into();
-            model.price.as_mut().unwrap().audio_microusd_per_minute = Some(6000);
             p.settings
                 .openai
                 .ai_models
@@ -53,7 +52,7 @@ fn whole_openai_receipt(state: &AppState) -> AudioPreparationReceipt {
         })
         .unwrap();
     receipt.id = uuid::Uuid::new_v4().to_string();
-    receipt.directory = state.root.join("prepared").join(&receipt.id);
+    receipt.directory = state.root.join("data-v1/prepared").join(&receipt.id);
     fs::create_dir(&receipt.directory).unwrap();
     receipt.directory = receipt.directory.canonicalize().unwrap();
     let path = receipt.directory.join("whole.flac");
@@ -218,6 +217,53 @@ fn whole_vertex_preparation_over_four_minutes_lists_quotes_and_reloads_with_froz
     assert_eq!(fs::read(path).unwrap(), original);
 }
 
+#[tokio::test]
+async fn compatible_audio_can_be_requoted_only_under_the_current_generation() {
+    let (_directory, state) = fixture();
+    let receipt = whole_vertex_receipt(&state, "transcribe", 450_000);
+    let receipt_file = receipt.directory.join("receipt.json");
+    let original = fs::read(&receipt_file).unwrap();
+    let first = create_audio_quote(&state, &receipt.id).unwrap();
+    state
+        .preferences
+        .update(|p| {
+            p.settings.ai_configuration_generation += 1;
+            let model = p.settings.ai_models.get_mut("transcription").unwrap();
+            model.recommended_output_tokens = false;
+            model.max_output_tokens = 12_345;
+            Ok(())
+        })
+        .unwrap();
+    let requote = |generation| {
+        create_transcription_quote(
+            state.clone(),
+            receipt.id.clone(),
+            None,
+            Some(surtitle_core::AiProvider::Vertex),
+            Some(generation),
+        )
+    };
+    assert!(requote(first.ai_configuration_generation).await.is_err());
+    let fresh = requote(first.ai_configuration_generation + 1)
+        .await
+        .unwrap();
+    assert_ne!(first.digest, fresh.digest);
+    assert_eq!(fresh.max_output_tokens, 12_345);
+    assert_eq!(
+        fresh.ai_configuration_generation,
+        first.ai_configuration_generation + 1
+    );
+    assert_eq!(
+        load_binding(&state, &fresh.id).unwrap().preparation_id,
+        receipt.id
+    );
+    assert_eq!(
+        state.ai.prepared_job(&first.id).unwrap().digest().unwrap(),
+        first.digest
+    );
+    assert_eq!(fs::read(&receipt_file).unwrap(), original);
+}
+
 #[test]
 fn whole_vertex_audio_understanding_requires_repreparation_for_transcribe_mode() {
     let (_directory, state) = fixture();
@@ -331,6 +377,7 @@ fn whole_openai_preparation_lists_quotes_and_keeps_original_provider_after_switc
     assert_eq!(summary["compatible"], true);
     let quote = serde_json::to_value(create_audio_quote(&state, &receipt.id).unwrap()).unwrap();
     assert_eq!(quote["provider"], "openai");
+    assert!(quote.get("maximumUsd").is_none());
     assert_eq!(quote["requestCount"], 1);
     assert_eq!(quote["sendDurationMs"], 450_000);
     let job_id = quote["id"].as_str().unwrap();
@@ -339,10 +386,7 @@ fn whole_openai_preparation_lists_quotes_and_keeps_original_provider_after_switc
         plan.execution.response_mode,
         ResponseMode::AudioTranscriptions
     );
-    assert_eq!(
-        plan.estimates().unwrap()[0].estimated_max_microusd,
-        Some(45_000)
-    );
+    assert_eq!(plan.requests.len(), 1);
     let frozen = serde_json::to_value(&plan).unwrap();
     state
         .preferences
@@ -407,18 +451,21 @@ fn whole_openai_preparation_still_checks_media_bounds_and_both_file_identities()
 }
 
 #[test]
-fn stale_boundary_repair_receipts_do_not_prevent_a_fresh_preparation() {
+fn compatible_repair_audio_can_be_reused_after_a_configuration_change() {
     let (_directory, state) = fixture();
     let receipt = load_receipt(&state, REPAIR).unwrap();
     let parent = repair_parent(&receipt).unwrap().unwrap();
+    let old_job = state.ai.prepared_job(&job(&state, REPAIR)).unwrap();
     state
         .preferences
         .update(|p| {
+            p.credential_id = Some(old_job.credential_id.clone());
+            p.settings.vertex_project = old_job.project_id.clone();
             p.settings.ai_configuration_generation += 1;
             Ok(())
         })
         .unwrap();
-    assert!(reusable_repair_quote(&state, &parent).unwrap().is_none());
+    assert!(reusable_repair_quote(&state, &parent).unwrap().is_some());
     assert!(state.ai.prepared_job(&job(&state, REPAIR)).is_ok());
 }
 
@@ -495,8 +542,8 @@ fn startup_preserves_orphan_transcript_metadata_without_recovering_it() {
         progressive: true,
         publication_detached: false,
     };
-    let bindings = directory.path().join("transcript-jobs");
-    fs::create_dir(&bindings).unwrap();
+    let bindings = directory.path().join("data-v1/transcript-jobs");
+    fs::create_dir_all(&bindings).unwrap();
     let path = bindings.join(format!("{}.json", binding.job_id));
     let original = serde_json::to_vec(&binding).unwrap();
     fs::write(&path, &original).unwrap();
@@ -537,7 +584,8 @@ fn transcript_bindings_keep_ledger_jobs_and_report_ledger_query_failures() {
     assert_eq!(actual, expected);
     assert_eq!(fs::read(path).unwrap(), original);
 
-    let charges = rusqlite::Connection::open(directory.path().join("charges.sqlite")).unwrap();
+    let charges =
+        rusqlite::Connection::open(directory.path().join("data-v1/ai-usage.sqlite")).unwrap();
     charges
         .execute("ALTER TABLE ai_jobs RENAME TO unavailable_jobs", [])
         .unwrap();
@@ -625,7 +673,8 @@ fn legacy_policy_stays_manual_and_auto_policy_is_frozen_in_the_digest() {
 fn completed_auto_transcript_recovers_once_with_portable_conflicts_and_preserves_later_edits() {
     let (directory, state) = fixture();
     let quote = automatic_job(&state);
-    let connection = rusqlite::Connection::open(directory.path().join("charges.sqlite")).unwrap();
+    let connection =
+        rusqlite::Connection::open(directory.path().join("data-v1/ai-usage.sqlite")).unwrap();
     let before = charge_snapshot(&connection);
     drop(state);
     let state = Services::open(directory.path().to_path_buf()).unwrap();
@@ -757,7 +806,8 @@ fn restoring_pre_application_learning_data_does_not_reactivate_completed_auto_jo
 fn complete_silence_is_applied_without_fabricating_subtitles_or_review_gates() {
     let (directory, state) = fixture();
     let quote = automatic_job(&state);
-    let connection = rusqlite::Connection::open(directory.path().join("charges.sqlite")).unwrap();
+    let connection =
+        rusqlite::Connection::open(directory.path().join("data-v1/ai-usage.sqlite")).unwrap();
     connection
         .execute(
             "UPDATE ai_requests SET response_json=? WHERE job_id=?",
@@ -824,6 +874,7 @@ fn authored_range() -> ManualTranscriptContent {
     ManualTranscriptContent::Subtitles {
         segments: vec![
             ReviewText {
+                reading: None,
                 timing_precision: "cue".into(),
                 word_anchors: vec![],
                 start_ms: 3500,
@@ -831,6 +882,7 @@ fn authored_range() -> ManualTranscriptContent {
                 text: "No, no.".into(),
             },
             ReviewText {
+                reading: None,
                 timing_precision: "cue".into(),
                 word_anchors: vec![],
                 start_ms: 7500,
@@ -842,7 +894,7 @@ fn authored_range() -> ManualTranscriptContent {
 }
 fn charge_snapshot(conn: &rusqlite::Connection) -> Vec<String> {
     [
-            "SELECT json_group_array(json_array(id,job_id,ordinal,state,reserve_microusd,charged_microusd,created_at_ms,dispatched_at_ms,settled_at_ms,usage_json,model_version)) FROM (SELECT * FROM ai_attempts ORDER BY id)",
+            "SELECT json_group_array(json_array(id,job_id,ordinal,state,created_at_ms,dispatched_at_ms,settled_at_ms,usage_json,model_version)) FROM (SELECT * FROM ai_attempts ORDER BY id)",
             "SELECT json_group_array(json_array(job_id,ordinal,state,response_json,error_code)) FROM (SELECT * FROM ai_requests ORDER BY job_id,ordinal)",
             "SELECT json_group_array(json_array(id,digest,state,approved_at_ms,approval_json)) FROM (SELECT * FROM ai_jobs ORDER BY id)",
             "SELECT json_group_array(json_array(attempt_id,evidence_json,evidence_sha256)) FROM (SELECT * FROM ai_transcript_evidence ORDER BY attempt_id)",
@@ -855,7 +907,8 @@ fn manual_missing_range_is_versioned_reversible_persistent_and_locally_adoptable
     let initial = view(&state, &pending).unwrap();
     assert_eq!(initial.range_edits.len(), 2);
     assert_eq!(initial.range_edits[1].version, 0);
-    let charges = rusqlite::Connection::open(directory.path().join("charges.sqlite")).unwrap();
+    let charges =
+        rusqlite::Connection::open(directory.path().join("data-v1/ai-usage.sqlite")).unwrap();
     let snapshot = charge_snapshot(&charges);
     let saved = save_manual_range(
         &state,
@@ -957,9 +1010,10 @@ fn manual_missing_range_is_versioned_reversible_persistent_and_locally_adoptable
 fn invalid_unknown_range_can_be_edited_and_adopted_without_settling_or_refunding() {
     let (directory, state) = fixture();
     let pending = job(&state, PENDING);
-    let charges = rusqlite::Connection::open(directory.path().join("charges.sqlite")).unwrap();
+    let charges =
+        rusqlite::Connection::open(directory.path().join("data-v1/ai-usage.sqlite")).unwrap();
     let attempt = uuid::Uuid::new_v4().to_string();
-    charges.execute("INSERT INTO ai_attempts(id,job_id,ordinal,state,reserve_microusd,created_at_ms,dispatched_at_ms) VALUES(?,?,1,'unknown',12345,1,2)", rusqlite::params![attempt,pending]).unwrap();
+    charges.execute("INSERT INTO ai_attempts(id,job_id,ordinal,state,created_at_ms,dispatched_at_ms) VALUES(?,?,1,'unknown',1,2)", rusqlite::params![attempt,pending]).unwrap();
     charges.execute("UPDATE ai_requests SET state='unknown',error_code='invalid_response' WHERE job_id=? AND ordinal=1", [&pending]).unwrap();
     let binding = load_binding(&state, &pending).unwrap();
     let receipt = receipt_for_job(&state, &binding).unwrap();
@@ -1028,15 +1082,16 @@ fn invalid_unknown_range_can_be_edited_and_adopted_without_settling_or_refunding
             .iter()
             .find(|a| a.id == attempt)
             .unwrap()
-            .held_or_charged_microusd,
-        Some(12345)
+            .state,
+        "unknown"
     );
 }
 #[test]
 fn manual_edits_require_pause_and_inflight_completion_but_survive_later_results() {
     let (directory, state) = fixture();
     let pending = job(&state, PENDING);
-    let charges = rusqlite::Connection::open(directory.path().join("charges.sqlite")).unwrap();
+    let charges =
+        rusqlite::Connection::open(directory.path().join("data-v1/ai-usage.sqlite")).unwrap();
     charges
         .execute("UPDATE ai_jobs SET state='approved' WHERE id=?", [&pending])
         .unwrap();
@@ -1055,7 +1110,7 @@ fn manual_edits_require_pause_and_inflight_completion_but_survive_later_results(
     );
     state.ai.pause(&pending).unwrap();
     let attempt = uuid::Uuid::new_v4().to_string();
-    charges.execute("INSERT INTO ai_attempts(id,job_id,ordinal,state,reserve_microusd,created_at_ms,dispatched_at_ms) VALUES(?,?,1,'reserved',999,1,2)", rusqlite::params![attempt,pending]).unwrap();
+    charges.execute("INSERT INTO ai_attempts(id,job_id,ordinal,state,created_at_ms,dispatched_at_ms) VALUES(?,?,1,'reserved',1,2)", rusqlite::params![attempt,pending]).unwrap();
     assert!(
         save_manual_range(
             &state,
@@ -1086,6 +1141,7 @@ fn manual_edits_require_pause_and_inflight_completion_but_survive_later_results(
     // selection. No production recovery path automatically performs this.
     let output = serde_json::to_string(&ParsedOutput::Transcript {
         cues: vec![GeneratedCue {
+            reading: None,
             timing_precision: "cue".into(),
             word_anchors: vec![],
             start_ms: 6000,
@@ -1128,7 +1184,6 @@ fn openai_manual_editing_waits_for_its_inflight_request_after_pause() {
     let mut execution = original.execution.clone();
     execution.provider = surtitle_core::AiProvider::Openai;
     execution.response_mode = ResponseMode::AudioTranscriptions;
-    execution.price = None;
     let mut requests = original.requests;
     for task in &mut requests {
         if let RequestTask::TranscribePreview { audio, .. }
@@ -1150,7 +1205,7 @@ fn openai_manual_editing_waits_for_its_inflight_request_after_pause() {
     let quote = state.ai.prepare(plan).unwrap();
     state
         .ai
-        .approve_scope(&quote.id, &quote.digest, true, true)
+        .approve_scope(&quote.id, &quote.digest, true)
         .unwrap();
     let attempt = state.ai.reserve_next(&quote.id).unwrap().unwrap();
     state.ai.pause(&quote.id).unwrap();
@@ -1171,7 +1226,8 @@ fn openai_manual_editing_waits_for_its_inflight_request_after_pause() {
 fn valid_empty_provider_results_are_locally_usable_without_extra_confirmation() {
     let (directory, state) = fixture();
     let pending = job(&state, PENDING);
-    let charges = rusqlite::Connection::open(directory.path().join("charges.sqlite")).unwrap();
+    let charges =
+        rusqlite::Connection::open(directory.path().join("data-v1/ai-usage.sqlite")).unwrap();
     let output = serde_json::to_string(&ParsedOutput::Transcript { cues: vec![] }).unwrap();
     charges
         .execute(
@@ -1306,10 +1362,7 @@ fn vad_warning_acknowledgement_survives_restart_and_requires_current_digest_for_
     let adopted = view(&state, &complete).unwrap();
     assert!(adopted.applied && !adopted.can_apply);
     assert_eq!(adopted.draft, checked.draft);
-    assert_eq!(
-        state.ai.summary().unwrap().monthly_actual_charged_microusd,
-        0
-    );
+    assert_eq!(state.ai.summary().unwrap().totals.started_sends, 0);
     assert_eq!(state.ai.quote(&complete).unwrap().completed_requests, 2);
 }
 #[test]
@@ -1354,10 +1407,7 @@ fn local_review_requires_all_chunks_but_optional_resolution_preserves_edits_afte
         lock(&state.db).unwrap().segment(&segment.id).unwrap().text,
         "A later manual correction."
     );
-    assert_eq!(
-        state.ai.summary().unwrap().monthly_actual_charged_microusd,
-        0
-    );
+    assert_eq!(state.ai.summary().unwrap().totals.started_sends, 0);
 }
 #[test]
 fn concurrent_decisions_using_one_digest_have_exactly_one_winner() {
@@ -1395,7 +1445,7 @@ fn repair_quote_is_separate_blocked_and_cannot_replace_parent_or_survive_changed
     let repair = job(&state, REPAIR);
     let quoted = serde_json::to_value(create_audio_quote(&state, REPAIR).unwrap()).unwrap();
     assert_eq!(quoted["canApprove"], false);
-    assert!(quoted["maximumUsd"].as_f64().unwrap() > 0.0);
+    assert!(quoted["maximumRequestCount"].as_u64().unwrap() > 0);
     assert_eq!(state.ai.quote(&repair).unwrap().state, "prepared");
     assert!(
         apply_review(
@@ -1416,16 +1466,13 @@ fn repair_quote_is_separate_blocked_and_cannot_replace_parent_or_survive_changed
     .unwrap();
     assert!(create_audio_quote(&state, REPAIR).is_err());
     assert!(verify_audio_plan(&state, &state.ai.prepared_job(&repair).unwrap()).is_err());
-    assert_eq!(
-        state.ai.summary().unwrap().monthly_actual_charged_microusd,
-        0
-    );
+    assert_eq!(state.ai.summary().unwrap().totals.started_sends, 0);
 }
 #[test]
 fn unavailable_unrelated_preparation_and_deleted_audio_do_not_hide_received_results() {
     let (_directory, state) = fixture();
     let complete = job(&state, COMPLETE);
-    let directory = state.root.join("prepared").join("broken-unrelated");
+    let directory = state.root.join("data-v1/prepared").join("broken-unrelated");
     fs::create_dir(&directory).unwrap();
     fs::write(directory.join("receipt.json"), b"broken json").unwrap();
     let receipt = load_receipt(&state, COMPLETE).unwrap();

@@ -25,34 +25,25 @@ impl AiStore {
     /// Only call when the native worker knows no paid request was sent (e.g. key import
     /// or fingerprint failed).
     pub fn release_unsent(&self, attempt_id: &str, code: &str) -> Result<()> {
-        self.finish_attempt(attempt_id, Some(0), None, None, Some(code), "released")
+        self.finish_attempt(attempt_id, None, None, Some(code), "released")
     }
 
-    /// Release the monetary hold for a definitive pre-generation HTTP client rejection
+    /// Record a definitive pre-generation HTTP client rejection
     /// (400, 401, 403, 404, 409, 422) while moving the request and job to review.
     pub fn release_rejected_http(&self, attempt_id: &str, status: u16) -> Result<()> {
         let code = format!("http_{status}");
-        self.finish_attempt(
-            attempt_id,
-            Some(0),
-            None,
-            None,
-            Some(&code),
-            "rejected_http",
-        )
+        self.finish_attempt(attempt_id, None, None, Some(&code), "rejected_http")
     }
 
     pub fn settle(
         &self,
         attempt_id: &str,
-        actual_microusd: u64,
         usage: &serde_json::Value,
         response: Option<&ParsedOutput>,
         validation_error: Option<&str>,
     ) -> Result<()> {
         self.finish_attempt(
             attempt_id,
-            Some(actual_microusd),
             Some(usage),
             response,
             validation_error,
@@ -60,15 +51,13 @@ impl AiStore {
         )
     }
 
-    /// A received result with unknown price is settled without inventing a zero cost.
-    pub fn settle_unpriced(
+    pub(crate) fn settle_valid_output(
         &self,
         attempt_id: &str,
-        usage: &serde_json::Value,
-        response: Option<&ParsedOutput>,
-        error: Option<&str>,
+        usage: Option<&serde_json::Value>,
+        output: &ParsedOutput,
     ) -> Result<()> {
-        self.finish_attempt(attempt_id, None, Some(usage), response, error, "settled")
+        self.finish_attempt(attempt_id, usage, Some(output), None, "settled")
     }
 
     /// Record a fully received text response rejected by output validation.
@@ -78,13 +67,11 @@ impl AiStore {
     pub fn settle_rejected(
         &self,
         request: &ReservedRequest,
-        actual_microusd: Option<u64>,
         usage: &serde_json::Value,
         reason: OutputFailureReason,
     ) -> Result<()> {
         self.finish_attempt(
             &request.attempt_id,
-            actual_microusd,
             Some(usage),
             None,
             Some(reason.code()),
@@ -116,7 +103,6 @@ impl AiStore {
     ) -> Result<()> {
         self.finish_attempt(
             attempt_id,
-            None,
             Some(observed),
             None,
             Some("usage_unknown"),
@@ -125,43 +111,24 @@ impl AiStore {
     }
 
     pub fn mark_unknown(&self, attempt_id: &str) -> Result<()> {
-        self.finish_attempt(
-            attempt_id,
-            None,
-            None,
-            None,
-            Some("unknown_outcome"),
-            "unknown",
-        )
+        self.finish_attempt(attempt_id, None, None, Some("unknown_outcome"), "unknown")
     }
 
     fn finish_attempt(
         &self,
         id: &str,
-        charged: Option<u64>,
         usage: Option<&serde_json::Value>,
         response: Option<&ParsedOutput>,
         error: Option<&str>,
         state: &str,
     ) -> Result<()> {
-        if charged.is_some_and(|n| n > i64::MAX as u64) {
-            return Err(AiError::Invalid("Usage cost overflow".into()));
-        }
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let (job_id, ordinal, previous, reserve): (String, u32, String, Option<u64>) = tx
-            .query_row(
-                "SELECT job_id,ordinal,state,reserve_microusd FROM ai_attempts WHERE id=?",
-                [id],
-                |r| {
-                    Ok((
-                        r.get(0)?,
-                        r.get(1)?,
-                        r.get(2)?,
-                        r.get::<_, Option<i64>>(3)?.map(|n| n as u64),
-                    ))
-                },
-            )?;
+        let (job_id, ordinal, previous): (String, u32, String) = tx.query_row(
+            "SELECT job_id,ordinal,state FROM ai_attempts WHERE id=?",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
         if !["reserved", "unknown"].contains(&previous.as_str()) {
             return Err(AiError::Invalid(
                 "Attempt is already final; settlement is never applied twice".into(),
@@ -170,7 +137,15 @@ impl AiStore {
         if matches!(state, "released" | "rejected_http") && previous != "reserved" {
             return Err(AiError::UnknownOutcome);
         }
-        tx.execute("UPDATE ai_attempts SET state=?,charged_microusd=?,settled_at_ms=?,usage_json=? WHERE id=?",params![state,charged.map(|n|n as i64),self.now_ms(),usage.map(serde_json::to_string).transpose()?,id])?;
+        tx.execute(
+            "UPDATE ai_attempts SET state=?,settled_at_ms=?,usage_json=? WHERE id=?",
+            params![
+                state,
+                self.now_ms(),
+                usage.map(serde_json::to_string).transpose()?,
+                id
+            ],
+        )?;
         tx.execute("UPDATE ai_approval_requests SET retry_state=NULL,retry_at_ms=NULL WHERE last_attempt_id=?", [id])?;
         let success = response.is_some() && error.is_none() && state == "settled";
         let dispatched: bool = tx.query_row(
@@ -183,12 +158,10 @@ impl AiStore {
             self.pace_outcome(&tx, &plan, ordinal, success)?;
         }
         tx.execute("UPDATE ai_requests SET state=?,response_json=?,error_code=? WHERE job_id=? AND ordinal=?",params![if success {"completed"} else if state == "unknown" {"unknown"} else {"failed"},response.map(serde_json::to_string).transpose()?,error,job_id,ordinal])?;
-        let over_reservation = charged.zip(reserve).is_some_and(|(n, r)| n > r);
         // Both adapters normalize text usage before settlement. In particular,
         // OpenAI output_tokens already includes reasoning; the shared parser
         // must never add its provider-specific details a second time.
-        // OpenAI transcription is priced and bounded by submitted duration,
-        // with any excess monetary charge handled by over_reservation above.
+        // OpenAI transcription can report duration alone.
         let duration_usage = plan.execution.provider == crate::AiProvider::Openai
             && plan
                 .requests
@@ -204,9 +177,8 @@ impl AiStore {
             && dispatched
             && error.and_then(OutputFailureReason::from_code).is_some()
             && output_within_limit
-            && !over_reservation
             && plan.text_failure_policy == TextFailurePolicy::SkipRejected;
-        if !success && !skip_rejection || over_reservation {
+        if !success && !skip_rejection {
             tx.execute(
                 "UPDATE ai_jobs SET state='needs_review' WHERE id=? AND state NOT IN ('cancelled','paused')",
                 [&job_id],
@@ -221,7 +193,7 @@ impl AiStore {
         Ok(())
     }
 
-    /// Call once at application startup, before starting workers. Charges are retained.
+    /// Call once at application startup, before starting workers. Dispatch history is retained.
     pub fn recover_interrupted(&self) -> Result<u64> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -245,6 +217,9 @@ impl AiStore {
             let (plan, _, _, _) = super::accounting::read_job(&tx, &job)?;
             self.pace_outcome(&tx, &plan, ordinal, false)?;
         }
+        tx.execute("UPDATE ai_requests SET state='pending',error_code=NULL
+            WHERE state='reserved' AND EXISTS (SELECT 1 FROM ai_attempts a WHERE a.job_id=ai_requests.job_id AND a.ordinal=ai_requests.ordinal AND a.state='reserved' AND a.dispatched_at_ms IS NULL)", [])?;
+        tx.execute("UPDATE ai_attempts SET state='released' WHERE state='reserved' AND dispatched_at_ms IS NULL", [])?;
         let changed = tx.execute(
             "UPDATE ai_attempts SET state='unknown' WHERE state='reserved'",
             [],
@@ -294,8 +269,8 @@ impl AiStore {
         Ok(())
     }
 
-    /// Explicitly accept the conservative reservation as potentially spent. This does
-    /// not refund it, create a retry, or approve any new paid work.
+    /// Record review of an unknown outcome. The attempt remains in history and any
+    /// subsequent send requires a separate approval.
     pub fn acknowledge_unknown(&self, attempt_id: &str) -> Result<()> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -312,7 +287,7 @@ impl AiStore {
         audit(
             &tx,
             self.now_ms(),
-            "unknown_cost_accepted",
+            "unknown_outcome_acknowledged",
             Some(&job),
             attempt_id,
         )?;

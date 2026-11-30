@@ -135,7 +135,7 @@ async fn recovered_list_keeps_raw_orphan_input_readable_without_mutating_learnin
 #[tokio::test]
 async fn source_discard_rejects_a_changed_draft_without_touching_subtitles() {
     let (dir, backend) = backend();
-    let mut store = surtitle_core::Store::open(dir.path().join("learning.sqlite")).unwrap();
+    let mut store = surtitle_core::Store::open(dir.path().join("data-v1/learning.sqlite")).unwrap();
     let media=serde_json::from_value(serde_json::json!({"id":"media","title":"Test","path":dir.path().join("source.mp4"),"kind":"video","durationMs":10000,"learningLanguage":"en","explanationLanguage":"ja","createdAt":surtitle_core::now(),"lastPositionMs":0,"segmentCount":1,"cardCount":0,"status":"ready"})).unwrap();
     let cue:surtitle_core::SubtitleSegment=serde_json::from_value(serde_json::json!({"id":"cue","mediaId":"media","startMs":100,"endMs":1000,"text":"Original","translation":null,"status":"confirmed"})).unwrap();
     store.put_media(&media).unwrap();

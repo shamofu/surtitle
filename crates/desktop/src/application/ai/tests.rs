@@ -1,6 +1,7 @@
 use super::*;
 fn segment() -> surtitle_core::SubtitleSegment {
     surtitle_core::SubtitleSegment {
+        reading: None,
         timing_precision: "cue".into(),
         id: "cue".into(),
         media_id: "media".into(),
@@ -104,6 +105,7 @@ fn translation() -> ParsedOutput {
 #[test]
 fn stale_translation_is_never_applied_to_edited_source() {
     let (_temp, state, plan) = translation_fixture();
+    let job_id = state.ai.prepare(plan.clone()).unwrap().id;
     let mut changed = segment();
     changed.text = "Goodbye.".into();
     lock(&state.db).unwrap().edit_segment(&changed).unwrap();
@@ -113,7 +115,7 @@ fn stale_translation_is_never_applied_to_edited_source() {
             translation: "こんにちは。".into(),
         }],
     };
-    assert!(apply_received_output(&state, "job", 0, &plan, output).is_err());
+    assert!(apply_received_output(&state, &job_id, 0, &plan, output).is_err());
     assert!(
         lock(&state.db)
             .unwrap()
@@ -126,6 +128,7 @@ fn stale_translation_is_never_applied_to_edited_source() {
 #[test]
 fn local_application_persists_once_without_keys_or_budget_and_preserves_manual_edits() {
     let (temp, state, plan) = translation_fixture();
+    let job_id = state.ai.prepare(plan.clone()).unwrap().id;
     assert!(
         state
             .preferences
@@ -134,16 +137,12 @@ fn local_application_persists_once_without_keys_or_budget_and_preserves_manual_e
             .credential_id
             .is_none()
     );
-    assert_eq!(
-        state.ai.summary().unwrap().monthly_actual_charged_microusd,
-        0
-    );
     let hash = sha256_bytes(&serde_json::to_vec(&translation()).unwrap());
-    apply_received_output(&state, "job", 0, &plan, translation()).unwrap();
+    apply_received_output(&state, &job_id, 0, &plan, translation()).unwrap();
     assert!(
         lock(&state.db)
             .unwrap()
-            .ai_result_applied("job", 0, &hash)
+            .ai_result_applied(&job_id, 0, &hash)
             .unwrap()
     );
     drop(state);
@@ -155,7 +154,7 @@ fn local_application_persists_once_without_keys_or_budget_and_preserves_manual_e
     lock(&state.db).unwrap().edit_segment(&edited).unwrap();
     drop(state);
     let state = Services::open(temp.path().to_path_buf()).unwrap();
-    apply_received_output(&state, "job", 0, &plan, translation()).unwrap();
+    apply_received_output(&state, &job_id, 0, &plan, translation()).unwrap();
     assert_eq!(
         lock(&state.db).unwrap().segment("cue").unwrap().text,
         "The source was manually corrected."
@@ -163,7 +162,7 @@ fn local_application_persists_once_without_keys_or_budget_and_preserves_manual_e
     assert!(
         lock(&state.db)
             .unwrap()
-            .ai_result_applied("job", 0, &hash)
+            .ai_result_applied(&job_id, 0, &hash)
             .unwrap()
     );
     assert_eq!(
@@ -175,10 +174,17 @@ fn local_application_persists_once_without_keys_or_budget_and_preserves_manual_e
             .as_deref(),
         Some("手動で変更した訳")
     );
+    crate::application::transcript::deletion::delete_job(&state, &job_id).unwrap();
+    assert!(apply_received_output(&state, &job_id, 0, &plan, translation()).is_err());
     assert!(state.ai.list_jobs().unwrap().is_empty());
     assert_eq!(
-        state.ai.summary().unwrap().monthly_actual_charged_microusd,
-        0
+        lock(&state.db)
+            .unwrap()
+            .segment("cue")
+            .unwrap()
+            .translation
+            .as_deref(),
+        Some("手動で変更した訳")
     );
 }
 #[test]
@@ -200,12 +206,13 @@ fn translation_batch_rolls_back_every_row_and_marker_on_failure() {
 #[test]
 fn translation_language_change_blocks_local_application() {
     let (_temp, state, plan) = translation_fixture();
+    let job_id = state.ai.prepare(plan.clone()).unwrap().id;
     let db = lock(&state.db).unwrap();
     let mut media = db.media("media").unwrap();
     media.explanation_language = "de".into();
     db.put_media(&media).unwrap();
     drop(db);
-    assert!(apply_received_output(&state, "job", 0, &plan, translation()).is_err());
+    assert!(apply_received_output(&state, &job_id, 0, &plan, translation()).is_err());
     assert!(
         lock(&state.db)
             .unwrap()

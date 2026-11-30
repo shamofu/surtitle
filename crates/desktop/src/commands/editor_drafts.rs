@@ -4,18 +4,37 @@ use surtitle_core::{
 };
 type IpcResult<T> = std::result::Result<T, String>;
 
+pub fn capture_candidate(
+    state: &AppState,
+    cues: Vec<SubtitleSegment>,
+    term: Option<String>,
+) -> IpcResult<(EditorDraftView, bool)> {
+    let candidate =
+        crate::application::editor_drafts::capture_candidate(state, &cues, term.as_deref())?;
+    state.changes.publish(
+        crate::application::changes::ChangeDomain::Cards,
+        Some(candidate.0.draft.media_id.clone()),
+    );
+    Ok(candidate)
+}
+
 pub fn prepare_candidate_editor_draft(
     state: &AppState,
     candidate: &crate::application::ai::VocabularyCandidate,
     source_cues: Vec<SubtitleSegment>,
     expected_media_signature: String,
-) -> IpcResult<EditorDraftView> {
-    crate::application::editor_drafts::prepare_candidate_editor_draft(
+) -> IpcResult<(EditorDraftView, bool)> {
+    let draft = crate::application::editor_drafts::prepare_candidate_editor_draft(
         state,
         candidate,
         source_cues,
         expected_media_signature,
-    )
+    )?;
+    state.changes.publish(
+        crate::application::changes::ChangeDomain::Cards,
+        Some(candidate.media_id.clone()),
+    );
+    Ok(draft)
 }
 
 pub fn list_editor_drafts(state: &AppState, media_id: String) -> IpcResult<Vec<EditorDraftView>> {
@@ -25,7 +44,11 @@ pub fn save_editor_draft(state: &AppState, request: SaveEditorDraft) -> IpcResul
     crate::application::editor_drafts::save_editor_draft(state.clone(), request)
 }
 pub fn delete_editor_draft(state: &AppState, reference: EditorDraftVersion) -> IpcResult<()> {
-    crate::application::editor_drafts::delete_editor_draft(state.clone(), reference)
+    crate::application::editor_drafts::delete_editor_draft(state.clone(), reference)?;
+    state
+        .changes
+        .publish(crate::application::changes::ChangeDomain::Cards, None);
+    Ok(())
 }
 pub fn rebind_editor_draft(
     state: &AppState,

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Explicit AI estimates, durable unfinished flows, and local result review.
+//! Explicit AI sends, durable unfinished flows, and local result review.
 use crate::ui::style::Button;
 use gpui_kit::base::{Disableable, TestSupportExt};
 mod draft_study;
@@ -12,26 +12,27 @@ mod review;
 use super::{
     editors::{EditorRegistry, FlushFuture, FlushPurpose},
     session::{Route, Session, UiEvent, run},
-    style::{StatusTone, column, job_status_tone, row, state_label, status_tag, tabular_numbers},
+    style::{column, job_status_tone, row, state_label, status_tag, tabular_numbers},
 };
 use crate::{
     application::{ai::AiQuote, continuations::AiContinuation, operations::OperationProgress},
     commands,
 };
 use gpui_kit::component::{
-    ActiveTheme, Sizable,
-    alert::Alert,
-    description_list::{DescriptionItem, DescriptionList},
+    ActiveTheme, Sizable, alert::Alert, button::ButtonVariants, description_list::DescriptionList,
     progress::Progress,
 };
 use gpui_kit::{
-    AppContext, Context, Entity, IntoElement, Subscription, TitlebarOptions, Window, WindowOptions,
-    div, prelude::*, px, size,
+    AppContext, Context, Entity, IntoElement, Subscription, Window, div, prelude::*, px,
 };
 use persistence::Persistence;
 use request::RequestDialog;
 use review::ReviewDialog;
 use std::collections::BTreeMap;
+fn can_remove_job(job: &crate::application::ai::JobSummary) -> bool {
+    job.request_counts.in_flight == 0
+        && !matches!(job.status.as_str(), "running" | "queued" | "unknown")
+}
 struct AiSession(Entity<Session>);
 impl gpui_kit::Global for AiSession {}
 fn japanese(cx: &gpui_kit::App) -> bool {
@@ -44,6 +45,8 @@ fn japanese(cx: &gpui_kit::App) -> bool {
             .is_none_or(|snapshot| snapshot.settings.locale == "ja")
     })
 }
+#[cfg(test)]
+pub(super) use request::preparation_metrics;
 pub(super) fn localized(cx: &gpui_kit::App, value: impl AsRef<str>) -> String {
     localized_label(japanese(cx), value.as_ref())
 }
@@ -112,15 +115,19 @@ pub(super) fn job_status_label(status: &str, cx: &gpui_kit::App) -> String {
         },
     )
 }
-pub(super) fn result_state_label(state: &str, cx: &gpui_kit::App) -> String {
+pub(super) fn result_state_label(
+    state: crate::application::ai::JobResultState,
+    cx: &gpui_kit::App,
+) -> String {
+    use crate::application::ai::JobResultState;
     localized(
         cx,
         match state {
-            "applied" => "反映済み / Applied",
-            "applied_with_warnings" => "警告付きで反映済み / Applied with warnings",
-            "ready" => "確認待ち / Ready for review",
-            "none" => "未生成 / None",
-            other => other,
+            JobResultState::Applied => "反映済み / Applied",
+            JobResultState::AppliedWithWarnings => "警告付きで反映済み / Applied with warnings",
+            JobResultState::Ready => "確認待ち / Ready for review",
+            JobResultState::Received => "受信済み / Received",
+            JobResultState::None => "保存した結果なし / No saved results",
         },
     )
 }
@@ -146,17 +153,10 @@ pub(super) fn timing_precision_label(precision: &str, cx: &gpui_kit::App) -> Str
         match precision {
             "word" => "単語時刻 / Word timing",
             "cue" => "字幕時刻 / Cue timing",
-            "source_block" => "音声範囲 / Audio range",
+            "source_block" => "時刻未確定（送信音声の範囲） / Untimed (submitted audio range)",
             other => other,
         },
     )
-}
-pub(super) fn pricing_source_label(source: Option<&str>, cx: &gpui_kit::App) -> String {
-    match source {
-        Some("user") => localized(cx, "ユーザー指定 / User-defined"),
-        Some(_) => localized(cx, "公式プリセット / Official preset"),
-        None => localized(cx, "不明 / Unknown"),
-    }
 }
 pub(super) fn range_source_label(
     source: surtitle_ai::TranscriptRangeSource,
@@ -408,7 +408,7 @@ pub(super) fn job_issue_summary(issue: &surtitle_ai::JobIssue, cx: &gpui_kit::Ap
         cx,
         match issue.code.as_str() {
             "credentials" => "認証エラー / Credential issue",
-            "budget" => "予算上限 / Budget limit",
+            "budget" => "処理を停止 / Job stopped",
             "provider" if issue.http_status == Some(429) => {
                 "利用制限 (HTTP 429) / Rate limited (HTTP 429)"
             }
@@ -434,7 +434,7 @@ pub(super) fn job_issue_summary(issue: &surtitle_ai::JobIssue, cx: &gpui_kit::Ap
         match issue.next_action.as_str() {
             "settings" => "AI設定を確認 / Check AI settings",
             "review_unknown" => "利用明細を確認 / Check provider usage",
-            "prepare_again" => "再見積もり / Prepare a new estimate",
+            "prepare_again" => "送信内容を更新 / Refresh request",
             "review_result" => "受信結果を確認 / Review received results",
             "retry_local" => "ローカル反映を再試行 / Retry local apply",
             "resume" => "残りを確認して再開 / Review and resume",
@@ -448,7 +448,7 @@ pub(super) fn job_issue_summary(issue: &surtitle_ai::JobIssue, cx: &gpui_kit::Ap
         .unwrap_or_default();
     let range_note = issue
         .ordinal
-        .map(|ordinal| locale_format!(cx, " · 区間 {}", " · range {}", ordinal + 1))
+        .map(|ordinal| locale_format!(cx, " · ブロック {}", " · block {}", ordinal + 1))
         .unwrap_or_default();
     locale_format!(
         cx,
@@ -480,6 +480,44 @@ pub(crate) struct AiIntent {
     pub end_ms: u64,
     pub focus_term: Option<String>,
 }
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum AiPanel {
+    Request(String),
+    Result(String),
+    Drafts(String),
+}
+
+pub(super) struct PanelOpened;
+impl gpui_kit::EventEmitter<PanelOpened> for AiView {}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ActivityGroup {
+    Attention,
+    Running,
+    History,
+}
+impl ActivityGroup {
+    pub(super) fn job(job: &crate::application::ai::JobSummary) -> Self {
+        if matches!(job.status.as_str(), "running" | "queued") {
+            Self::Running
+        } else if job.needs_attention
+            || matches!(job.status.as_str(), "failed" | "unknown" | "paused")
+            || job.transcript_review
+            || job.pending_results > 0
+        {
+            Self::Attention
+        } else {
+            Self::History
+        }
+    }
+    pub(super) fn operation(operation: &OperationProgress) -> Self {
+        match operation.status.as_str() {
+            "running" => Self::Running,
+            "failed" => Self::Attention,
+            _ => Self::History,
+        }
+    }
+}
 pub(crate) struct AiView {
     session: Entity<Session>,
     editors: Entity<EditorRegistry>,
@@ -487,10 +525,16 @@ pub(crate) struct AiView {
     requests: BTreeMap<String, Entity<RequestDialog>>,
     reviews: BTreeMap<String, Entity<ReviewDialog>>,
     draft_study: BTreeMap<String, Entity<draft_study::DraftStudyDialog>>,
+    panel: Option<AiPanel>,
+    suspended_panel: Option<AiPanel>,
+    group: Option<ActivityGroup>,
+    group_page: usize,
     continuations: Vec<AiContinuation>,
     error: Option<String>,
     discard_confirmation: Option<String>,
+    delete_job_confirmation: Option<String>,
     cancelling_operations: std::collections::BTreeSet<String>,
+    expanded_operation_error: Option<String>,
     refreshing: bool,
     refresh_again: bool,
     _continuation_changes: gpui_kit::Task<()>,
@@ -527,9 +571,7 @@ impl AiView {
         }
         let entity = self.requests[&id].clone();
         entity.update(cx, |view, cx| view.rebind(cues, window, cx));
-        if let Err(error) = open_dialog("Surtitle · AI estimate", entity, cx) {
-            self.error = Some(error);
-        }
+        self.show_panel(AiPanel::Request(id), cx);
     }
     pub fn open_continuation(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
         if self.frozen(cx) {
@@ -647,13 +689,9 @@ impl AiView {
                                 if this.frozen(cx) {
                                     return;
                                 }
-                                let view = this.draft_study_entry(media, window, cx);
+                                let view = this.draft_study_entry(media.clone(), window, cx);
                                 view.update(cx, |view, cx| view.open_raw(&draft, cx));
-                                if let Err(error) =
-                                    open_dialog("Surtitle · Recover excerpt input", view, cx)
-                                {
-                                    this.error = Some(error);
-                                }
+                                this.show_panel(AiPanel::Drafts(media), cx);
                             })
                         });
                     })
@@ -726,10 +764,16 @@ impl AiView {
             requests: BTreeMap::new(),
             reviews: BTreeMap::new(),
             draft_study: BTreeMap::new(),
+            panel: None,
+            suspended_panel: None,
+            group: None,
+            group_page: 0,
             continuations: vec![],
             error: None,
             discard_confirmation: None,
+            delete_job_confirmation: None,
             cancelling_operations: Default::default(),
+            expanded_operation_error: None,
             refreshing: false,
             refresh_again: false,
             _continuation_changes: continuation_changes,
@@ -801,6 +845,71 @@ impl AiView {
         };
         self.open_request(value, window, cx);
     }
+    fn show_panel(&mut self, panel: AiPanel, cx: &mut Context<Self>) {
+        self.suspended_panel = None;
+        self.panel = Some(panel);
+        self.delete_job_confirmation = None;
+        cx.emit(PanelOpened);
+        cx.notify();
+    }
+
+    pub(super) fn current_panel(&self) -> Option<&AiPanel> {
+        self.panel.as_ref()
+    }
+
+    pub(super) fn panel_media(&self, cx: &gpui_kit::App) -> Option<String> {
+        let session = self.session.read(cx);
+        let snapshot = session.snapshot.as_ref()?;
+        let id = match self.panel.as_ref()? {
+            AiPanel::Request(id) => self.requests.get(id)?.read(cx).media_id(),
+            AiPanel::Result(id) => snapshot
+                .jobs
+                .iter()
+                .find(|job| job.id == *id)
+                .and_then(|job| job.media_id.as_deref())
+                .or_else(|| {
+                    snapshot
+                        .prepared_requests
+                        .iter()
+                        .find(|q| q.id == *id)
+                        .map(|q| q.media_id.as_str())
+                })
+                .or_else(|| self.reviews.get(id)?.read(cx).media_id())?,
+            AiPanel::Drafts(id) => id,
+        };
+        snapshot
+            .media
+            .iter()
+            .find(|media| media.id == id)
+            .map(|media| media.id.clone())
+    }
+
+    pub(super) fn open_index(&mut self, cx: &mut Context<Self>) {
+        if self.panel_media(cx).is_some() {
+            self.suspended_panel = self.panel.take();
+        } else {
+            self.panel = None;
+        }
+        self.delete_job_confirmation = None;
+        cx.notify();
+    }
+
+    pub(super) fn return_from_index(&mut self, media: Option<&str>, cx: &mut Context<Self>) {
+        self.panel = self.suspended_panel.take();
+        if media.is_none() || self.panel_media(cx).as_deref() != media {
+            self.panel = None;
+        }
+        self.delete_job_confirmation = None;
+        cx.notify();
+    }
+
+    pub(super) fn show_list(&mut self, cx: &mut Context<Self>) {
+        self.panel = None;
+        self.suspended_panel = None;
+        self.delete_job_confirmation = None;
+        cx.notify();
+    }
+
     fn open_request(&mut self, value: AiContinuation, window: &mut Window, cx: &mut Context<Self>) {
         if self.frozen(cx) {
             return;
@@ -811,30 +920,35 @@ impl AiView {
             .and_then(|revision| revision.strip_prefix("draft-study:"))
             && let Some((selection, _)) = binding.rsplit_once(':')
         {
-            let entity = self.draft_study_entry(value.media_id.clone(), window, cx);
+            let media = value.media_id.clone();
+            let entity = self.draft_study_entry(media.clone(), window, cx);
             entity.update(cx, |view, cx| view.open_selection(selection.into(), cx));
-            if let Err(error) = open_dialog("Surtitle · Resume excerpt AI settings", entity, cx) {
-                self.error = Some(error);
-            }
+            self.show_panel(AiPanel::Drafts(media), cx);
             return;
         }
         let id = value.id.clone();
-        let entity = if let Some(existing) = self.requests.get(&id) {
-            existing.clone()
-        } else {
+        if !self.requests.contains_key(&id) {
             let session = self.session.clone();
             let store = self.store.clone();
             let entity = cx.new(|cx| RequestDialog::new(session, store, value, window, cx));
-            self.requests.insert(id, entity.clone());
-            entity
-        };
-        if let Err(error) = open_dialog("Surtitle · AI estimate", entity, cx) {
-            self.error = Some(error);
-            cx.notify();
+            self.requests.insert(id.clone(), entity);
         }
+        self.show_panel(AiPanel::Request(id), cx);
     }
     pub fn open_job(&mut self, job_id: String, window: &mut Window, cx: &mut Context<Self>) {
         self.open_transcript(job_id, window, cx);
+    }
+    pub fn open_approved_job(
+        &mut self,
+        job_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let media = self.panel_media(cx);
+        self.open_transcript(job_id.clone(), window, cx);
+        if let Some(review) = self.reviews.get(&job_id) {
+            review.update(cx, |view, _| view.bind_source(media));
+        }
     }
     pub fn open_transcript(&mut self, job_id: String, window: &mut Window, cx: &mut Context<Self>) {
         if self.frozen(cx) {
@@ -848,14 +962,11 @@ impl AiView {
             let id = job_id.clone();
             let owner = cx.entity().downgrade();
             let entity = cx.new(|cx| ReviewDialog::new(session, store, owner, id, window, cx));
-            self.reviews.insert(job_id, entity.clone());
+            self.reviews.insert(job_id.clone(), entity.clone());
             entity
         };
         entity.update(cx, |view, cx| view.refresh(cx));
-        if let Err(error) = open_dialog("Surtitle · Saved AI results", entity, cx) {
-            self.error = Some(error);
-            cx.notify();
-        }
+        self.show_panel(AiPanel::Result(job_id), cx);
     }
     pub fn flush_all(&mut self, purpose: FlushPurpose, cx: &mut Context<Self>) -> FlushFuture {
         let result = self.store.flush(purpose);
@@ -871,11 +982,8 @@ impl AiView {
         if self.frozen(cx) {
             return;
         }
-        let entity = self.draft_study_entry(media_id, window, cx);
-        if let Err(error) = open_dialog("Surtitle · Study from drafts", entity, cx) {
-            self.error = Some(error);
-            cx.notify();
-        }
+        self.draft_study_entry(media_id.clone(), window, cx);
+        self.show_panel(AiPanel::Drafts(media_id), cx);
     }
     pub fn prepare_draft_study(
         &mut self,
@@ -902,7 +1010,7 @@ impl AiView {
             ));
             return;
         };
-        let entity = self.draft_study_entry(media, window, cx);
+        let entity = self.draft_study_entry(media.clone(), window, cx);
         entity.update(cx, |view, cx| {
             view.prepare(
                 crate::application::transcript::study::PrepareSelection {
@@ -913,10 +1021,7 @@ impl AiView {
                 cx,
             )
         });
-        if let Err(error) = open_dialog("Surtitle · Study this excerpt", entity, cx) {
-            self.error = Some(error);
-            cx.notify();
-        }
+        self.show_panel(AiPanel::Drafts(media), cx);
     }
     fn draft_study_entry(
         &mut self,
@@ -949,10 +1054,15 @@ impl AiView {
     }
     pub fn invalidate_after_restore(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
         self.store.restored()?;
+        self.panel = None;
+        self.suspended_panel = None;
+        self.group = None;
+        self.group_page = 0;
         self.requests.clear();
         self.reviews.clear();
         self.draft_study.clear();
         self.continuations.clear();
+        self.delete_job_confirmation = None;
         self.cancelling_operations.clear();
         self.refreshing = false;
         self.refresh_again = false;
@@ -1119,6 +1229,10 @@ impl AiView {
                 "downloading" => "ダウンロード中 / Downloading",
                 "verifying" => "検証中 / Verifying",
                 "extracting" => "抽出中 / Extracting",
+                "fingerprinting" => "教材ファイルを確認中 / Checking source file",
+                "detecting_speech" => "発話の区切りを解析中 / Analyzing speech pauses",
+                "extracting_audio" => "音声ブロックを抽出中 / Extracting audio blocks",
+                "saving" => "保存中 / Saving",
                 "completed" => "完了 / Completed",
                 other => other,
             },
@@ -1133,20 +1247,30 @@ impl AiView {
                 None => "",
             },
         );
-        let progress = match (operation.completed, operation.total) {
+        let progress = match (
+            operation.completed,
+            operation.total.filter(|total| *total > 0),
+        ) {
+            (Some(done), total) if operation.unit.as_deref() == Some("milliseconds") => {
+                let time = policy::progress_time(done);
+                total.map_or_else(
+                    || time.clone(),
+                    |end| format!("{time} / {}", policy::progress_time(end)),
+                )
+            }
             (Some(completed), Some(total)) => format!("{completed} / {total} {unit}"),
             (Some(completed), None) => format!("{completed} {unit}"),
             _ => String::new(),
         };
         let summary = format!("{} · {status} · {phase} · {progress}", operation.label);
-        let accessible = format!(
-            "{summary}{}",
-            operation
-                .error
-                .as_ref()
-                .map(|error| format!(" · {error}"))
-                .unwrap_or_default()
-        );
+        let long_error = operation
+            .error
+            .as_deref()
+            .is_some_and(|error| error.lines().count() > 4 || error.chars().count() > 400);
+        let accessible = match operation.error.as_deref() {
+            Some(error) if !long_error => format!("{summary} · {error}"),
+            _ => summary.clone(),
+        };
         let element_id = format!("local-operation-{}", operation.id);
         let mut card = column()
             .id(element_id.clone())
@@ -1161,9 +1285,10 @@ impl AiView {
                 column()
                     .id(format!("operation-details-{}", operation.id))
                     .test_support()
-                    .h(px(60.))
+                    .min_h(px(60.))
+                    .w_full()
+                    .min_w_0()
                     .flex_shrink_0()
-                    .overflow_y_scroll()
                     .gap_1()
                     .font_features(tabular_numbers())
                     .child(
@@ -1175,17 +1300,44 @@ impl AiView {
                             )),
                     )
                     .when_some(operation.error.clone(), |body, error| {
-                        body.child(
-                            div()
-                                .id(format!("operation-error-body-{}", operation.id))
-                                .test_support()
-                                .flex_shrink_0()
-                                .text_color(theme.danger)
-                                .child(gpui_kit::base::SelectableText::new(
-                                    format!("operation-error-{}", operation.id),
-                                    error,
-                                )),
-                        )
+                        let expanded =
+                            self.expanded_operation_error.as_ref() == Some(&operation.id);
+                        body.when(long_error, |body| {
+                            let id = operation.id.clone();
+                            let label = if expanded {
+                                localized(cx, "エラー全文を閉じる / Hide full error")
+                            } else {
+                                localized(cx, "エラー全文を読む / Read full error")
+                            };
+                            body.child(
+                                super::style::compact_button(format!("read-operation-error-{id}"))
+                                    .self_start()
+                                    .label(label)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.expanded_operation_error =
+                                            (!expanded).then(|| id.clone());
+                                        cx.notify();
+                                    })),
+                            )
+                        })
+                        .when(!long_error || expanded, |body| {
+                            body.child(
+                                div()
+                                    .id(format!("operation-error-body-{}", operation.id))
+                                    .test_support()
+                                    .role(gpui_kit::accesskit::Role::Label)
+                                    .aria_value(error.clone())
+                                    .w_full()
+                                    .min_w_0()
+                                    .flex_shrink_0()
+                                    .whitespace_normal()
+                                    .text_color(theme.danger)
+                                    .child(gpui_kit::base::SelectableText::new(
+                                        format!("operation-error-{}", operation.id),
+                                        error,
+                                    )),
+                            )
+                        })
                     }),
             )
             .child(operation.updated_at.clone());
@@ -1248,6 +1400,60 @@ impl AiView {
         }
         card
     }
+    pub(super) fn job_deleted(&mut self, job_id: &str, cx: &mut Context<Self>) {
+        self.reviews.remove(job_id);
+        self.requests
+            .retain(|_, view| view.read(cx).quote_id() != Some(job_id));
+        self.continuations
+            .retain(|input| input.quote_id.as_deref() != Some(job_id));
+        for view in self.draft_study.values() {
+            view.update(cx, |view, cx| view.forget_job(job_id, cx));
+        }
+        if matches!(&self.panel, Some(AiPanel::Result(id)) if id == job_id)
+            || matches!(&self.panel, Some(AiPanel::Request(id)) if !self.requests.contains_key(id))
+        {
+            self.show_list(cx);
+            self.session
+                .update(cx, |_, cx| cx.emit(UiEvent::CloseStudyAi));
+        }
+        if self.delete_job_confirmation.as_deref() == Some(job_id) {
+            self.delete_job_confirmation = None;
+        }
+        cx.notify();
+    }
+    fn delete_job(&mut self, job_id: String, cx: &mut Context<Self>) {
+        if self.frozen(cx) {
+            return;
+        }
+        if self.delete_job_confirmation.as_deref() != Some(job_id.as_str()) {
+            self.delete_job_confirmation = Some(job_id);
+            cx.notify();
+            return;
+        }
+        let Ok(guard) = self.store.operation() else {
+            return;
+        };
+        let backend = self.session.read(cx).backend.clone();
+        let state = backend.state.clone();
+        let removed = job_id.clone();
+        let drain = self.store.drain_inputs();
+        run(
+            &backend,
+            cx,
+            async move {
+                let _guard = guard;
+                drain.await?;
+                commands::ai::delete_ai_job(&state, job_id)
+            },
+            move |this, result, cx| {
+                if result.is_ok() {
+                    this.job_deleted(&removed, cx);
+                }
+                this.error = result.err();
+                this.session.update(cx, |session, cx| session.refresh(cx));
+            },
+        );
+    }
     fn discard_continuation(&mut self, id: String, cx: &mut Context<Self>) {
         if self.frozen(cx) {
             return;
@@ -1262,11 +1468,19 @@ impl AiView {
         let backend = self.session.read(cx).backend.clone();
         let state = backend.state.clone();
         let removed = id.clone();
+        let quote = self
+            .continuations
+            .iter()
+            .find(|v| v.id == id)
+            .and_then(|v| v.quote_id.clone());
         run(
             &backend,
             cx,
             async move {
                 gate.await?;
+                if let Some(quote) = quote {
+                    commands::ai::discard_ai_quote(&state, quote)?;
+                }
                 commands::continuations::discard_ai_continuation(&state, id.clone())?;
                 store.retire_continuation(&id)?;
                 Ok(())
@@ -1291,24 +1505,97 @@ impl AiView {
 }
 impl Render for AiView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let detail = self.panel.as_ref().and_then(|panel| match panel {
+            AiPanel::Request(id) => self
+                .requests
+                .get(id)
+                .map(|view| view.clone().into_any_element()),
+            AiPanel::Result(id) => self
+                .reviews
+                .get(id)
+                .map(|view| view.clone().into_any_element()),
+            AiPanel::Drafts(id) => self
+                .draft_study
+                .get(id)
+                .map(|view| view.clone().into_any_element()),
+        });
+        if let Some(detail) = detail {
+            #[cfg(feature = "e2e-test")]
+            let detail = if self
+                .session
+                .read(cx)
+                .backend
+                .state
+                .mock_scenario()
+                .is_some()
+            {
+                column()
+                    .size_full()
+                    .child(
+                        readable_text(
+                            "ai-mock-notice",
+                            localized(cx, "テスト用AI・外部送信なし / Test AI · no external sends"),
+                        )
+                        .flex_shrink_0()
+                        .px_4()
+                        .py_1()
+                        .text_color(cx.theme().muted_foreground),
+                    )
+                    .child(div().flex_1().min_h(px(0.)).child(detail))
+                    .into_any_element()
+            } else {
+                detail
+            };
+            return div()
+                .id("ai-work-detail")
+                .size_full()
+                .min_w(px(0.))
+                .min_h(px(0.))
+                .child(detail);
+        }
         let theme = cx.theme().clone();
         let model = self.session.read(cx);
         let frozen = self.frozen(cx);
-        let mut content = column().p_6().gap_5().child(
-            div()
-                .text_size(px(20.))
-                .child(model.text("この起動中の操作", "Local operations this session")),
-        );
+        let attention = model.snapshot.as_ref().is_some_and(|s| {
+            !s.prepared_requests.is_empty()
+                || s.jobs
+                    .iter()
+                    .any(|j| ActivityGroup::job(j) == ActivityGroup::Attention)
+                || s.usage.values().any(|u| !u.unknown_attempts.is_empty())
+        }) || !self.continuations.is_empty()
+            || model
+                .operations
+                .iter()
+                .any(|op| ActivityGroup::operation(op) == ActivityGroup::Attention);
+        let active = model
+            .operations
+            .iter()
+            .any(|op| ActivityGroup::operation(op) == ActivityGroup::Running)
+            || model.snapshot.as_ref().is_some_and(|s| {
+                s.jobs
+                    .iter()
+                    .any(|j| ActivityGroup::job(j) == ActivityGroup::Running)
+            });
+        let group = self.group.unwrap_or(if attention {
+            ActivityGroup::Attention
+        } else if active {
+            ActivityGroup::Running
+        } else {
+            ActivityGroup::History
+        });
+        let mut rows = Vec::new();
+        let mut notices = column().gap_1();
         let operation_ids = model
             .operations
             .iter()
             .map(|operation| operation.id.as_str())
             .collect::<std::collections::BTreeSet<_>>();
         for operation in model.operations.iter().filter(|operation| {
-            operation
-                .parent_id
-                .as_deref()
-                .is_none_or(|parent| !operation_ids.contains(parent))
+            ActivityGroup::operation(operation) == group
+                && operation
+                    .parent_id
+                    .as_deref()
+                    .is_none_or(|parent| !operation_ids.contains(parent))
         }) {
             let mut card = self.operation_row(operation, false, cx);
             for child in model
@@ -1318,72 +1605,50 @@ impl Render for AiView {
             {
                 card = card.child(self.operation_row(child, true, cx).test_support());
             }
-            content = content.child(card.test_support());
+            rows.push(card.test_support().into_any_element());
         }
-        if model.operations.is_empty() {
-            content = content.child(model.text(
-                "現在処理中の操作はありません。",
-                "No operations are running.",
-            ));
-        }
-        content = content.child(div().text_color(theme.muted_foreground).child(model.text(
-            "この起動中の完了・失敗・中止は、直近20件まで表示します。",
-            "The latest 20 completed, failed, or cancelled operations from this session are shown.",
-        ))).child(div().text_size(px(20.)).child(model.text("AIの処理と保存結果", "AI activity and saved results")))
-            .child(div().text_color(theme.muted_foreground).child(localized(cx, "見積もりと音声準備は送信を承認しません。開始ボタンで表示した範囲だけを承認します。 / Estimates and audio preparation do not authorize sending.")));
         if let Some(error) = self.error.as_ref().or(self.store.error().as_ref()) {
-            content = content.child(div().text_color(theme.danger).child(error.clone()));
+            notices = notices.child(div().text_color(theme.danger).child(error.clone()));
         }
         if let Some(notice) = self.store.notice() {
-            content = content.child(div().child(notice));
+            notices = notices.child(notice);
         }
         if let Some(snapshot) = &model.snapshot {
-            for (provider, budget) in &snapshot.budgets {
-                let limit_text = if budget.limit_usd == 0.0 {
-                    localized(cx, "上限なし / Unlimited")
-                } else {
-                    format!("${:.2}", budget.limit_usd)
-                };
-                let incomplete_note = if budget.monetary_totals_complete {
-                    ""
-                } else {
-                    model.text(" · 金額の集計は不完全です", " · monetary totals incomplete")
-                };
-                let budget_text = locale_format!(
-                    cx,
-                    "{} · 使用済み ${:.4} · 予約中 ${:.4} · 月間上限 {}{}",
-                    "{} · spent ${:.4} · reserved ${:.4} · monthly limit {}{}",
-                    provider_name(*provider),
-                    budget.spent_usd,
-                    budget.reserved_usd,
-                    limit_text,
-                    incomplete_note
-                );
-                content = content.child(
-                    div()
-                        .id(format!("ai-budget-{}", provider.as_str()))
-                        .test_support()
-                        .aria_label(budget_text.clone())
-                        .text_size(px(16.))
-                        .font_features(tabular_numbers())
-                        .child(budget_text),
-                );
-                if budget.unknown_attempts.len() > 1 {
+            for (provider, usage) in &snapshot.usage {
+                if group == ActivityGroup::History {
+                    let text = format!(
+                        "{} · {}",
+                        provider_name(*provider),
+                        usage_summary(&usage.totals, cx)
+                    );
+                    notices = notices.child(
+                        div()
+                            .id(format!("ai-usage-{}", provider.as_str()))
+                            .test_support()
+                            .aria_label(text.clone())
+                            .font_features(tabular_numbers())
+                            .child(text),
+                    );
+                }
+                if group != ActivityGroup::Attention {
+                    continue;
+                }
+                if usage.unknown_attempts.len() > 1 {
                     let provider_id = *provider;
-                    content = content.child(
+                    notices = notices.child(
                         Button::new(format!("unknown-ack-all-{}", provider.as_str()))
                             .self_start()
                             .label(locale_format!(
                                 cx,
-                                "{} の結果不明 {} 件をすべて確認済みにする",
+                                "{} の結果不明 {} 件の利用明細を確認した",
                                 "Acknowledge all {} unknown outcomes for {}",
                                 if japanese(cx) {
                                     provider_name(*provider).to_owned()
                                 } else {
-                                    budget.unknown_attempts.len().to_string()
+                                    usage.unknown_attempts.len().to_string()
                                 },
                                 if japanese(cx) {
-                                    budget.unknown_attempts.len().to_string()
+                                    usage.unknown_attempts.len().to_string()
                                 } else {
                                     provider_name(*provider).to_owned()
                                 }
@@ -1394,7 +1659,7 @@ impl Render for AiView {
                             })),
                     );
                 }
-                for attempt in &budget.unknown_attempts {
+                for attempt in &usage.unknown_attempts {
                     let id = attempt.id.clone();
                     let job_id = attempt.job_id.clone();
                     let attempt_job = snapshot.jobs.iter().find(|job| job.id == attempt.job_id);
@@ -1408,22 +1673,21 @@ impl Render for AiView {
                     let attempt_purpose = attempt_job
                         .map(|job| job_kind_label(&job.kind, cx))
                         .unwrap_or_else(|| localized(cx, "AI処理 / AI job"));
-                    content = content.child(
+                    rows.push(
                         column()
                             .border_1()
                             .border_color(theme.border)
                             .p_3()
-                            .child(locale_format!(
+                            .child(readable_text(format!("unknown-state-{id}"), locale_format!(
                                 cx,
-                                "結果不明 · {attempt_media} · {attempt_purpose} · 要求 {} · 保留 {} · {}",
-                                "Unknown outcome · {attempt_media} · {attempt_purpose} · request {} · held {} · {}",
+                                "結果不明 · {attempt_media} · {attempt_purpose} · 要求 {} · {}",
+                                "Unknown outcome · {attempt_media} · {attempt_purpose} · request {} · {}",
                                 attempt.ordinal + 1,
-                                money(attempt.held_usd, cx),
                                 attempt.created_at
-                            ))
+                            )))
                             .child(localized(
                                 cx,
-                                "予約は保持されています。利用明細を確認したあと、再試行を選ぶ前に結果不明として確認済みにできます。 / The reservation is retained. Check provider usage before acknowledging this outcome.",
+                                "サービスの利用履歴で送信結果を確認してください。 / Check the request in the provider’s usage history.",
                             ))
                             .child(
                                 row()
@@ -1436,21 +1700,33 @@ impl Render for AiView {
                                     )
                                     .child(
                                         Button::new(format!("unknown-ack-{id}"))
+                                            .accessibility_id(format!("unknown-ack-{id}"))
                                             .label(localized(
                                                 cx,
-                                                "利用明細を確認済み・不明のまま記録 / Usage checked; acknowledge unknown",
+                                                "利用履歴を確認した / Acknowledge outcome",
                                             ))
                                             .disabled(frozen)
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.resolve_unknown(id.clone(), cx)
                                             })),
                                     ),
-                            ),
-                    );
+                            )
+                    .into_any_element());
                 }
             }
-            for (index, job) in snapshot.jobs.iter().enumerate() {
+            for (index, job) in snapshot
+                .jobs
+                .iter()
+                .enumerate()
+                .filter(|(_, j)| ActivityGroup::job(j) == group)
+            {
                 let id = job.id.clone();
+                let del_id = job.id.clone();
+                let can_delete = can_remove_job(job);
+                let confirming_delete =
+                    self.delete_job_confirmation.as_deref() == Some(job.id.as_str());
+                let delete_label = localized(cx, "削除 / Delete");
+                let confirm_delete_label = localized(cx, "削除を確定 / Confirm delete");
                 let requests = &job.request_counts;
                 let media_title = job
                     .media_id
@@ -1459,42 +1735,58 @@ impl Render for AiView {
                     .map(|media| media.title.as_str());
                 let purpose = job_kind_label(&job.kind, cx);
                 let status = job_status_label(&job.status, cx);
+                let mut actions = row().flex_wrap().gap_2().flex_shrink_0().child(
+                    Button::new(("job-open", index))
+                        .label(localized(cx, "結果・詳細 / Details"))
+                        .disabled(frozen)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.open_job(id.clone(), window, cx)
+                        })),
+                );
+                if can_delete {
+                    let current_del = if confirming_delete {
+                        &confirm_delete_label
+                    } else {
+                        &delete_label
+                    };
+                    actions = actions.child(
+                        Button::new(format!("delete-job-{}", job.id))
+                            .accessibility_label(current_del.clone())
+                            .child(state_label(
+                                current_del.clone(),
+                                &[&delete_label, &confirm_delete_label],
+                            ))
+                            .disabled(frozen)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.delete_job(del_id.clone(), cx)
+                            })),
+                    );
+                }
                 let mut card = column()
                     .p_4()
+                    .rounded(px(8.))
                     .border_1()
                     .border_color(theme.border)
                     .child(
-                        row()
-                            .justify_between()
+                        column()
+                            .gap_2()
                             .child(
                                 div()
-                                    .id(format!("job-summary-{id}"))
+                                    .id(format!("job-summary-{}", job.id))
                                     .flex_1()
                                     .min_w_0()
-                                    .h(px(48.))
-                                    .overflow_y_scroll()
-                                    .text_size(px(18.))
+                                    .text_size(px(16.))
+                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                     .child(format!(
-                                        "{} · {} · {}",
+                                        "{} · {}",
                                         media_title.unwrap_or(model.text(
                                             "元の教材が見つかりません",
                                             "Source media is unavailable"
                                         )),
                                         purpose,
-                                        status
                                     )),
                             )
-                            .child(
-                                Button::new(("job-open", index))
-                                    .label(localized(
-                                        cx,
-                                        "見積・結果を開く / Open estimate and results",
-                                    ))
-                                    .disabled(frozen)
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.open_job(id.clone(), window, cx)
-                                    })),
-                            ),
+                            .child(actions),
                     )
                     .child(
                         row()
@@ -1506,41 +1798,34 @@ impl Render for AiView {
                                     .child(provider_name(job.provider)),
                             ),
                     )
-                    .child(
+                    .when(requests.total > 0 && job.progress > 0., |card| card.child(
                         Progress::new(format!("activity-job-progress-{}", job.id))
                             .value((job.progress * 100.).clamp(0., 100.) as f32)
-                            .loading(
-                                job.status == "queued"
-                                    || (job.status == "running" && job.progress <= 0.),
-                            )
                             .xsmall()
                             .accessibility_label(localized(cx, "処理の進捗 / Job progress")),
-                    )
+                    ))
                     .child(
                         column()
                             .id(format!("job-progress-{}", job.id))
-                            .h(px(48.))
-                            .flex_shrink_0()
-                            .overflow_y_scroll()
                             .gap_1()
                             .font_features(tabular_numbers())
-                            .child(div().flex_shrink_0().child(locale_format!(
+                            .when(requests.total > 0, |body| body.child(div().flex_shrink_0().child(locale_format!(
                                 cx,
-                                "{:.0}% · {} / {} 成功 · {} 実行中 · {} 拒否 · {} 未処理",
-                                "{:.0}% · {} / {} succeeded · {} in flight · {} rejected · {} pending",
+                                "{:.0}% · {} / {} ブロック完了 · {} 送信中 · {} 拒否 · {} 残り",
+                                "{:.0}% · {} / {} blocks done · {} in flight · {} rejected · {} pending",
                                 job.progress * 100.,
                                 requests.succeeded,
                                 requests.total,
                                 requests.in_flight,
                                 requests.rejected,
                                 requests.pending
-                            )))
+                            ))))
                             .child(div().flex_shrink_0().child(locale_format!(
                                 cx,
-                                "{} · 保存結果 {} · 実行結果 {}",
-                                "{} · result {} · outcome {}",
+                                "{} · 反映 {} · 結果 {}",
+                                "{} · apply {} · outcome {}",
                                 job.created_at,
-                                result_state_label(&job.result_state, cx),
+                                result_state_label(job.result_state, cx),
                                 execution_outcome_label(job.execution_outcome.as_deref(), cx)
                             ))),
                     );
@@ -1552,9 +1837,6 @@ impl Render for AiView {
                     let mut details = column()
                         .id(format!("job-details-{}", job.id))
                         .test_support()
-                        .h(px(48.))
-                        .flex_shrink_0()
-                        .overflow_y_scroll()
                         .gap_1()
                         .font_features(tabular_numbers());
                     if let Some(message) = &job.message {
@@ -1597,17 +1879,18 @@ impl Render for AiView {
                     if let Some(pacing) = &job.pacing {
                         details = details.child(div().flex_shrink_0().child(locale_format!(
                             cx,
-                            "次の要求 {} · 間隔 {} ミリ秒 · {}",
-                            "Next request {} · interval {} ms · {}",
+                            "次の送信 {} · 送信間隔 {:.0}秒 · {}",
+                            "Next send {} · interval {:.0}s · {}",
                             pacing
                                 .next_send_at
                                 .as_deref()
+                                .map(short_clock)
                                 .unwrap_or(model.text("準備完了", "ready")),
-                            pacing.interval_ms,
+                            pacing.interval_ms as f64 / 1000.0,
                             if pacing.slowed {
-                                model.text("間隔を延長", "slowed")
+                                model.text("混雑により延長中", "slowed by 429")
                             } else {
-                                model.text("通常", "normal")
+                                model.text("設定間隔", "configured")
                             }
                         )));
                     }
@@ -1669,22 +1952,54 @@ impl Render for AiView {
                         });
                     }
                 }
-                content = content.child(card);
+                rows.push(card.into_any_element());
             }
         }
-        if !self.continuations.is_empty() {
-            content = content.child(
-                div()
-                    .text_size(px(20.))
-                    .child(localized(cx, "未完了の操作 / Unfinished requests")),
-            );
+        if group == ActivityGroup::Attention
+            && let Some(snapshot) = &model.snapshot
+        {
+            let unbound = snapshot.prepared_requests.iter().filter(|request| {
+                !self
+                    .continuations
+                    .iter()
+                    .any(|input| input.quote_id.as_ref() == Some(&request.id))
+            });
+            for estimate in unbound {
+                let id = estimate.id.clone();
+                rows.push(
+                    row()
+                        .flex_wrap()
+                        .justify_between()
+                        .child(format!("{} · {}", estimate.title, estimate.model))
+                        .child(
+                            Button::new(format!("open-estimate-{id}"))
+                                .label(localized(cx, "送信内容を開く / Review request"))
+                                .disabled(frozen)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.open_job(id.clone(), window, cx)
+                                })),
+                        )
+                        .into_any_element(),
+                );
+            }
+        }
+        if group == ActivityGroup::Attention {
             for value in self.continuations.clone() {
                 let id = value.id.clone();
                 let discard_id = id.clone();
                 let resume_id = id.clone();
                 let confirming = self.discard_confirmation.as_ref() == Some(&id);
-                let discard_label = localized(cx, "入力を破棄 / Discard input");
-                let confirmation_label = localized(cx, "入力を完全に破棄 / Confirm discard input");
+                let (discard_label, confirmation_label) = if value.quote_id.is_some() {
+                    (
+                        localized(cx, "送信内容を破棄 / Discard request"),
+                        localized(cx, "音声も破棄 / Discard unused audio"),
+                    )
+                } else {
+                    (
+                        localized(cx, "入力を破棄 / Discard input"),
+                        localized(cx, "入力を完全に破棄 / Confirm discard input"),
+                    )
+                };
                 let current_label = if confirming {
                     &confirmation_label
                 } else {
@@ -1702,8 +2017,8 @@ impl Render for AiView {
                     "vocabulary" => localized(cx, "語彙・解説 / Vocabulary and explanation"),
                     other => other.to_owned(),
                 };
-                content = content.child(
-                    row()
+                rows.push(
+                    column()
                         .w_full()
                         .p_3()
                         .border_1()
@@ -1712,7 +2027,7 @@ impl Render for AiView {
                         .justify_between()
                         .items_center()
                         .gap_3()
-                        .child(div().flex_1().min_w_0().truncate().child(format!(
+                        .child(div().flex_1().min_w_0().child(format!(
                             "{purpose} · {media_title} · {}–{}",
                             value.start, value.end
                         )))
@@ -1740,23 +2055,106 @@ impl Render for AiView {
                                             this.discard_continuation(discard_id.clone(), cx)
                                         })),
                                 ),
-                        ),
+                        )
+                        .into_any_element(),
                 );
             }
         }
+        const PER_PAGE: usize = 6;
+        let page_count = rows.len().div_ceil(PER_PAGE).max(1);
+        self.group_page = self.group_page.min(page_count - 1);
+        let page = self.group_page;
+        let mut body = column().gap_3().p_3().child(notices);
+        if rows.is_empty() {
+            body = body.child(model.text(
+                match group {
+                    ActivityGroup::Attention => "確認が必要な処理はありません。",
+                    ActivityGroup::Running => "実行中の処理はありません。",
+                    ActivityGroup::History => "完了した処理はまだありません。",
+                },
+                match group {
+                    ActivityGroup::Attention => "Nothing needs your attention.",
+                    ActivityGroup::Running => "No work is running.",
+                    ActivityGroup::History => "No completed work yet.",
+                },
+            ));
+        }
+        body = body.children(rows.into_iter().skip(page * PER_PAGE).take(PER_PAGE));
+        let tabs = row().flex_wrap().gap_1().px_3().children(
+            [
+                (
+                    ActivityGroup::Attention,
+                    "activity-tab-attention",
+                    model.text("要確認", "Needs attention"),
+                ),
+                (
+                    ActivityGroup::Running,
+                    "activity-tab-running",
+                    model.text("実行中", "Running"),
+                ),
+                (
+                    ActivityGroup::History,
+                    "activity-tab-history",
+                    model.text("履歴", "History"),
+                ),
+            ]
+            .into_iter()
+            .map(|(tab, id, label)| {
+                Button::new(id)
+                    .label(label.to_owned())
+                    .toggled(group == tab)
+                    .when(group == tab, |button| button.primary())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.group = Some(tab);
+                        this.group_page = 0;
+                        cx.notify();
+                    }))
+            }),
+        );
         div()
-            .id("ai-activity-scroll")
+            .id("ai-activity")
             .size_full()
-            .overflow_y_scroll()
-            .bg(theme.background)
-            .text_color(theme.foreground)
-            .child(content)
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(tabs)
+            .child(
+                div()
+                    .id("ai-activity-scroll")
+                    .min_h_0()
+                    .flex_1()
+                    .overflow_y_scroll()
+                    .child(body),
+            )
+            .when(page_count > 1, |view| {
+                view.child(
+                    row()
+                        .flex_wrap()
+                        .justify_center()
+                        .gap_2()
+                        .child(
+                            Button::new("activity-prev-page")
+                                .label(model.text("前へ", "Previous"))
+                                .disabled(page == 0)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.group_page = this.group_page.saturating_sub(1);
+                                    cx.notify();
+                                })),
+                        )
+                        .child(format!("{} / {}", page + 1, page_count))
+                        .child(
+                            Button::new("activity-next-page")
+                                .label(model.text("次へ", "Next"))
+                                .disabled(page + 1 >= page_count)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.group_page += 1;
+                                    cx.notify();
+                                })),
+                        ),
+                )
+            })
     }
-}
-pub(super) fn money(value: Option<f64>, cx: &gpui_kit::App) -> String {
-    value
-        .map(|n| format!("${n:.6}"))
-        .unwrap_or_else(|| localized(cx, "料金不明 / Price unknown"))
 }
 struct DisclosureBox {
     id: gpui_kit::SharedString,
@@ -1790,6 +2188,297 @@ impl gpui_kit::RenderOnce for DisclosureBox {
             })
     }
 }
+fn quote_blocks(targets: usize, count: usize, japanese: bool) -> String {
+    if japanese {
+        if targets == 0 {
+            format!("{count} ブロック")
+        } else {
+            format!("{targets} 件の字幕 → {count} ブロック")
+        }
+    } else {
+        let block = if count == 1 { "block" } else { "blocks" };
+        if targets == 0 {
+            return format!("{count} {block}");
+        }
+        let subtitle = if targets == 1 {
+            "subtitle"
+        } else {
+            "subtitles"
+        };
+        format!("{targets} {subtitle} → {count} context {block}")
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WorkStage {
+    Send,
+    Running,
+    Results,
+}
+impl WorkStage {
+    const ALL: [(Self, &'static str, u8); 3] = [
+        (Self::Send, "ai-stage-send", 1),
+        (Self::Running, "ai-stage-running", 2),
+        (Self::Results, "ai-stage-results", 3),
+    ];
+    fn navigation(
+        self,
+        available: impl Fn(Self) -> bool + 'static,
+        completed: impl Fn(Self) -> bool + 'static,
+        select: impl Fn(Self, &mut gpui_kit::App) + Clone + 'static,
+    ) -> impl IntoElement {
+        gpui_kit::container_query(move |size, _, cx| {
+            let compact = size.width < px(320.);
+            row()
+                .size_full()
+                .gap_1()
+                .children(Self::ALL.into_iter().map(|(stage, id, number)| {
+                    let current = stage == self;
+                    let done = completed(stage);
+                    let name = stage.label(cx);
+                    let marker = if current {
+                        " ●"
+                    } else if done {
+                        " ✓"
+                    } else {
+                        ""
+                    };
+                    let full = format!("{number} {name}{marker}");
+                    let select = select.clone();
+                    Button::new(id)
+                        .accessibility_id(id)
+                        .label(full.clone())
+                        .when(compact, |button| {
+                            let short = if current {
+                                format!("{number}/3 {name}")
+                            } else if done {
+                                format!("{number} ✓")
+                            } else {
+                                format!("{number} ○")
+                            };
+                            button
+                                .label(short)
+                                .accessibility_label(full.clone())
+                                .tooltip(full)
+                        })
+                        .toggled(current)
+                        .when(current, |button| button.primary())
+                        .disabled(!available(stage))
+                        .on_click(move |_, _, cx| select(stage, cx))
+                }))
+        })
+        .h(px(30.))
+        .flex_shrink_0()
+    }
+    fn label(self, cx: &gpui_kit::App) -> String {
+        localized(
+            cx,
+            match self {
+                Self::Send => "送信内容 / Request",
+                Self::Running => "処理中 / Processing",
+                Self::Results => "結果 / Results",
+            },
+        )
+    }
+}
+fn paid_action(kind: &str, focus: Option<&str>, cx: &gpui_kit::App) -> String {
+    localized(
+        cx,
+        match kind {
+            "transcribe" => "有料で字幕を作る / Create subtitles (paid)",
+            "translate" => "有料で翻訳する / Translate (paid)",
+            _ if focus.is_some_and(|term| !term.trim().is_empty()) => {
+                "有料で解説する / Explain phrase (paid)"
+            }
+            _ => "有料で表現を探す / Find phrases (paid)",
+        },
+    )
+}
+
+fn close_detail(session: &mut Session, media_id: Option<&str>, cx: &mut Context<Session>) {
+    if media_id.is_some_and(|id| {
+        session
+            .snapshot
+            .as_ref()
+            .is_some_and(|s| s.media.iter().any(|m| m.id == id))
+    }) {
+        cx.emit(UiEvent::CloseStudyAi);
+    } else {
+        session.navigate(Route::Activity, cx);
+    }
+}
+
+fn usage_summary(usage: &surtitle_ai::UsageTotals, cx: &gpui_kit::App) -> String {
+    let mut parts = vec![locale_format!(
+        cx,
+        "送信 {} 回",
+        "{} sends",
+        usage.started_sends
+    )];
+    if usage.token_reports > 0 {
+        parts.push(locale_format!(
+            cx,
+            "報告済みトークン 入力 {}・出力 {}",
+            "Reported tokens {} input, {} output",
+            usage.input_tokens,
+            usage.output_tokens
+        ));
+    }
+    if usage.duration_reports > 0 {
+        parts.push(locale_format!(
+            cx,
+            "報告済み音声 {}",
+            "Reported audio {}",
+            policy::progress_time(usage.audio_duration_ms)
+        ));
+    }
+    if usage.unreported_sends > 0 {
+        parts.push(locale_format!(
+            cx,
+            "使用量の報告なし {} 件",
+            "Usage not reported for {} responses",
+            usage.unreported_sends
+        ));
+    }
+    parts.join(" · ")
+}
+
+fn readable_text(
+    id: impl Into<gpui_kit::SharedString>,
+    value: impl Into<gpui_kit::SharedString>,
+) -> impl IntoElement + gpui_kit::Styled {
+    let id = id.into();
+    let value = value.into();
+    div()
+        .id(id.clone())
+        .test_support()
+        .role(gpui_kit::accesskit::Role::Label)
+        .accessibility_id(id)
+        .aria_value(value.clone())
+        .child(value)
+}
+
+fn heading(id: &'static str, title: String) -> impl IntoElement + gpui_kit::Styled {
+    div()
+        .id(id)
+        .test_support()
+        .role(gpui_kit::accesskit::Role::Heading)
+        .accessibility_id(id)
+        .aria_level(2)
+        .aria_label(title.clone())
+        .child(title)
+}
+
+trait RequestFacts {
+    fn fact(self, id: &'static str, label: String, value: String) -> Self;
+}
+impl RequestFacts for DescriptionList {
+    fn fact(self, id: &'static str, label: String, value: String) -> Self {
+        self.item(
+            readable_text(format!("{id}-label"), label).into_any_element(),
+            readable_text(id, value).into_any_element(),
+            1,
+        )
+    }
+}
+
+pub(super) fn approved_quote_content(
+    quote: &AiQuote,
+    scope: &crate::application::ai::ApprovedQuoteScope,
+    cx: &gpui_kit::App,
+) -> gpui_kit::Div {
+    let label = |ja: &str, en: &str| {
+        if japanese(cx) {
+            ja.to_owned()
+        } else {
+            en.to_owned()
+        }
+    };
+    let blocks = |targets, count| quote_blocks(targets, count, japanese(cx));
+    let mut details = DescriptionList::vertical()
+        .columns(1)
+        .label_width(px(190.))
+        .small()
+        .fact(
+            "ai-approved-scope",
+            if scope.approval_recorded {
+                label("承認した対象", "Approved scope")
+            } else {
+                label("当初の計画全体", "Original plan")
+            },
+            blocks(scope.target_cue_count, scope.request_count),
+        )
+        .fact(
+            "ai-approved-remaining",
+            label("現在の未完了分", "Currently unfinished"),
+            blocks(quote.target_cue_count, quote.request_count),
+        )
+        .fact(
+            "ai-approved-destination",
+            label("サービス・モデル・地域", "Provider, model and location"),
+            format!(
+                "{} · {} · {}",
+                provider_name(quote.provider),
+                quote.model,
+                quote.location
+            ),
+        )
+        .fact(
+            "ai-approved-range",
+            label("対象区間", "Source range"),
+            format!(
+                "{}–{}",
+                policy::timestamp(quote.start_ms),
+                policy::timestamp(quote.end_ms)
+            ),
+        );
+    if let Some(code) = quote.translation_target.as_deref() {
+        details = details.fact(
+            "ai-approved-target-language",
+            label("翻訳先", "Translation language"),
+            super::style::language_name(code, japanese(cx)),
+        );
+    }
+    if scope.approval_recorded {
+        details = details.fact(
+            "ai-approved-retries",
+            label(
+                "各ブロックの429再試行上限",
+                "Approved 429 retries per block",
+            ),
+            scope.max_retries.to_string(),
+        );
+    }
+    if scope.plan_request_count != scope.request_count {
+        details = details.fact(
+            "ai-approved-plan",
+            label("当初の計画全体", "Original plan"),
+            blocks(scope.plan_target_cue_count, scope.plan_request_count),
+        );
+    }
+    if scope.send_duration_ms > 0 {
+        details = details.fact(
+            "ai-approved-audio",
+            label("送信対象の音声", "Approved audio"),
+            format!(
+                "{:.2} {}",
+                scope.send_duration_ms as f64 / 60_000.,
+                label("分", "min")
+            ),
+        );
+    }
+    if quote.total_output_tokens > 0
+        && !(quote.provider == surtitle_core::AiProvider::Openai && quote.kind == "transcribe")
+    {
+        details = details.fact(
+            "ai-approved-output",
+            label("出力トークン上限", "Output token limit"),
+            scope.total_output_tokens.to_string(),
+        );
+    }
+    div().font_features(tabular_numbers()).child(details)
+}
+
 pub(super) fn quote_content(quote: &AiQuote, cx: &gpui_kit::App) -> gpui_kit::Div {
     let text = |ja: &str, en: &str| {
         if japanese(cx) {
@@ -1809,174 +2498,162 @@ pub(super) fn quote_content(quote: &AiQuote, cx: &gpui_kit::App) -> gpui_kit::Di
         })
         .map(|media| media.title.clone())
         .unwrap_or_else(|| text("元の教材が見つかりません", "Source media is unavailable"));
-    let purpose_label = match quote.kind.as_str() {
-        "translate" => text("翻訳", "Translation"),
-        "transcribe" => text("文字起こし", "Transcription"),
-        "vocabulary" => text("語彙・解説", "Vocabulary / explanation"),
+    let payload_label = match quote.kind.as_str() {
+        "transcribe" => text("音声", "Audio"),
+        "translate" | "vocabulary" | "explanation" => text("字幕の本文", "Subtitle text"),
         other => other.into(),
     };
-    let apply_label = match quote.apply_policy {
-        surtitle_ai::TranscriptApplyPolicy::Manual => text(
+    let apply_label = match (quote.kind.as_str(), quote.apply_policy) {
+        ("translate", _) => text(
+            "元の字幕に翻訳を反映",
+            "Apply translations to the matching subtitles",
+        ),
+        ("vocabulary" | "explanation", _) => text(
+            "届いた提案を確認して候補に保存",
+            "Review suggestions and save the ones you choose",
+        ),
+        (_, surtitle_ai::TranscriptApplyPolicy::Manual) => text(
             "受信した結果を手動で確認して反映",
             "Review received results before applying",
         ),
-        surtitle_ai::TranscriptApplyPolicy::Auto => text(
+        (_, surtitle_ai::TranscriptApplyPolicy::Auto) => text(
             "受信した字幕を自動表示",
             "Apply received subtitles automatically",
         ),
     };
-    let mut summary_list = DescriptionList::horizontal()
+    let mut summary_list = DescriptionList::vertical()
         .columns(1)
-        .label_width(px(170.))
         .small()
-        .item(text("対象の教材", "Source media"), media_title, 1);
+        .fact(
+            "ai-request-destination",
+            text("送信先・モデル", "Destination and model"),
+            format!(
+                "{} · {} · {}",
+                provider_name(quote.provider),
+                quote.model,
+                quote.location
+            ),
+        )
+        .fact(
+            "ai-request-material",
+            text("送信する内容", "Material to send"),
+            format!(
+                "{} · {}–{}",
+                payload_label,
+                policy::timestamp(quote.start_ms),
+                policy::timestamp(quote.end_ms)
+            ),
+        )
+        .fact(
+            "ai-request-media",
+            text("対象の教材", "Source media"),
+            media_title,
+        );
     if let Some(term) = quote
         .focus_term
         .clone()
         .filter(|term| !term.trim().is_empty())
     {
-        summary_list = summary_list.item(text("解説する表現", "Phrase to explain"), term, 1);
+        summary_list = summary_list.fact(
+            "ai-request-phrase",
+            text("解説する表現", "Phrase to explain"),
+            term,
+        );
+    }
+    if quote.target_cue_count > 0 {
+        summary_list = summary_list.fact(
+            "ai-request-blocks",
+            text("処理ブロック", "Processing blocks"),
+            quote_blocks(quote.target_cue_count, quote.request_count, japanese(cx)),
+        );
     }
     summary_list = summary_list
-        .item(
-            text("プロバイダー・目的", "Provider & purpose"),
-            format!("{} · {}", provider_name(quote.provider), purpose_label),
-            1,
+        .fact(
+            "ai-request-policy",
+            text("反映方針", "Apply policy"),
+            apply_label,
         )
-        .item(
-            text("モデル・地域", "Model & location"),
-            format!("{} · {}", quote.model, quote.location),
-            1,
-        )
-        .item(
-            text("対象区間", "Selected range"),
-            format!(
-                "{}–{}",
-                policy::timestamp(quote.start_ms),
-                policy::timestamp(quote.end_ms)
-            ),
-            1,
+        .fact(
+            "ai-request-expires",
+            text("送信内容の有効期限", "Confirmation expires"),
+            quote.expires_at.clone(),
         );
-    if quote.target_cue_count > 0 {
-        summary_list = summary_list.item(
-            text("処理ブロック", "Processing blocks"),
+    let summary = row()
+        .flex_wrap()
+        .gap_3()
+        .when_some(quote.translation_target.as_deref(), |row, code| {
+            let language = super::style::language_name(code, japanese(cx));
+            row.child(readable_text(
+                "ai-request-target-language",
+                locale_format!(cx, "翻訳先 {language}", "Translate into {language}"),
+            ))
+        })
+        .child(readable_text(
+            "ai-request-limit",
             locale_format!(
                 cx,
-                "{} 件の字幕 → {} ブロック（文脈・文字量で分割）",
-                "{} subtitles → {} context blocks",
-                quote.target_cue_count,
+                "最大 {} 回送信（通常 {} 回・再試行込み）",
+                "Up to {} sends including retries ({} planned)",
+                quote.maximum_request_count,
                 quote.request_count
             ),
-            1,
-        );
-    }
-    summary_list = summary_list
-        .item(text("反映方針", "Apply policy"), apply_label, 1)
-        .item(
-            text("見積もりの有効期限", "Estimate expires"),
-            quote.expires_at.clone(),
-            1,
-        );
-    let mut content = column()
-        .gap_3()
-        .child(
-            row()
-                .gap_2()
-                .child(
-                    div()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(text("この実行の見積もり", "Estimate for this job")),
-                )
-                .child(status_tag(
-                    provider_name(quote.provider),
-                    StatusTone::Accent,
-                    cx,
-                )),
-        )
-        .child(
-            div()
-                .text_size(px(crate::ui::style::TEXT_HEADING))
-                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                .font_features(tabular_numbers())
-                .child(format!(
-                    "{} {} · {} {}",
-                    text("見積", "Estimate"),
-                    money(quote.estimated_usd, cx),
-                    text("予約上限", "Maximum reservation"),
-                    money(quote.maximum_usd, cx)
-                )),
-        )
-        .child(summary_list);
-    let mut details_list = DescriptionList::horizontal()
-        .columns(1)
-        .label_width(px(190.))
-        .small()
-        .item(
-            text("要求数", "Requests"),
-            format!(
-                "{}（{}: {}）",
-                quote.request_count,
-                text("再試行を含む最大", "max incl. retries"),
-                quote.maximum_request_count
+        ));
+    let mut content = column().gap_2().child(summary).child(summary_list);
+    if quote.kind == "transcribe" {
+        content = content.child(readable_text(
+            "ai-request-audio",
+            locale_format!(
+                cx,
+                "送信する音声 {}（再試行込み最大 {}）",
+                "Audio to send {} (up to {} with retries)",
+                policy::progress_time(quote.send_duration_ms),
+                policy::progress_time(quote.maximum_send_duration_ms)
             ),
-            1,
-        );
-    if quote.send_duration_ms > 0 || quote.kind == "transcribe" {
-        details_list = details_list.item(
-            text("送信音声", "Audio"),
-            format!(
-                "{} ms（{}: {} ms）",
-                quote.send_duration_ms,
-                text("最大", "max"),
-                quote.maximum_send_duration_ms
-            ),
-            1,
-        );
+        ));
     }
-    details_list = details_list
-        .item(
-            text("出力トークン", "Output tokens"),
-            format!(
-                "{} / {} / {}（{}）",
+    if quote.total_output_tokens > 0
+        && !(quote.provider == surtitle_core::AiProvider::Openai && quote.kind == "transcribe")
+    {
+        content = content.child(readable_text(
+            "ai-request-output",
+            locale_format!(
+                cx,
+                "出力トークン上限 {} / ブロック、合計 {}（再試行込み {}）",
+                "Output tokens up to {} per block, {} total ({} including retries)",
                 quote.max_output_tokens,
                 quote.total_output_tokens,
-                quote.maximum_total_output_tokens,
-                text("要求毎 / 合計 / 最大", "per request / total / max")
+                quote.maximum_total_output_tokens
             ),
-            1,
-        )
-        .item(
-            text("入力トークン", "Input tokens"),
-            quote.input_tokens.to_string(),
-            1,
-        )
-        .item(
-            text("設定リビジョン", "Settings revision"),
-            quote.ai_configuration_generation.to_string(),
-            1,
-        )
-        .item(
-            text("料金の出典", "Price source"),
-            pricing_source_label(quote.pricing_source.as_deref(), cx),
-            1,
-        );
-    if let Some(policy) = &quote.retry_policy {
-        details_list = details_list.child(
-            DescriptionItem::new(text("再試行方針", "Retry policy")).value(format!(
-                "{} {} · v{} · {}",
-                text("HTTP 429 時のみ最大", "HTTP 429 only, max"),
-                policy.max_retries,
-                policy.version,
-                text("結果不明なら送信を停止", "Unknown outcomes stop sending")
-            )),
-        );
+        ));
     }
-    let details = div().font_features(tabular_numbers()).child(details_list);
+    if let Some(retry) = &quote.retry_policy {
+        content = content.child(readable_text(
+            "ai-request-retry",
+            locale_format!(
+                cx,
+                "混雑時（429）の再試行は各ブロック最大 {} 回です。",
+                "On rate limits (429), each block can retry up to {} times.",
+                retry.max_retries
+            ),
+        ));
+    }
+    if quote.skipped_unusable_cues > 0 {
+        content = content.child(readable_text(
+            "ai-request-excluded",
+            locale_format!(
+                cx,
+                "対象外の字幕 {} 件",
+                "{} subtitles excluded",
+                quote.skipped_unusable_cues
+            ),
+        ));
+    }
     for (ix, warning) in quote.warnings.iter().enumerate() {
         content = content.child(Alert::warning(("quote-warning", ix), warning.clone()).small());
     }
     if let Some(reason) = quote.blocked_reason.as_ref().filter(|_| !quote.can_approve) {
-        content = content.child(Alert::error("quote-blocked-reason", reason.clone()).small());
+        content =
+            content.child(Alert::error("quote-blocked-reason", localized(cx, reason)).small());
     }
     if chrono::DateTime::parse_from_rfc3339(&quote.expires_at)
         .is_ok_and(|expiry| expiry <= chrono::Utc::now())
@@ -1985,79 +2662,89 @@ pub(super) fn quote_content(quote: &AiQuote, cx: &gpui_kit::App) -> gpui_kit::Di
             Alert::error(
                 "quote-expired",
                 text(
-                    "見積もりの有効期限が切れました。更新してから承認してください。",
-                    "This estimate expired. Refresh it before approving.",
+                    "送信内容の有効期限が切れました。更新してから承認してください。",
+                    "This confirmation expired. Refresh the request before sending.",
                 ),
             )
             .small(),
         );
     }
-    if quote.unpriced || quote.maximum_usd.is_none() {
-        content = content.child(
-            Alert::warning(
-                "quote-unpriced",
-                localized(
-                    cx,
-                    "料金が不明のため金額上限は保証できません。 / The price is unknown; a dollar limit cannot be guaranteed.",
-                ),
-            )
-            .small(),
-        );
-    }
-    content.child(DisclosureBox {
-        id: format!("quote-details-{}", quote.id).into(),
-        label: text("料金・送信の詳細", "Cost and request details"),
-        content: details,
-    })
+    content
 }
-pub(super) fn open_dialog<V: Render + 'static>(
-    title: &str,
-    entity: Entity<V>,
-    cx: &mut gpui_kit::App,
-) -> Result<(), String> {
-    let title = if japanese(cx) {
-        match title {
-            "Surtitle · AI estimate" => "Surtitle · AIの見積",
-            "Surtitle · Recover excerpt input" => "Surtitle · 選択範囲の入力を復元",
-            "Surtitle · Resume excerpt AI settings" => "Surtitle · 選択範囲のAI設定を再開",
-            "Surtitle · Saved AI results" => "Surtitle · AIの保存結果",
-            "Surtitle · Study from drafts" => "Surtitle · 下書きから学ぶ",
-            "Surtitle · Study this excerpt" => "Surtitle · この範囲から学ぶ",
-            other => other,
+#[cfg(test)]
+mod navigation_tests {
+    use super::*;
+    use gpui_kit::{TestAppContext, base::Root, test::TestWindowExt};
+
+    struct Panel {
+        width: f32,
+        stage: WorkStage,
+    }
+    impl Render for Panel {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let view = cx.entity().downgrade();
+            column().w(px(self.width)).child(self.stage.navigation(
+                |_| true,
+                |stage| stage == WorkStage::Send,
+                move |target, cx| {
+                    let _ = view.update(cx, |this, cx| {
+                        this.stage = target;
+                        cx.notify();
+                    });
+                },
+            ))
         }
-    } else {
-        title
-    };
-    crate::desktop::dialog::open_window(
-        WindowOptions {
-            titlebar: Some(TitlebarOptions {
-                title: Some(title.to_owned().into()),
-                ..Default::default()
-            }),
-            ..crate::desktop::dialog::options(
-                size(px(1000.), px(760.)),
-                Some(size(px(720.), px(480.))),
-                cx,
-            )
-        },
-        cx,
-        move |window, cx| cx.new(|cx| gpui_kit::base::Root::new(entity, window, cx)),
-    )
-    .map(|_| ())
-    .map_err(|error| error.to_string())
+    }
+
+    #[gpui_kit::test]
+    fn narrow_panel_keeps_all_stages_named_and_directly_reachable(cx: &mut TestAppContext) {
+        cx.update(|app| {
+            gpui_kit::init(app);
+            crate::ui::style::init(app);
+        });
+        let mut result_widths = Vec::new();
+        for width in [480., 240.] {
+            let (_, visual) = cx.add_window_view(|window, cx| {
+                let panel = cx.new(|_| Panel {
+                    width,
+                    stage: WorkStage::Running,
+                });
+                Root::new(panel, window, cx)
+            });
+            visual.update(|window, app| {
+                window.render_frame(app);
+                let first = window.find("ai-stage-send");
+                let second = window.find("ai-stage-running");
+                let last = window.find("ai-stage-results");
+                assert_eq!(first.label(), Some("1 送信内容 ✓"));
+                assert_eq!(second.label(), Some("2 処理中 ●"));
+                assert_eq!(last.label(), Some("3 結果"));
+                assert_eq!(first.bounds().top(), last.bounds().top());
+                assert!(last.bounds().right() - first.bounds().left() <= px(width));
+                result_widths.push(last.bounds().size.width);
+                window.click("ai-stage-results", app);
+                window.render_frame(app);
+                assert_eq!(window.find("ai-stage-results").label(), Some("3 結果 ●"));
+            });
+        }
+        assert!(result_widths[1] < result_widths[0]);
+    }
 }
 
 #[cfg(test)]
 mod locale_tests {
     use super::*;
     #[test]
+    fn approved_single_block_and_finished_work_have_distinct_labels() {
+        assert_eq!(quote_blocks(2, 1, false), "2 subtitles → 1 context block");
+        assert_eq!(quote_blocks(2, 1, true), "2 件の字幕 → 1 ブロック");
+        assert_eq!(quote_blocks(0, 0, false), "0 blocks");
+    }
+    #[test]
     fn language_selection_preserves_units_english_slashes_and_checked_state() {
         assert_eq!(
-            localized_label(
-                true,
-                "入力 USD / 100万トークン / Input USD per million tokens"
-            ),
-            "入力 USD / 100万トークン"
+            localized_label(true, "音声の長さ / 1区間 / Audio duration per range"),
+            "音声の長さ / 1区間"
         );
         assert_eq!(
             localized_label(
@@ -2067,12 +2754,12 @@ mod locale_tests {
             "Output per request / total / maximum"
         );
         assert_eq!(
-            localized_label(false, "✓ 費用を確認済み / Cost reviewed"),
-            "✓ Cost reviewed"
+            localized_label(false, "✓ 対象を確認済み / Scope reviewed"),
+            "✓ Scope reviewed"
         );
         assert_eq!(
-            localized_label(true, "✓ 費用を確認済み / Cost reviewed"),
-            "✓ 費用を確認済み"
+            localized_label(true, "✓ 対象を確認済み / Scope reviewed"),
+            "✓ 対象を確認済み"
         );
         assert_eq!(
             localized_label(false, "quote-id / digest"),

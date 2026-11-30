@@ -146,7 +146,7 @@ fn review_early_grade_preserves_the_outgoing_answer_reveal_pose(cx: &mut TestApp
     next.id = "early-grade-next".into();
     next.term = "Next concealed prompt".into();
     next.due_at = "2001-01-01T00:00:00Z".into();
-    Store::open(harness.root.path().join("learning.sqlite"))
+    Store::open(harness.root.path().join("data-v1/learning.sqlite"))
         .unwrap()
         .put_card(&next)
         .unwrap();
@@ -196,7 +196,7 @@ fn review_reveal_reserves_answer_geometry_and_rapid_grades_keep_one_active_card(
     cx: &mut TestAppContext,
 ) {
     let harness = Harness::open(cx);
-    let store = Store::open(harness.root.path().join("learning.sqlite")).unwrap();
+    let store = Store::open(harness.root.path().join("data-v1/learning.sqlite")).unwrap();
     let mut next = commands::cards::get_card_edit_state(&harness.state, "ui-card".into())
         .unwrap()
         .card;
@@ -382,7 +382,7 @@ fn review_surface_masks(window: &Window, app: &App) -> Vec<(f32, f32)> {
 #[gpui_kit::test]
 fn review_undo_wipes_in_reverse_across_completion_and_mid_session(cx: &mut TestAppContext) {
     let harness = Harness::open(cx);
-    let store = Store::open(harness.root.path().join("learning.sqlite")).unwrap();
+    let store = Store::open(harness.root.path().join("data-v1/learning.sqlite")).unwrap();
     let mut second = commands::cards::get_card_edit_state(&harness.state, "ui-card".into())
         .unwrap()
         .card;

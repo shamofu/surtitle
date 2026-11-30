@@ -26,8 +26,11 @@ pub use prepare::*;
 pub use text_blocks::*;
 #[cfg(feature = "development-validation")]
 pub use transcribe::reparse_validation_transcribe_evidence;
+pub use transcribe::{diagnose_transcribe_response, TranscriptTimingDiagnostics};
 pub use transcript_review::*;
 pub use vad::*;
+#[cfg(feature = "e2e-fixtures")]
+pub use vertex::mock::{MockProvider, MockScenario};
 #[cfg(feature = "test-support")]
 pub use vertex::test_support;
 pub use vertex::{
@@ -52,10 +55,9 @@ pub enum AiError {
     /// its output cannot be published. This never means a transport failure.
     #[error("Provider output was rejected: {0}")]
     OutputRejected(OutputFailureReason),
-    #[error("Paid work is disabled until nonzero daily, monthly, and job limits are configured")]
-    BudgetDisabled,
-    #[error("This request exceeds the configured {0} budget")]
-    BudgetExceeded(&'static str),
+    #[cfg(feature = "development-validation")]
+    #[error("This request exceeds the {0} scope")]
+    ValidationLimit(&'static str),
     #[error("Approval is missing, expired, or belongs to a different preparation")]
     ApprovalRequired,
     #[error(
@@ -64,13 +66,13 @@ pub enum AiError {
     InFlight,
     #[error("The provider capability has not been qualified: {0}")]
     Unqualified(String),
-    #[error("The price catalog expired; update and review it before paid work")]
-    PriceExpired,
     #[error("Credentials could not be read, validated, or unlocked")]
     Credentials,
-    #[error("The request may have been billed; automatic retry is disabled")]
+    #[error("The request outcome is unknown; automatic retry is disabled")]
     UnknownOutcome,
-    #[error("OpenAI credit or quota is exhausted; acknowledge the unresolved hold and approve a new request after funding the account")]
+    #[error(
+        "OpenAI credit or quota is exhausted; check the account and review the unresolved request"
+    )]
     CreditExhausted,
     #[error(
         "The provider rejected the request (HTTP {0}); inspect project, model availability, and permissions"

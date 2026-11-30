@@ -37,6 +37,7 @@ fn fragment(cue: &TimedText, first: usize, last: usize) -> TimedText {
             .max()
             .unwrap(),
         text: raw.trim().to_owned(),
+        reading: cue.reading,
         timing_precision: "cue".into(),
         word_anchors: words[first..=last]
             .iter()
@@ -264,7 +265,7 @@ pub(super) fn stitch(transcripts: &[ChunkTranscript]) -> Result<StitchedTranscri
         .filter_map(|(i, piece)| piece.keep.then_some(i))
         .collect::<Vec<_>>();
     let mut segments = values(&kept, &pieces, transcripts);
-    segments.sort_by_key(|cue| cue.start_ms);
+    segments.sort_by_key(|cue| surtitle_core::TranscriptReading::key(cue.reading, cue.start_ms));
     Ok(StitchedTranscript {
         segments,
         boundary_conflicts: conflicts,
@@ -296,6 +297,7 @@ mod tests {
             start_ms: anchors[0].start_ms,
             end_ms: anchors.last().unwrap().end_ms,
             text: text.into(),
+            reading: None,
             timing_precision: "cue".into(),
             word_anchors: anchors,
         }
@@ -391,6 +393,7 @@ mod tests {
                     start_ms: 7000,
                     end_ms: 20000,
                     text: "Unaligned original text".into(),
+                    reading: None,
                     timing_precision: "source_block".into(),
                     word_anchors: vec![],
                 },
@@ -415,6 +418,7 @@ mod tests {
                     start_ms: 8000,
                     end_ms: 8500,
                     text: text.into(),
+                    reading: None,
                     timing_precision: "cue".into(),
                     word_anchors: vec![WordAnchor {
                         start_ms: 8000,

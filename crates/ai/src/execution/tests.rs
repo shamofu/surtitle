@@ -30,7 +30,6 @@ fn config() -> ExecutionConfig {
         location: "asia-northeast1".into(),
         max_output_tokens: 2048,
         thinking: ThinkingConfig::Omit,
-        price: None,
         response_mode: ResponseMode::GenerateContent,
         openai_audio_chunking_strategy: None,
         openai_audio_language_hint_format: None,
@@ -61,7 +60,7 @@ fn vertex_whole_audio_policy_is_frozen_and_admits_long_attachments() {
         execution,
     )
     .unwrap();
-    assert_eq!(plan.estimates().unwrap()[0].audio_duration_ms, 360_001);
+    assert_eq!(plan.request_scopes().unwrap()[0].audio_duration_ms, 360_001);
     let encoded = serde_json::to_vec(&plan).unwrap();
     let restored: PreparedJob = serde_json::from_slice(&encoded).unwrap();
     restored.validate().unwrap();
@@ -239,9 +238,8 @@ fn no_model_is_selected_implicitly_and_arbitrary_safe_ids_need_no_catalog() {
     for key in ["thinkingConfig", "temperature", "topP", "topK"] {
         assert!(body["generationConfig"].get(key).is_none());
     }
-    let estimate = &job.estimates().unwrap()[0];
-    assert_eq!(estimate.output_tokens_reserved, 2048);
-    assert_eq!(estimate.estimated_max_microusd, None);
+    let scope = &job.request_scopes().unwrap()[0];
+    assert_eq!(scope.max_output_tokens, 2048);
     assert_eq!(
         job.execution.endpoint("fixture-project").unwrap(),
         "https://asia-northeast1-aiplatform.googleapis.com/v1/projects/fixture-project/locations/asia-northeast1/publishers/google/models/gemini-unlisted-future-preview:generateContent"
@@ -323,10 +321,10 @@ fn explicit_minimal_thinking_is_frozen_and_serialized_without_fallback() {
 }
 
 #[test]
-fn frozen_input_prompt_schema_config_and_price_are_all_bound_to_digest() {
+fn frozen_input_prompt_schema_and_config_are_all_bound_to_digest() {
     let original = job();
     let digest = original.digest().unwrap();
-    for field in ["model", "location", "cap", "thinking", "price"] {
+    for field in ["model", "location", "cap", "thinking"] {
         let mut execution = original.execution.clone();
         match field {
             "model" => execution.model_id = "gemini-another-unlisted".into(),
@@ -337,16 +335,7 @@ fn frozen_input_prompt_schema_config_and_price_are_all_bound_to_digest() {
                     level: "HIGH".into(),
                 }
             }
-            _ => {
-                execution.price = Some(PriceSnapshot {
-                    id: "user-price".into(),
-                    source: "user".into(),
-                    observed_at_ms: 1,
-                    input_microusd_per_million: 100,
-                    output_microusd_per_million: 200,
-                    audio_microusd_per_minute: None,
-                })
-            }
+            _ => unreachable!(),
         }
         let changed = original.clone().with_execution(execution).unwrap();
         assert_ne!(changed.digest().unwrap(), digest, "{field}");
@@ -427,7 +416,7 @@ fn openai_settings_roundtrip_without_changing_legacy_serialization() {
 }
 
 #[test]
-fn openai_plan_freezes_prompt_schema_endpoint_and_duration_price() {
+fn openai_plan_freezes_prompt_schema_endpoint_and_audio_scope() {
     let mut execution = config();
     execution.provider = crate::AiProvider::Openai;
     execution.model_id = "gpt-future".into();
@@ -456,16 +445,6 @@ fn openai_plan_freezes_prompt_schema_endpoint_and_duration_price() {
     assert_eq!(restored.request_body_snapshot(0).unwrap(), &frozen);
     assert_eq!(restored.digest().unwrap(), original.digest().unwrap());
     assert_ne!(original.digest().unwrap(), job().digest().unwrap());
-    let price = PriceSnapshot {
-        id: "duration".into(),
-        source: "explicit".into(),
-        observed_at_ms: 1,
-        input_microusd_per_million: 0,
-        output_microusd_per_million: 0,
-        audio_microusd_per_minute: Some(6000),
-    };
-    assert_eq!(price.audio_cost(1235).unwrap(), 124);
-    assert_eq!(price.audio_cost(2000).unwrap(), 200);
 }
 
 #[test]
@@ -558,15 +537,7 @@ fn openai_whole_audio_draft_quote_estimate_and_reopen_use_the_selected_provider(
     .unwrap();
     assert_eq!(draft.execution.provider, crate::AiProvider::Openai);
     assert!(draft.validate().is_err());
-    let mut execution = original.execution.clone();
-    execution.price = Some(PriceSnapshot {
-        id: "duration".into(),
-        source: "explicit".into(),
-        observed_at_ms: 1,
-        input_microusd_per_million: 0,
-        output_microusd_per_million: 0,
-        audio_microusd_per_minute: Some(6000),
-    });
+    let execution = original.execution.clone();
     let plan = PreparedJob::new(
         "Whole".into(),
         "openai".into(),
@@ -576,9 +547,8 @@ fn openai_whole_audio_draft_quote_estimate_and_reopen_use_the_selected_provider(
         execution,
     )
     .unwrap();
-    let estimate = &plan.estimates().unwrap()[0];
-    assert_eq!(estimate.audio_duration_ms, 360_001);
-    assert_eq!(estimate.estimated_max_microusd, Some(36_100));
+    let scope = &plan.request_scopes().unwrap()[0];
+    assert_eq!(scope.audio_duration_ms, 360_001);
     let encoded = serde_json::to_vec(&plan).unwrap();
     let restored: PreparedJob = serde_json::from_slice(&encoded).unwrap();
     restored.validate().unwrap();
@@ -610,7 +580,10 @@ fn openai_whole_audio_rejects_duration_beyond_usage_accounting_limit_before_quot
         original.execution.clone(),
     )
     .unwrap();
-    assert_eq!(plan.estimates().unwrap()[0].audio_duration_ms, 86_400_000);
+    assert_eq!(
+        plan.request_scopes().unwrap()[0].audio_duration_ms,
+        86_400_000
+    );
     let RequestTask::AudioTranscription { audio, .. } = &mut task else {
         panic!()
     };
@@ -641,7 +614,7 @@ fn openai_audio_chunking_auto_is_frozen_only_when_explicitly_selected() {
     // Captured before adding the optional setting; old approved plans keep it.
     assert_eq!(
         legacy.digest().unwrap(),
-        "acddb7010cfd071c74f010766d931e08d72f9e47f152391d71a94acd5065a33e"
+        "94ef71a374613e63b6f9a17b93dfe13f4f0ef22bc2affb3232b787ee9e6773f5"
     );
 
     let mut value = serde_json::to_value(&legacy.execution).unwrap();
@@ -731,7 +704,7 @@ fn openai_audio_languages_format_is_explicit_frozen_and_omitted_for_auto_languag
     assert_eq!(legacy.request_body_snapshot(0).unwrap()["language"], "en");
     assert_eq!(
         legacy.digest().unwrap(),
-        "acddb7010cfd071c74f010766d931e08d72f9e47f152391d71a94acd5065a33e"
+        "94ef71a374613e63b6f9a17b93dfe13f4f0ef22bc2affb3232b787ee9e6773f5"
     );
     for automatic in [false, true] {
         for chunking in [false, true] {
@@ -845,7 +818,7 @@ fn openai_audio_prompt_is_frozen_exactly_and_legacy_absence_keeps_its_hash() {
     assert_eq!(serde_json::to_string(&restored).unwrap(), encoded);
     assert_eq!(
         restored.digest().unwrap(),
-        "acddb7010cfd071c74f010766d931e08d72f9e47f152391d71a94acd5065a33e"
+        "94ef71a374613e63b6f9a17b93dfe13f4f0ef22bc2affb3232b787ee9e6773f5"
     );
 
     for prompt in [

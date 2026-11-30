@@ -1,4 +1,4 @@
-use super::{ImportWorkspace, Status, languages, workspace};
+use super::{ImportWorkspace, Status, WatchFiles, languages, workspace};
 use crate::ui::{
     session::{Route, Session, UiEvent},
     style::*,
@@ -39,6 +39,8 @@ pub(crate) struct ImportDialog {
     explanation: InputBinding,
     titles: BTreeMap<u64, InputBinding>,
     subscriptions: Vec<Subscription>,
+    watch_path: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+    language_options: bool,
 }
 impl ImportDialog {
     pub(super) fn new(
@@ -54,6 +56,13 @@ impl ImportDialog {
         let explanation =
             cx.new(|cx| InputState::new(window, cx).placeholder(language_placeholder));
         let mut subscriptions = vec![];
+        subscriptions.push(cx.subscribe_in(
+            &workspace,
+            window,
+            |this, _, event: &WatchFiles, window, cx| {
+                this.watch_files(event.0.clone(), window, cx);
+            },
+        ));
         subscriptions.push(
             cx.subscribe(&learning, |this, _, event: &InputEditsEvent, cx| {
                 if let Some((_, text)) = event.edits().last() {
@@ -80,6 +89,7 @@ impl ImportDialog {
         );
         subscriptions.push(cx.observe_in(&workspace, window, |this, _, window, cx| {
             this.sync(window, cx);
+            this.open_requested_media(window, cx);
             cx.notify();
         }));
         subscriptions.push(cx.subscribe_in(
@@ -106,6 +116,7 @@ impl ImportDialog {
                             input.set_placeholder(title_placeholder, window, cx)
                         });
                     }
+                    this.open_requested_media(window, cx);
                 }
                 cx.notify();
             },
@@ -123,9 +134,77 @@ impl ImportDialog {
             },
             titles: BTreeMap::new(),
             subscriptions,
+            watch_path: Default::default(),
+            language_options: false,
         };
         this.sync(window, cx);
         this
+    }
+    pub(super) fn watch_files(
+        &mut self,
+        paths: Option<Vec<String>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let shared = self.workspace.read(cx).shared.clone();
+        let target = self.watch_path.clone();
+        if let Some(paths) = paths {
+            *target.lock().unwrap() = (paths.len() == 1).then(|| paths[0].clone());
+            shared.add(paths, true);
+            self.open_requested_media(window, cx);
+        } else if shared.begin_picker() {
+            *target.lock().unwrap() = None;
+            self.session
+                .read(cx)
+                .backend
+                .host
+                .runtime()
+                .spawn(async move {
+                    let result = crate::commands::library::select_media_files().await;
+                    *target.lock().unwrap() = result
+                        .as_ref()
+                        .ok()
+                        .and_then(|paths| (paths.len() == 1).then(|| paths[0].clone()));
+                    shared.end_picker(result, true);
+                });
+        }
+    }
+
+    fn open_requested_media(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let view = self.workspace.read(cx).view();
+        if !view.ready || view.frozen || view.picking {
+            return;
+        }
+        let mut target = self.watch_path.lock().unwrap();
+        let Some(path) = target.as_ref() else {
+            return;
+        };
+        let pair = workspace::language_pair(&view.learning, &view.explanation);
+        let Some(row) = view.rows.iter().find(|row| {
+            row.language_pair == pair
+                && (row.input_path.eq_ignore_ascii_case(path)
+                    || row.path().eq_ignore_ascii_case(path))
+        }) else {
+            return;
+        };
+        if matches!(row.status, Status::Failed | Status::Invalid) {
+            *target = None;
+            return;
+        }
+        if let Some(media) = row.media_id.clone()
+            && self
+                .session
+                .read(cx)
+                .snapshot
+                .as_ref()
+                .is_some_and(|s| s.media.iter().any(|m| m.id == media))
+        {
+            *target = None;
+            let session = self.session.clone();
+            crate::desktop::dialog::close_then(window, cx, move |cx| {
+                session.update(cx, |session, cx| session.navigate(Route::Study(media), cx));
+            });
+        }
     }
     fn sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let view = self.workspace.read(cx).view();
@@ -207,8 +286,21 @@ impl Render for ImportDialog {
             .border_2().border_color(cx.theme().transparent)
             .drag_over::<ExternalPaths>(|style, _, _, cx| style.border_2().border_color(cx.theme().primary))
             .on_drop(cx.listener(|this,paths:&ExternalPaths,_,cx|{this.workspace.update(cx,|workspace,cx|workspace.add(paths.paths().iter().map(|path|path.to_string_lossy().into_owned()).collect(),true,cx));}))
-            .child(title(t("作品を追加","Add video or audio")))
+            .child(title("import-title", t("作品を追加","Add video or audio")))
             .child(muted(t("取り込みだけでは AI を実行しません。画面を閉じても取り込みと入力の保存は続きます。","Importing does not run AI. Work and autosave continue when this dialog closes.")))
+
+            .child(row().flex_wrap()
+                .child(button("import-pick").primary().label(t("動画・音声を選んで追加","Choose and add files")).accessibility_id("import-pick").disabled(disabled||view.picking||!view.ready)
+                    .on_click(cx.listener(|this,_,_,cx|{this.workspace.update(cx,|workspace,cx|workspace.pick(true,cx));})))
+                .child(button("import-review-files").label(t("タイトルを確認して追加","Review titles first")).accessibility_id("import-review-files").disabled(disabled||view.picking||!view.ready)
+                    .on_click(cx.listener(|this,_,_,cx|{this.workspace.update(cx,|workspace,cx|workspace.pick(false,cx));})))
+                .child(button("import-clear").label(t("一覧をクリア","Clear list")).accessibility_id("import-clear").disabled(disabled||busy)
+                    .on_click(cx.listener(|this,_,_,cx|{this.workspace.update(cx,|workspace,cx|workspace.clear(cx));}))))
+            .child(muted(t("MP4 · MKV · WEBM · MOV · AVI · MP3 · WAV · FLAC（ファイルをここへドロップできます）","MP4 · MKV · WEBM · MOV · AVI · MP3 · WAV · FLAC. Drop files anywhere in this dialog.")))
+            .child(button("import-language-options").ghost().self_start()
+                .label(format!("{} → {} · {}", languages::resolve(&view.learning), languages::resolve(&view.explanation), t("言語を変更", "Change languages")))
+                .on_click(cx.listener(|this,_,_,cx|{this.language_options = !this.language_options;cx.notify();})))
+            .when(self.language_options, |body| body
             .child(row().items_start()
                 .children([("learning",t("学習する言語","Learning language"),self.learning.state.clone(),view.learning.clone()),("explanation",t("説明・翻訳の言語","Explanation language"),self.explanation.state.clone(),view.explanation.clone())].into_iter().map(|(kind,label,input,raw)|{
                     let resolved = languages::resolve(&raw);
@@ -220,19 +312,12 @@ impl Render for ImportDialog {
                             compact_button(gpui_kit::SharedString::from(format!("import-language-{kind}-{code}"))).label(format!("{} · {code}",if ja{japanese}else{english})).accessibility_id(format!("import-{kind}-{code}")).selected(selected).disabled(disabled)
                                 .on_click(cx.listener(move|this,_,_,cx|{this.workspace.update(cx,|workspace,cx|workspace.languages((kind=="learning").then(||code.into()),(kind=="explanation").then(||code.into()),cx));}))
                         }))))
-                })))
-            .child(row().flex_wrap()
-                .child(button("import-pick").primary().label(t("動画・音声を選んで追加","Choose and add files")).accessibility_id("import-pick").disabled(disabled||view.picking||!view.ready)
-                    .on_click(cx.listener(|this,_,_,cx|{this.workspace.update(cx,|workspace,cx|workspace.pick(true,cx));})))
-                .child(button("import-review-files").label(t("タイトルを確認して追加","Review titles first")).accessibility_id("import-review-files").disabled(disabled||view.picking||!view.ready)
-                    .on_click(cx.listener(|this,_,_,cx|{this.workspace.update(cx,|workspace,cx|workspace.pick(false,cx));})))
-                .child(button("import-clear").label(t("一覧をクリア","Clear list")).accessibility_id("import-clear").disabled(disabled||busy)
-                    .on_click(cx.listener(|this,_,_,cx|{this.workspace.update(cx,|workspace,cx|workspace.clear(cx));}))))
-            .child(muted(t("MP4 · MKV · WEBM · MOV · AVI · MP3 · WAV · FLAC（ファイルをここへドロップできます）","MP4 · MKV · WEBM · MOV · AVI · MP3 · WAV · FLAC. Drop files anywhere in this dialog.")))
+                }))))
             .child(column().id("import-rows").flex_1().min_h(px(0.)).overflow_y_scroll().gap_2()
                 .when(view.rows.is_empty(),|body|body.child(muted(t("追加するローカルファイルを選択してください。","Choose local files to add."))))
                 .children(view.rows.iter().map(|item|{
                     let id=item.id;let status=match item.status {Status::Checking|Status::Validating=>t("ファイルを確認中…","Checking file…"),Status::Ready=>t("タイトルを確認し、下のボタンで追加","Review title, then add below"),Status::Queued|Status::Importing=>t("追加中…","Adding…"),Status::Imported=>t("追加しました","Added"),Status::Existing=>t("追加済み（既存の作品を維持）","Already in library · original preserved"),Status::Invalid=>t("読み込めないファイルです","This file cannot be imported"),Status::Failed=>t("追加できませんでした","Import failed")};
+                    let status_message = format!("{status}{}", item.reason.as_ref().map(|reason| format!(" · {}", reason_text(reason, ja))).unwrap_or_default());
                     let media=item.media_id.clone();let title_input=self.titles.get(&id).map(|binding|binding.state.clone());
                     column().id(("import-row",id as usize)).test_support().flex_shrink_0().p_3().gap_1().bg(cx.theme().background).border_1().border_color(cx.theme().border)
                         .child(row().justify_between().child(div().font_semibold().child(file_name(&item.input_path)))
@@ -240,11 +325,11 @@ impl Render for ImportDialog {
                                 .on_click(cx.listener(move|this,_,_,cx|{this.workspace.update(cx,|workspace,cx|workspace.remove(id,cx));}))))
                         .child(muted(item.input_path.clone()))
                         .when_some(title_input,|body,input|body.child(Input::new(&input).accessibility_id(format!("import-title-{id}")).aria_label(t("作品のタイトル","Media title")).disabled(disabled||!item.editable())))
-                        .child(column().id(("import-row-status",id as usize)).h(px(48.)).overflow_y_scroll().gap_1()
-                            .child(muted(format!("{status}{}",item.reason.as_ref().map(|reason|format!(" · {}",reason_text(reason,ja))).unwrap_or_default())))
+                        .child(column().id(("import-row-status",id as usize)).min_h(px(24.)).gap_1()
+                            .child(div().id(("import-file-status", id as usize)).role(gpui_kit::accesskit::Role::Label).accessibility_id(format!("import-status-{id}")).aria_value(status_message.clone()).child(muted(status_message)))
                             .when_some(item.error.as_deref(),|body,error|body.child(div().text_color(cx.theme().danger).child(error_text(error, ja)))))
-                        .child(div().h(px(36.)).children(media.map(|media|compact_button(("open-import",id as usize)).label(t("開く","Open")).accessibility_id(format!("import-open-{id}")).disabled(disabled)
-                            .on_click(cx.listener(move|this,_,window,cx|{let session=this.session.clone();let media=media.clone();crate::desktop::dialog::close_then(window,cx,move|cx|{session.update(cx,|session,cx|session.navigate(Route::Study(media),cx));});})))))
+                        .child(div().h(px(36.)).children(media.map(|media|compact_button(("open-import",id as usize)).label(t("再生","Play")).accessibility_id(format!("import-open-{id}")).disabled(disabled)
+                            .on_click(cx.listener(move|this,_,window,cx|{let session=this.session.clone();let media=media.clone();crate::desktop::dialog::close_then(window,cx,move|cx|{session.update(cx,|_,cx|cx.emit(UiEvent::PlayMedia(media)));});})))))
                 })))
             .when(!view.rows.is_empty(), |body| {
                 body.child(muted(if busy {
@@ -253,7 +338,7 @@ impl Render for ImportDialog {
                     format!("{completed} / {}", view.rows.len())
                 }))
             })
-            .child(div().id("import-error").h(px(36.)).flex_shrink_0().overflow_y_scroll()
+            .child(div().id("import-error").flex_shrink_0().min_w_0()
                 .children(view.error.as_deref().map(|error|div().text_color(cx.theme().danger).child(error_text(error, ja)))))
             .child(row().justify_between()
                 .child(button("close-import").label(t("閉じる","Close")).accessibility_id("import-close").on_click(|_,window,cx| { crate::desktop::dialog::request_close(window,cx); }))

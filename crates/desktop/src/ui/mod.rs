@@ -85,15 +85,39 @@ impl DesktopView {
         let sources = cx.new(|cx| source_editors::SourceEditors::new(backend.clone(), cx));
         let session = cx.new(|cx| Session::new(backend, cx));
         let library = cx.new(|cx| library::LibraryView::new(session.clone(), window, cx));
-        let cards =
-            cx.new(|cx| cards::CardsView::new(session.clone(), editors.clone(), false, window, cx));
-        let review =
-            cx.new(|cx| cards::CardsView::new(session.clone(), editors.clone(), true, window, cx));
+        let cards = cx.new(|cx| {
+            cards::CardsView::new(
+                session.clone(),
+                editors.clone(),
+                sources.clone(),
+                false,
+                window,
+                cx,
+            )
+        });
+        let review = cx.new(|cx| {
+            cards::CardsView::new(
+                session.clone(),
+                editors.clone(),
+                sources.clone(),
+                true,
+                window,
+                cx,
+            )
+        });
         let settings =
             cx.new(|cx| settings::SettingsView::new(session.clone(), editors.clone(), window, cx));
         let ai = cx.new(|cx| ai::AiView::new(session.clone(), editors.clone(), window, cx));
         let subscription =
             cx.subscribe_in(&session, window, |this, _, event: &UiEvent, window, cx| {
+                if let UiEvent::PlayMedia(id) = event {
+                    this.navigate(Route::Study(id.clone()), window, cx);
+                    if let Some(study) = &this.study
+                        && study.read(cx).media_id == *id
+                    {
+                        study.update(cx, |study, cx| study.request_play(cx));
+                    }
+                }
                 if let UiEvent::Navigate(route) = event {
                     this.navigate(route.clone(), window, cx);
                 }
@@ -119,6 +143,22 @@ impl DesktopView {
                 if let UiEvent::Ai { intent, cues } = event {
                     this.ai.update(cx, |ai, cx| {
                         ai.request_for_cues(intent.clone(), cues.clone(), window, cx)
+                    });
+                }
+                if let UiEvent::AiEstimateDiscarded(job_id) = event {
+                    this.ai.update(cx, |ai, cx| ai.job_deleted(job_id, cx));
+                }
+                if let UiEvent::AiApproved { source, job_id } = event
+                    && (this.activity_open
+                        || matches!(this.route, Route::Study(_))
+                            && this
+                                .study
+                                .as_ref()
+                                .is_some_and(|study| study.read(cx).ai_visible()))
+                    && this.ai.read(cx).current_panel() == Some(source)
+                {
+                    this.ai.update(cx, |ai, cx| {
+                        ai.open_approved_job(job_id.clone(), window, cx)
                     });
                 }
                 if let UiEvent::PrepareCandidate(request) = event {
@@ -178,17 +218,6 @@ impl DesktopView {
                         ai.rebind_request(continuation_id.clone(), cues.clone(), window, cx)
                     });
                 }
-                if let UiEvent::OpenSourceDraft(draft) = event
-                    && let Err(error) = source_form::open_saved(
-                        this.session.clone(),
-                        this.sources.clone(),
-                        draft.clone(),
-                        cx,
-                    )
-                {
-                    this.error = Some(error.to_string());
-                    cx.notify();
-                }
                 if matches!(event, UiEvent::Transfer) {
                     this.open_transfer(window, cx);
                 }
@@ -204,6 +233,22 @@ impl DesktopView {
                 {
                     this.editors
                         .update(cx, |editors, cx| editors.refresh_all(cx));
+                }
+            });
+        let panel_subscription =
+            cx.subscribe_in(&ai, window, |this, ai, _: &ai::PanelOpened, window, cx| {
+                if let Some(media) = ai.read(cx).panel_media(cx) {
+                    if this.activity_open {
+                        this.hide_activity(cx);
+                    }
+                    this.navigate(Route::Study(media.clone()), window, cx);
+                    if let Some(study) = &this.study
+                        && study.read(cx).media_id == media
+                    {
+                        study.update(cx, |study, cx| study.show_ai(ai.clone(), window, cx));
+                    }
+                } else {
+                    this.open_activity(window, cx);
                 }
             });
         let appearance =
@@ -279,7 +324,13 @@ impl DesktopView {
             activity_focus: cx.focus_handle(),
             error: None,
             _root: root,
-            _subscriptions: vec![subscription, appearance, activation, activity_errors],
+            _subscriptions: vec![
+                subscription,
+                panel_subscription,
+                appearance,
+                activation,
+                activity_errors,
+            ],
         }
     }
     fn exit_fullscreen(&mut self, cx: &mut Context<Self>) {
@@ -310,11 +361,12 @@ impl DesktopView {
             return;
         }
         if route == Route::Activity {
+            self.ai.update(cx, |ai, cx| ai.open_index(cx));
             self.open_activity(window, cx);
             return;
         }
         if self.activity_open {
-            self.activity_open = false;
+            self.close_activity(false, window, cx);
         }
         self.error = None;
         if !matches!(route, Route::Study(_)) && window.is_fullscreen() {
@@ -324,6 +376,10 @@ impl DesktopView {
             let previous = self.route.clone();
             self.session.update(cx, |session, _| {
                 session.review_return_route = Some(previous);
+                session.review_source = self
+                    .last_study_media
+                    .clone()
+                    .or_else(|| session.snapshot.as_ref()?.recently_watched.first().cloned());
             });
         }
         if let Route::Study(media) = &route {
@@ -375,6 +431,9 @@ impl DesktopView {
                     self.navigation_focus[index].focus(window, cx);
                 }
             }
+        }
+        if self.route != Route::Cards && route == Route::Cards {
+            self.cards.update(cx, |cards, cx| cards.enter_notebook(cx));
         }
         self.route = route;
         if self.route == Route::Library {
@@ -523,6 +582,12 @@ impl DesktopView {
     fn open_activity(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.ai.update(cx, |ai, cx| ai.entered(cx));
         self.activity_open = true;
+        if window.is_fullscreen() {
+            self.exit_fullscreen(cx);
+        }
+        if let Some(study) = &self.study {
+            study.update(cx, |study, cx| study.set_activity_visible(true, cx));
+        }
         let close_focus = self.activity_drawer.read(cx).close_focus();
         close_focus.focus(window, cx);
         cx.notify();
@@ -531,6 +596,7 @@ impl DesktopView {
         if self.activity_open {
             self.close_activity(true, window, cx);
         } else {
+            self.ai.update(cx, |ai, cx| ai.open_index(cx));
             self.open_activity(window, cx);
         }
     }
@@ -538,9 +604,21 @@ impl DesktopView {
         if !self.activity_open {
             return;
         }
-        self.activity_open = false;
+        self.hide_activity(cx);
+        let media = match &self.route {
+            Route::Study(id) if restore_focus => Some(id.as_str()),
+            _ => None,
+        };
+        self.ai.update(cx, |ai, cx| ai.return_from_index(media, cx));
         if restore_focus {
             self.activity_focus.focus(window, cx);
+        }
+        cx.notify();
+    }
+    fn hide_activity(&mut self, cx: &mut Context<Self>) {
+        self.activity_open = false;
+        if let Some(study) = &self.study {
+            study.update(cx, |study, cx| study.set_activity_visible(false, cx));
         }
         cx.notify();
     }
@@ -924,13 +1002,21 @@ impl DesktopView {
             cards::CardsView::new(
                 self.session.clone(),
                 self.editors.clone(),
+                self.sources.clone(),
                 false,
                 window,
                 cx,
             )
         });
         self.review = cx.new(|cx| {
-            cards::CardsView::new(self.session.clone(), self.editors.clone(), true, window, cx)
+            cards::CardsView::new(
+                self.session.clone(),
+                self.editors.clone(),
+                self.sources.clone(),
+                true,
+                window,
+                cx,
+            )
         });
         self.session
             .update(cx, |session, cx| session.reset_after_restore(cx));
@@ -1121,7 +1207,7 @@ impl Render for DesktopView {
                             style::row()
                                 .relative()
                                 .w(px(if icon_navigation {
-                                    200.
+                                    360.
                                 } else if compact {
                                     448.
                                 } else {
@@ -1133,13 +1219,13 @@ impl Render for DesktopView {
                                     [
                                         (
                                             "library",
-                                            session.text("ライブラリ", "Library"),
+                                            session.text("作品", "Library"),
                                             Route::Library,
                                             IconName::LibraryBig,
                                         ),
                                         (
                                             "cards",
-                                            session.text("フレーズ帳", "Phrases"),
+                                            session.text("学習ノート", "Study notebook"),
                                             Route::Cards,
                                             IconName::Layers,
                                         ),
@@ -1223,9 +1309,10 @@ impl Render for DesktopView {
                                                         .text_size(px(style::TEXT_LABEL))
                                                         .font_weight(FontWeight::MEDIUM)
                                                         .child(nav_icon)
-                                                        .when(!icon_navigation, |row| {
-                                                            row.child(label)
-                                                        }),
+                                                        .when(
+                                                            !icon_navigation || id != "settings",
+                                                            |row| row.child(label),
+                                                        ),
                                                 )
                                                 .accessibility_id(format!("nav-{id}"))
                                                 .on_click(cx.listener(
@@ -1393,27 +1480,37 @@ impl Render for DesktopView {
                             .items_stretch()
                             .gap_0()
                             .child(div().flex_1().min_w(px(0.)).min_h(px(0.)).child(content))
-                            .when(activity_reveal > 0., |shell| {
-                                shell.child(
-                                    div()
-                                        .id("activity-drawer-reveal")
-                                        .w(px(drawer_width * activity_reveal))
-                                        .h_full()
-                                        .flex_shrink_0()
-                                        .min_h(px(0.))
-                                        .overflow_hidden()
-                                        .border_l_1()
-                                        .border_color(cx.theme().border)
-                                        .child(
-                                            div().w(px(drawer_width)).h_full().min_h(px(0.)).child(
-                                                motion::interactive(
-                                                    self.activity_drawer.clone(),
-                                                    self.activity_open && !window.is_fullscreen(),
-                                                ),
+                            .when(
+                                activity_reveal > 0.
+                                    && !self
+                                        .study
+                                        .as_ref()
+                                        .is_some_and(|s| s.read(cx).ai_visible()),
+                                |shell| {
+                                    shell.child(
+                                        div()
+                                            .id("activity-drawer-reveal")
+                                            .w(px(drawer_width * activity_reveal))
+                                            .h_full()
+                                            .flex_shrink_0()
+                                            .min_h(px(0.))
+                                            .overflow_hidden()
+                                            .border_l_1()
+                                            .border_color(cx.theme().border)
+                                            .child(
+                                                div()
+                                                    .w(px(drawer_width))
+                                                    .h_full()
+                                                    .min_h(px(0.))
+                                                    .child(motion::interactive(
+                                                        self.activity_drawer.clone(),
+                                                        self.activity_open
+                                                            && !window.is_fullscreen(),
+                                                    )),
                                             ),
-                                        ),
-                                )
-                            }),
+                                    )
+                                },
+                            ),
                     )
                     .when_some(
                         self.error.clone().or(session.error.clone()),

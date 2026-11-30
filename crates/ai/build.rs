@@ -21,7 +21,7 @@ fn main() {
     assert!(url.starts_with("https://") && url.is_ascii());
     assert!(sha256.len() == 64 && sha256.bytes().all(|byte| byte.is_ascii_hexdigit()));
     let filename = format!("silero-v{version}-{sha256}.onnx");
-    let constants = [
+    let mut constants = [
         ("SILERO_MODEL_VERSION", version),
         ("SILERO_MODEL_URL", url),
         ("SILERO_MODEL_SHA256", sha256),
@@ -29,6 +29,12 @@ fn main() {
     ]
     .map(|(name, value)| format!("pub const {name}: &str = {value:?};\n"))
     .concat();
+    if env::var_os("CARGO_FEATURE_E2E_FIXTURES").is_some() {
+        let path = model["developmentPath"].as_str().unwrap();
+        constants.push_str(&format!(
+            "pub const SILERO_DEVELOPMENT_PATH: &str = {path:?};\n"
+        ));
+    }
     fs::write(
         PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("silero_model.rs"),
         constants,

@@ -107,6 +107,7 @@ pub(super) fn generated_segments(
             }
             surtitle_core::SubtitleSegment {
                 timing_precision: cue.timing_precision.clone(),
+                reading: cue.reading,
                 id: format!("{job_id}-{}", cue.id),
                 media_id: draft.media_id.clone(),
                 start_ms: cue.start_ms,
@@ -146,7 +147,7 @@ fn apply_progress_locked(state: &AppState, job_id: &str) -> Result<bool> {
     {
         return Ok(false);
     }
-    let (receipt, draft, _) = load_draft(state, &binding)?;
+    let (receipt, draft, _) = review::load_draft_with_source(state, &binding, false)?;
     validate_transcript_draft(&draft)?;
     let identity = verify_source_identity(state, &receipt, false)?;
     let received = draft
@@ -229,6 +230,16 @@ pub(crate) fn apply_completed(state: &AppState, job_id: &str) -> Result<bool> {
     if binding.progressive {
         let _review = lock(&state.ai_session.transcript_review)?;
         let binding = load_binding(state, job_id)?;
+        if state.ai.has_selected_recovery(job_id)?
+            && lock(&state.db)?
+                .transcript_adopted(job_id, &binding.job_digest)?
+                .is_none()
+            && !state
+                .ai
+                .transcript_application_recorded(job_id, &binding.job_digest)?
+        {
+            return Ok(false);
+        }
         if state
             .ai
             .transcript_application_recorded(job_id, &binding.job_digest)?
@@ -291,7 +302,7 @@ pub(crate) fn apply_completed(state: &AppState, job_id: &str) -> Result<bool> {
         state.ai.clear_job_issue(job_id)?;
         return Ok(false);
     }
-    let (receipt, draft, _) = load_draft(state, &binding)?;
+    let (receipt, draft, _) = review::load_draft_with_source(state, &binding, false)?;
     validate_transcript_draft(&draft)?;
     ensure!(
         draft.pending_ranges.is_empty(),
@@ -374,9 +385,9 @@ pub(crate) fn progress_ranges(
         .chunks
         .iter()
         .map(|chunk| {
-            let output = match state.ai.response(job_id, chunk.index)? {
+            let output = match state.ai.selected_transcript_reparse(job_id, chunk.index)? {
                 Some(output) => Some(output),
-                None => state.ai.selected_transcript_reparse(job_id, chunk.index)?,
+                None => state.ai.response(job_id, chunk.index)?,
             };
             let status = match output {
                 Some(ParsedOutput::Transcript { cues })

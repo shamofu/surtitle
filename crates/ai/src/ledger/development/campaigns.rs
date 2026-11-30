@@ -14,7 +14,6 @@ pub struct ValidationCampaignJob {
     pub request_body_sha256: String,
     pub execution: crate::ExecutionConfig,
     pub audio_duration_ms: u64,
-    pub reservation_microusd: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -26,8 +25,6 @@ pub struct ValidationCampaignQuote {
     pub jobs: Vec<ValidationCampaignJob>,
     pub max_requests: u64,
     pub max_audio_duration_ms: u64,
-    pub max_reservation_microusd: u64,
-    pub total_limit_microusd: u64,
     pub created_at_ms: i64,
     pub expires_at_ms: i64,
 }
@@ -38,8 +35,6 @@ pub struct ValidationCampaignApproval {
     pub digest: String,
     pub max_requests: u64,
     pub max_audio_duration_ms: u64,
-    pub max_reservation_microusd: u64,
-    pub total_limit_microusd: u64,
     pub expires_at_ms: i64,
 }
 
@@ -54,8 +49,6 @@ impl ValidationCampaignQuote {
             digest: self.digest.clone(),
             max_requests: self.max_requests,
             max_audio_duration_ms: self.max_audio_duration_ms,
-            max_reservation_microusd: self.max_reservation_microusd,
-            total_limit_microusd: self.total_limit_microusd,
             expires_at_ms: self.expires_at_ms,
         }
     }
@@ -95,8 +88,8 @@ fn job_binding(connection: &Connection, id: &str) -> Result<ValidationCampaignJo
     if plan.requests.len() != 1 || plan.digest()? != digest {
         return Err(AiError::PreparationChanged);
     }
-    let estimate = &plan.estimates()?[0];
-    if estimate.audio_duration_ms > 240_000 {
+    let scope = &plan.request_scopes()?[0];
+    if scope.audio_duration_ms > 240_000 {
         return Err(AiError::ApprovalRequired);
     }
     Ok(ValidationCampaignJob {
@@ -106,10 +99,7 @@ fn job_binding(connection: &Connection, id: &str) -> Result<ValidationCampaignJo
             plan.request_body_snapshot(0)?,
         )?),
         execution: plan.execution.clone(),
-        audio_duration_ms: estimate.audio_duration_ms,
-        reservation_microusd: estimate
-            .estimated_max_microusd
-            .ok_or(AiError::ApprovalRequired)?,
+        audio_duration_ms: scope.audio_duration_ms,
     })
 }
 
@@ -177,10 +167,7 @@ impl AiStore {
         let mut connection = self.connect()?;
         let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         initialize(&tx)?;
-        let total = validation_totals(&tx)?;
-        if !total.monetary_totals_complete {
-            return Err(AiError::ApprovalRequired);
-        }
+        validation_totals(&tx)?;
         let mut quote = ValidationCampaignQuote {
             id: uuid::Uuid::new_v4().to_string(),
             digest: String::new(),
@@ -188,8 +175,6 @@ impl AiStore {
             jobs: vec![],
             max_requests: jobs.len() as u64,
             max_audio_duration_ms: 0,
-            max_reservation_microusd: 0,
-            total_limit_microusd: total.total_limit_microusd,
             created_at_ms: at,
             expires_at_ms,
         };
@@ -208,18 +193,7 @@ impl AiStore {
                 .max_audio_duration_ms
                 .checked_add(job.audio_duration_ms)
                 .ok_or(AiError::PreparationChanged)?;
-            quote.max_reservation_microusd = quote
-                .max_reservation_microusd
-                .checked_add(job.reservation_microusd)
-                .ok_or(AiError::PreparationChanged)?;
             quote.jobs.push(job);
-        }
-        if total
-            .charged_or_held_microusd
-            .checked_add(quote.max_reservation_microusd)
-            .is_none_or(|n| n > total.total_limit_microusd)
-        {
-            return Err(AiError::BudgetExceeded("validation lifetime"));
         }
         quote.digest = quote.computed_digest()?;
         tx.execute(
@@ -259,7 +233,7 @@ impl AiStore {
     }
 
     /// This explicit operation records only the exact reviewed campaign. It does
-    /// not replace the fresh per-request digest and price approval at execution.
+    /// not replace the fresh per-request digest and send approval at execution.
     pub fn approve_validation_campaign(
         &self,
         id: &str,
@@ -268,21 +242,11 @@ impl AiStore {
         let mut connection = self.connect()?;
         let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let (quote, previous) = load(&tx, id)?;
-        let totals = validation_totals(&tx)?;
         if previous.is_some()
             || approval != quote.approval()
             || self.now_ms() >= quote.expires_at_ms
-            || totals.total_limit_microusd != quote.total_limit_microusd
-            || !totals.monetary_totals_complete
         {
             return Err(AiError::ApprovalRequired);
-        }
-        if totals
-            .charged_or_held_microusd
-            .checked_add(quote.max_reservation_microusd)
-            .is_none_or(|n| n > totals.total_limit_microusd)
-        {
-            return Err(AiError::BudgetExceeded("validation lifetime"));
         }
         tx.execute("UPDATE ai_validation_campaigns SET approval_json=?,approved_at_ms=? WHERE id=? AND approval_json IS NULL", params![serde_json::to_string(&approval)?, self.now_ms(), id])?;
         audit(
@@ -315,7 +279,6 @@ impl AiStore {
             || attempts != 0
             || approval.expires_at_ms <= self.now_ms()
             || approval.expires_at_ms > self.now_ms().saturating_add(30 * 60 * 1000)
-            || approval.max_reservation_microusd.is_none()
         {
             return Err(AiError::ApprovalRequired);
         }
@@ -324,7 +287,7 @@ impl AiStore {
             job_id: job_id.into(),
             approval,
             previous_attempts: 0,
-            audio_duration_ms: prepared.estimates()?[0].audio_duration_ms,
+            audio_duration_ms: prepared.request_scopes()?[0].audio_duration_ms,
             campaign: Some((campaign_id.into(), campaign_digest.into())),
         };
         scope.verify(&prepared, job_id, self.now_ms())?;
@@ -354,24 +317,22 @@ pub(super) fn check_campaign(
     if approval.is_none()
         || quote.digest != digest
         || at >= quote.expires_at_ms
-        || quote.total_limit_microusd != scope.approval.total_limit_microusd
         || job_campaign(connection, &scope.job_id)?.as_deref() != Some(id)
     {
         return Err(AiError::ApprovalRequired);
     }
-    let (mut count, mut audio, mut reserved) = (0u64, 0u64, 0u64);
+    let (mut count, mut audio) = (0u64, 0u64);
     for job in &quote.jobs {
-        let (attempts, amount): (u64, u64) = connection.query_row(
-            "SELECT COUNT(*),COALESCE(SUM(reserve_microusd),0) FROM ai_attempts WHERE job_id=?",
+        let attempts: u64 = connection.query_row(
+            "SELECT COUNT(*) FROM ai_attempts WHERE job_id=?",
             [&job.job_id],
-            |row| Ok((unsigned(row, 0)?, unsigned(row, 1)?)),
+            |row| unsigned(row, 0),
         )?;
         if attempts > 1 {
             return Err(AiError::ApprovalRequired);
         }
         count = count.saturating_add(attempts);
         audio = audio.saturating_add(job.audio_duration_ms.saturating_mul(attempts));
-        reserved = reserved.saturating_add(amount);
     }
     let extra = u64::from(reserving);
     if count + extra > quote.max_requests
@@ -380,13 +341,8 @@ pub(super) fn check_campaign(
         } else {
             0
         }) > quote.max_audio_duration_ms
-        || reserved.saturating_add(if reserving {
-            scope.approval.max_reservation_microusd.unwrap_or(u64::MAX)
-        } else {
-            0
-        }) > quote.max_reservation_microusd
     {
-        return Err(AiError::BudgetExceeded("validation campaign"));
+        return Err(AiError::ValidationLimit("validation campaign"));
     }
     Ok(())
 }

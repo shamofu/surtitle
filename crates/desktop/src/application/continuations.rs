@@ -71,23 +71,19 @@ impl AiContinuation {
                         ["vertex", "openai"].contains(&provider)
                             && ["transcription", "translation", "explanation", "vocabulary"]
                                 .contains(&purpose)
-                    }) && fields.len() <= 10
-                        && fields.iter().all(|(key, value)| {
-                            [
-                                "enabled",
-                                "manualPrice",
-                                "modelId",
-                                "transcriptionMode",
-                                "maxOutputTokens",
-                                "thinkingLevel",
-                                "thinkingBudget",
-                                "inputPrice",
-                                "outputPrice",
-                                "audioPrice",
-                            ]
-                            .contains(&key.as_str())
-                                && value.len() <= 4096
-                        })
+                    }) && fields.iter().all(|(key, value)| {
+                        [
+                            "enabled",
+                            "modelId",
+                            "transcriptionMode",
+                            "maxOutputTokens",
+                            "recommendedOutputTokens",
+                            "thinkingLevel",
+                            "thinkingBudget",
+                        ]
+                        .contains(&key.as_str())
+                            && value.len() <= 4096
+                    })
                 }),
             "Invalid unfinished model input"
         );
@@ -104,6 +100,19 @@ pub fn save(
 ) -> std::result::Result<AiContinuation, String> {
     (|| {
         continuation.validate()?;
+        let _review = lock(&state.ai_session.transcript_review)?;
+        if let Some(job) = &continuation.quote_id {
+            ensure!(
+                !state.ai.job_was_deleted(job)?,
+                "送信前の内容は削除されています / This prepared request was deleted"
+            );
+        }
+        if let Some(id) = &continuation.preparation_id {
+            ensure!(
+                !state.ai.preparation_was_deleted(id)?,
+                "準備済み音声は削除されています / Prepared audio was deleted"
+            );
+        }
         lock(&state.db)?.media(&continuation.media_id)?;
         continuation.updated_at_ms = chrono::Utc::now().timestamp_millis();
         state.preferences.update(|preferences| {
@@ -182,7 +191,6 @@ mod tests {
                 ("enabled".into(), "true".into()),
                 ("maxOutputTokens".into(), "4096.".into()),
                 ("thinkingBudget".into(), "-".into()),
-                ("inputPrice".into(), "1.".into()),
             ]
             .into(),
         );

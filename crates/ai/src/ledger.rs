@@ -5,6 +5,8 @@ use std::path::PathBuf;
 
 mod accounting;
 mod approval;
+mod deletion;
+pub use deletion::DeletedJobCleanup;
 mod dispatch;
 mod initialize;
 mod issues;
@@ -14,7 +16,7 @@ mod read;
 mod retries;
 mod settlement;
 pub use issues::JobIssue;
-pub use pacing::PacingStatus;
+pub use pacing::{PacingStatus, DEFAULT_PACING_INTERVAL_MS, MAX_PACING_INTERVAL_MS};
 pub use retries::{RetryPolicy, RetryStatus};
 
 mod transcript_evidence;
@@ -29,13 +31,6 @@ pub use development::{ValidationCampaignApproval, ValidationCampaignJob, Validat
 #[cfg(feature = "e2e-fixtures")]
 mod e2e_fixtures;
 
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
-pub struct BudgetLimits {
-    pub per_job_microusd: u64,
-    pub daily_microusd: u64,
-    pub monthly_microusd: u64,
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JobQuote {
     pub id: String,
@@ -45,21 +40,18 @@ pub struct JobQuote {
     pub credential_id: String,
     pub binding: PreparationBinding,
     pub state: String,
-    pub requests: Vec<RequestEstimate>,
-    pub estimated_max_microusd: Option<u64>,
-    pub additional_reservation_microusd: Option<u64>,
+    pub requests: Vec<RequestScope>,
+    pub usage: UsageTotals,
     pub remaining_ordinals: Vec<u32>,
     pub completed_requests: u32,
     #[serde(default)]
     pub request_counts: RequestCounts,
-    pub already_charged_or_held_microusd: u64,
     pub audio_duration_ms: u64,
     pub execution: ExecutionConfig,
     pub total_output_tokens: u64,
-    pub unpriced_attempts: u64,
+    #[serde(rename = "expiresAtMs")]
     pub quote_expires_at_ms: i64,
     pub created_at_ms: i64,
-    pub disclaimer: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -75,17 +67,23 @@ pub struct RequestCounts {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SpendSummary {
-    pub limits: BudgetLimits,
-    pub daily_charged_or_held_microusd: u64,
-    pub monthly_charged_or_held_microusd: u64,
-    pub daily_actual_charged_microusd: u64,
-    pub monthly_actual_charged_microusd: u64,
-    pub daily_held_microusd: u64,
-    pub monthly_held_microusd: u64,
+pub struct ProviderUsage {
+    pub totals: UsageTotals,
     pub unknown_attempts: Vec<AttemptSummary>,
-    pub unpriced_attempts: u64,
-    pub monetary_totals_complete: bool,
+}
+
+/// Sums cover only provider-reported usage. Duration-only and missing reports
+/// do not contribute synthetic token observations.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsageTotals {
+    pub started_sends: u64,
+    #[serde(default)]
+    pub unreported_sends: u64,
+    pub token_reports: u64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub duration_reports: u64,
+    pub audio_duration_ms: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -94,7 +92,6 @@ pub struct AttemptSummary {
     pub job_id: String,
     pub ordinal: u32,
     pub state: String,
-    pub held_or_charged_microusd: Option<u64>,
     pub created_at_ms: i64,
 }
 
@@ -103,13 +100,13 @@ pub struct AttemptSummary {
 pub struct ReservedRequest {
     /// Generation of the approval that reserved this exact attempt.
     pub approval_id: Option<String>,
+    pub(crate) previous_retry: Option<(String, i64)>,
     pub attempt_id: String,
     pub job_id: String,
     pub ordinal: u32,
     pub task: RequestTask,
     pub project_id: String,
     pub credential_id: String,
-    pub reserved_microusd: Option<u64>,
     pub execution: ExecutionConfig,
     pub body_snapshot: serde_json::Value,
 }
@@ -117,6 +114,8 @@ pub struct ReservedRequest {
 #[derive(Debug, Clone)]
 pub struct AiStore {
     path: PathBuf,
+    // Runtime copy of the user preference; observed provider deadlines live in SQLite.
+    pacing_interval: std::sync::Arc<std::sync::atomic::AtomicU64>,
     #[cfg(feature = "development-validation")]
     development: Option<std::sync::Arc<development::DevelopmentScope>>,
     #[cfg(any(test, feature = "test-support"))]

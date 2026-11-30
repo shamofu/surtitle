@@ -61,7 +61,7 @@ fn caption_and_transcript_expose_updated_text_and_only_visible_translations(
         .remove(0);
     cue.text = "Please take a seat.".into();
     cue.translation = Some("どうぞお座りください。".into());
-    Store::open(harness.root.path().join("learning.sqlite"))
+    Store::open(harness.root.path().join("data-v1/learning.sqlite"))
         .unwrap()
         .set_segments("ui-media", &[cue])
         .unwrap();
@@ -100,7 +100,7 @@ fn current_caption_accessible_values_follow_the_playback_clock(cx: &mut TestAppC
         translation: Some("どうぞお座りください。".into()),
         ..first.clone()
     };
-    Store::open(harness.root.path().join("learning.sqlite"))
+    Store::open(harness.root.path().join("data-v1/learning.sqlite"))
         .unwrap()
         .set_segments("ui-media", &[first, second])
         .unwrap();
@@ -115,6 +115,7 @@ fn current_caption_accessible_values_follow_the_playback_clock(cx: &mut TestAppC
     harness.wait_window(cx, harness.window, "ready seek action", |window| {
         window.find("forward-five").disabled() != Some(true)
     });
+    harness.pause_playback_at(cx, 0);
     cx.update_window(harness.window, |_, window, app| {
         window.click("caption-translation", app);
         assert_accessible_static_text(window, "caption-accessible-text", "Make yourself at home.");

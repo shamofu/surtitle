@@ -150,7 +150,12 @@ pub(super) fn create_audio_quote_selected(
             binding.repair_parent == parent,
             "repair parent metadata changed after its quote"
         );
-        if existing.prepared_job.execution == execution
+        if p.quote_generations
+            .get(&binding.job_id)
+            .copied()
+            .unwrap_or(0)
+            == generation
+            && existing.prepared_job.execution == execution
             && existing.prepared_job.requests == requests
             && (p.credential_for(provider).is_none()
                 || (p.credential_for(provider)
@@ -180,12 +185,6 @@ pub(super) fn create_audio_quote_selected(
                 )?;
             }
             let retry = quote.state != "prepared";
-            if !retry {
-                state.preferences.update(|p| {
-                    p.quote_generations.insert(quote.id.clone(), generation);
-                    Ok(())
-                })?;
-            }
             return crate::application::ai::quotes::quote_for_ui(state, quote, retry);
         }
     }
@@ -260,6 +259,13 @@ pub(super) fn save_quote_context(
         Ok(())
     })
 }
+pub fn delete_transcription_preparation(
+    state: AppState,
+    preparation_id: String,
+) -> std::result::Result<(), String> {
+    super::deletion::delete_preparation(&state, &preparation_id).map_err(err)
+}
+
 pub async fn create_transcription_quote(
     state: AppState,
     preparation_id: String,

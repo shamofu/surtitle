@@ -387,7 +387,7 @@ impl Render for ManualForm {
             ))
             .child(localized(
                 cx,
-                "手動編集は字幕区間として保存され、AI応答や単語時刻にはなりません。未確定の費用予約も変更しません。 / Manual edits remain local subtitle ranges; they do not become provider evidence or settle unknown costs.",
+                "手動編集は字幕区間として保存され、AI応答や単語時刻にはなりません。 / Manual edits remain local subtitle ranges; they do not become provider evidence.",
             ));
         for (index, inputs) in self.inputs.iter().enumerate() {
             content = content.child(
@@ -395,6 +395,7 @@ impl Render for ManualForm {
                     .gap_2()
                     .child(
                         row()
+                            .flex_wrap()
                             .child(
                                 Input::new(&inputs.start)
                                     .aria_label(locale_format!(
@@ -404,7 +405,8 @@ impl Render for ManualForm {
                                         index + 1
                                     ))
                                     .disabled(disabled)
-                                    .w(px(180.)),
+                                    .flex_1()
+                                    .min_w(px(96.)),
                             )
                             .child(
                                 Input::new(&inputs.end)
@@ -415,7 +417,8 @@ impl Render for ManualForm {
                                         index + 1
                                     ))
                                     .disabled(disabled)
-                                    .w(px(180.)),
+                                    .flex_1()
+                                    .min_w(px(96.)),
                             )
                             .child(
                                 Button::new(("remove-manual-row", index))

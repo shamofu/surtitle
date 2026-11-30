@@ -1,6 +1,6 @@
 //! Opt-in development qualification. A scoped store clone grants one reviewed
 //! immutable request; enabling the feature alone never unlocks desktop audio.
-use super::accounting::{read_job, unpriced_count};
+use super::accounting::read_job;
 use super::*;
 mod campaigns;
 pub use campaigns::{ValidationCampaignApproval, ValidationCampaignJob, ValidationCampaignQuote};
@@ -14,17 +14,11 @@ pub struct ValidationApproval {
     pub model: String,
     pub max_requests: u32,
     pub expires_at_ms: i64,
-    pub max_reservation_microusd: Option<u64>,
-    pub total_limit_microusd: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ValidationTotals {
-    pub total_limit_microusd: u64,
-    pub charged_or_held_microusd: u64,
-    pub unpriced_attempts: u64,
-    pub monetary_totals_complete: bool,
     pub max_requests: u64,
     pub attempted_requests: u64,
     pub remaining_requests: u64,
@@ -43,8 +37,6 @@ pub struct ValidationAttempt {
     pub job_id: String,
     pub ordinal: u32,
     pub state: String,
-    pub reserved_microusd: Option<u64>,
-    pub charged_microusd: Option<u64>,
     pub created_at_ms: i64,
     pub dispatched_at_ms: Option<i64>,
     pub settled_at_ms: Option<i64>,
@@ -52,7 +44,6 @@ pub struct ValidationAttempt {
     pub evidence: Option<serde_json::Value>,
     pub model_version: Option<String>,
     pub usage_state: String,
-    pub cost_state: String,
 }
 
 #[derive(Debug, Clone)]
@@ -72,8 +63,7 @@ impl DevelopmentScope {
             || at >= self.approval.expires_at_ms
             || plan.digest()? != self.approval.plan_digest
             || plan.execution.model_id != self.approval.model
-            || plan.estimates()?[0].audio_duration_ms > 240_000
-            || plan.estimates()?[0].estimated_max_microusd != self.approval.max_reservation_microusd
+            || plan.request_scopes()?[0].audio_duration_ms > 240_000
         {
             return Err(AiError::ApprovalRequired);
         }
@@ -83,18 +73,13 @@ impl DevelopmentScope {
 
 impl AiStore {
     /// Initialize the isolated validation database once. There is deliberately no
-    /// reset/update API: accepted unknown attempts remain spent across restarts,
+    /// reset/update API: attempts remain counted across restarts,
     /// retries, UTC days, and months.
-    pub fn initialize_validation_total(&self, limit_microusd: u64) -> Result<()> {
-        if limit_microusd == 0 || limit_microusd > 1_000_000_000_000 {
-            return Err(AiError::Invalid(
-                "Choose an explicit positive validation total".into(),
-            ));
-        }
+    pub fn initialize_validation_scope(&self) -> Result<()> {
         let mut connection = self.connect()?;
         let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute_batch("CREATE TABLE IF NOT EXISTS ai_validation_settings (
-            id INTEGER PRIMARY KEY CHECK(id=1), total_limit_microusd INTEGER NOT NULL CHECK(total_limit_microusd>0),
+            id INTEGER PRIMARY KEY CHECK(id=1),
             max_requests INTEGER NOT NULL CHECK(max_requests>0), max_audio_duration_ms INTEGER NOT NULL CHECK(max_audio_duration_ms>0)
         ); CREATE TABLE IF NOT EXISTS ai_validation_evidence (
             attempt_id TEXT PRIMARY KEY REFERENCES ai_attempts(id), evidence_json TEXT NOT NULL
@@ -111,9 +96,8 @@ impl AiStore {
             ));
         }
         tx.execute(
-            "INSERT INTO ai_validation_settings VALUES (1,?,?,?)",
+            "INSERT INTO ai_validation_settings VALUES (1,?,?)",
             params![
-                limit_microusd as i64,
                 MAX_VALIDATION_REQUESTS as i64,
                 MAX_VALIDATION_AUDIO_MS as i64
             ],
@@ -123,7 +107,7 @@ impl AiStore {
             self.now_ms(),
             "validation_total_initialized",
             None,
-            &limit_microusd.to_string(),
+            "request and audio limits",
         )?;
         tx.commit()?;
         Ok(())
@@ -135,42 +119,30 @@ impl AiStore {
 
     pub fn validation_attempts(&self) -> Result<Vec<ValidationAttempt>> {
         let connection = self.connect()?;
-        let mut statement = connection.prepare("SELECT a.id,a.job_id,a.ordinal,a.state,a.reserve_microusd,a.charged_microusd,a.created_at_ms,a.dispatched_at_ms,a.settled_at_ms,a.usage_json,e.evidence_json,a.model_version FROM ai_attempts a LEFT JOIN ai_validation_evidence e ON e.attempt_id=a.id ORDER BY a.created_at_ms,a.id")?;
+        let mut statement = connection.prepare("SELECT a.id,a.job_id,a.ordinal,a.state,a.created_at_ms,a.dispatched_at_ms,a.settled_at_ms,a.usage_json,e.evidence_json,a.model_version FROM ai_attempts a LEFT JOIN ai_validation_evidence e ON e.attempt_id=a.id ORDER BY a.created_at_ms,a.id")?;
         let rows = statement.query_map([], |row| {
-            let usage: Option<String> = row.get(9)?;
-            let evidence: Option<String> = row.get(10)?;
-            let reserved: Option<i64> = row.get(4)?;
-            let charged: Option<i64> = row.get(5)?;
+            let usage: Option<String> = row.get(7)?;
+            let evidence: Option<String> = row.get(8)?;
             let state: String = row.get(3)?;
             Ok(ValidationAttempt {
-                model_version: row.get(11)?,
-                usage_state: if state == "settled" && usage.is_some() {
-                    "known"
-                } else {
-                    "unknown"
-                }
-                .into(),
-                cost_state: if charged.is_some() {
-                    "calculated"
-                } else if reserved.is_some() {
-                    "held"
-                } else {
-                    "unpriced"
+                model_version: row.get(9)?,
+                usage_state: match (state.as_str(), usage.is_some()) {
+                    ("settled", true) => "known",
+                    ("settled", false) => "unreported",
+                    _ => "unknown",
                 }
                 .into(),
                 id: row.get(0)?,
                 job_id: row.get(1)?,
                 ordinal: row.get(2)?,
                 state: row.get(3)?,
-                reserved_microusd: row.get::<_, Option<i64>>(4)?.map(|n| n as u64),
-                charged_microusd: row.get::<_, Option<i64>>(5)?.map(|n| n as u64),
-                created_at_ms: row.get(6)?,
-                dispatched_at_ms: row.get(7)?,
-                settled_at_ms: row.get(8)?,
+                created_at_ms: row.get(4)?,
+                dispatched_at_ms: row.get(5)?,
+                settled_at_ms: row.get(6)?,
                 usage: usage
                     .and_then(|v| serde_json::from_str(&v).ok())
-                    .map(|v| sanitized_usage(&v))
-                    .unwrap_or_else(|| serde_json::json!({})),
+                    .map(|v| crate::vertex::sanitized_usage(&v))
+                    .unwrap_or(serde_json::Value::Null),
                 evidence: evidence.and_then(|v| serde_json::from_str(&v).ok()),
             })
         })?;
@@ -214,9 +186,6 @@ impl AiStore {
         let at = self.now_ms();
         if approval.expires_at_ms <= at
             || approval.expires_at_ms > at.saturating_add(30 * 60 * 1000)
-            || approval
-                .max_reservation_microusd
-                .is_some_and(|n| n > approval.total_limit_microusd)
         {
             return Err(AiError::ApprovalRequired);
         }
@@ -226,7 +195,7 @@ impl AiStore {
             |row| row.get(0),
         )?;
         let prepared = self.prepared_job(job_id)?;
-        let audio_duration_ms = prepared.estimates()?[0].audio_duration_ms;
+        let audio_duration_ms = prepared.request_scopes()?[0].audio_duration_ms;
         let scope = DevelopmentScope {
             job_id: job_id.into(),
             approval,
@@ -238,19 +207,15 @@ impl AiStore {
             return Err(AiError::ApprovalRequired);
         }
         scope.verify(&prepared, job_id, at)?;
-        let totals = self.validation_totals()?;
-        if totals.total_limit_microusd != scope.approval.total_limit_microusd {
-            return Err(AiError::ApprovalRequired);
-        }
+        self.validation_totals()?;
         let mut scoped = self.clone();
         scoped.development = Some(std::sync::Arc::new(scope));
         Ok(scoped)
     }
 
-    pub(super) fn check_development_budget(
+    pub(super) fn check_development_scope(
         &self,
         connection: &Connection,
-        additional: u64,
         reserving: bool,
     ) -> Result<()> {
         let Some(scope) = &self.development else {
@@ -272,12 +237,6 @@ impl AiStore {
             return Err(AiError::ApprovalRequired);
         }
         let totals = validation_totals(connection)?;
-        if scope.campaign.is_some() && !totals.monetary_totals_complete {
-            return Err(AiError::ApprovalRequired);
-        }
-        if totals.total_limit_microusd != scope.approval.total_limit_microusd {
-            return Err(AiError::ApprovalRequired);
-        }
         let additional_requests = u64::from(reserving);
         let additional_audio = if reserving {
             scope.audio_duration_ms
@@ -293,7 +252,7 @@ impl AiStore {
             .saturating_add(additional_requests)
             > totals.max_requests
         {
-            return Err(AiError::BudgetExceeded("validation request count"));
+            return Err(AiError::ValidationLimit("validation request count"));
         }
         if scope.campaign.is_none()
             && totals
@@ -301,33 +260,10 @@ impl AiStore {
                 .saturating_add(additional_audio)
                 > totals.max_audio_duration_ms
         {
-            return Err(AiError::BudgetExceeded("validation audio duration"));
-        }
-        if totals
-            .charged_or_held_microusd
-            .checked_add(additional)
-            .is_none_or(|n| n > totals.total_limit_microusd)
-        {
-            return Err(AiError::BudgetExceeded("validation lifetime"));
+            return Err(AiError::ValidationLimit("validation audio duration"));
         }
         Ok(())
     }
-}
-
-fn sanitized_usage(usage: &serde_json::Value) -> serde_json::Value {
-    let mut kept = serde_json::Map::new();
-    for name in [
-        "promptTokenCount",
-        "candidatesTokenCount",
-        "thoughtsTokenCount",
-        "totalTokenCount",
-        "cachedContentTokenCount",
-    ] {
-        if let Some(value) = usage.get(name).and_then(serde_json::Value::as_u64) {
-            kept.insert(name.into(), value.into());
-        }
-    }
-    serde_json::Value::Object(kept)
 }
 
 fn sanitized_evidence(response: &serde_json::Value) -> serde_json::Value {
@@ -366,7 +302,11 @@ fn sanitized_evidence(response: &serde_json::Value) -> serde_json::Value {
         }
         omitted |= parts.len() > 32;
     }
-    let mut evidence = json!({"usage":sanitized_usage(&response["usageMetadata"]),"audioTranscriptions":transcriptions,"candidateDiagnostics":diagnostics,"evidenceTruncated":omitted});
+    let usage = response
+        .get("usageMetadata")
+        .filter(|report| !report.is_null())
+        .map(crate::vertex::sanitized_usage);
+    let mut evidence = json!({"usage":usage,"audioTranscriptions":transcriptions,"candidateDiagnostics":diagnostics,"evidenceTruncated":omitted});
     if serde_json::to_vec(&evidence).map_or(true, |bytes| bytes.len() > 1024 * 1024) {
         evidence["audioTranscriptions"] = json!([]);
         evidence["evidenceTruncated"] = json!(true);
@@ -459,19 +399,6 @@ fn diagnostic_text(text: &str, remaining: &mut usize) -> (String, bool) {
 }
 
 fn validation_totals(connection: &Connection) -> Result<ValidationTotals> {
-    let total: i64 = connection.query_row(
-        "SELECT total_limit_microusd FROM ai_validation_settings WHERE id=1",
-        [],
-        |row| row.get(0),
-    )?;
-    let spent: i64 = connection.query_row(
-        "SELECT COALESCE(SUM(COALESCE(charged_microusd,reserve_microusd)),0) FROM ai_attempts",
-        [],
-        |row| row.get(0),
-    )?;
-    if total <= 0 || spent < 0 {
-        return Err(AiError::Invalid("Invalid validation budget state".into()));
-    }
     let (max_requests, max_audio_duration_ms): (u32, u64) = connection.query_row(
         "SELECT max_requests,max_audio_duration_ms FROM ai_validation_settings WHERE id=1",
         [],
@@ -493,18 +420,14 @@ fn validation_totals(connection: &Connection) -> Result<ValidationTotals> {
             .get(ordinal as usize)
             .ok_or(AiError::PreparationChanged)?;
         attempted_requests = attempted_requests.saturating_add(1);
-        attempted_audio_duration_ms =
-            attempted_audio_duration_ms.saturating_add(task.estimate(ordinal)?.audio_duration_ms);
+        attempted_audio_duration_ms = attempted_audio_duration_ms
+            .saturating_add(task.request_scope(ordinal)?.audio_duration_ms);
     }
     let (campaign_attempted_requests, campaign_audio) = campaigns::attempt_totals(connection)?;
     let legacy_attempted_requests = attempted_requests.saturating_sub(campaign_attempted_requests);
     let legacy_attempted_audio_duration_ms =
         attempted_audio_duration_ms.saturating_sub(campaign_audio);
     Ok(ValidationTotals {
-        unpriced_attempts: unpriced_count(connection, None)?,
-        monetary_totals_complete: unpriced_count(connection, None)? == 0,
-        total_limit_microusd: total as u64,
-        charged_or_held_microusd: spent as u64,
         max_requests: max_requests as u64,
         attempted_requests,
         remaining_requests: (max_requests as u64).saturating_sub(legacy_attempted_requests),
@@ -524,14 +447,7 @@ mod tests {
     pub(super) fn setup() -> (tempfile::TempDir, AiStore, JobQuote) {
         let directory = tempfile::tempdir().unwrap();
         let store = AiStore::open(directory.path().join("validation.sqlite")).unwrap();
-        store.initialize_validation_total(2_000_000).unwrap();
-        store
-            .set_budget(BudgetLimits {
-                per_job_microusd: 2_000_000,
-                daily_microusd: 2_000_000,
-                monthly_microusd: 2_000_000,
-            })
-            .unwrap();
+        store.initialize_validation_scope().unwrap();
         let quote = store
             .prepare(PreparedJob::fixture(
                 "Development audio validation".into(),
@@ -564,25 +480,21 @@ mod tests {
             model: TRANSCRIBE_MODEL.into(),
             max_requests: 1,
             expires_at_ms: TEST_NOW_MS + 60_000,
-            max_reservation_microusd: q.estimated_max_microusd,
-            total_limit_microusd: 2_000_000,
         }
     }
     #[test]
     fn ordinary_audio_scope_is_explicit_and_development_limits_remain_separate() {
         let (_directory, store, quote) = setup();
         assert!(store
-            .approve_scope(&quote.id, &quote.digest, false, false)
+            .approve_scope(&quote.id, &quote.digest, false)
             .is_err());
         assert!(store.reserve_next(&quote.id).is_err());
-        assert!(store
-            .approve_scope(&quote.id, &quote.digest, false, true)
-            .is_err());
+        assert!(store.approve_scope(&quote.id, &quote.digest, true).is_err());
         let scoped = store
             .with_development_validation(&quote.id, approval(&quote))
             .unwrap();
         scoped
-            .approve_scope(&quote.id, &quote.digest, false, true)
+            .approve_scope(&quote.id, &quote.digest, true)
             .unwrap();
         let reservation = scoped.reserve_next(&quote.id).unwrap().unwrap();
         assert!(store.validate_dispatch(&reservation).is_err());
@@ -601,7 +513,7 @@ mod tests {
             .with_development_validation(&quote.id, approval(&quote))
             .unwrap();
         scoped
-            .approve_scope(&quote.id, &quote.digest, false, true)
+            .approve_scope(&quote.id, &quote.digest, true)
             .unwrap();
         let reserved = scoped.reserve_next(&quote.id).unwrap().unwrap();
         scoped.validate_dispatch(&reserved).unwrap();
@@ -615,15 +527,13 @@ mod tests {
     #[test]
     fn permit_rejects_wrong_digest_model_count_expiry_and_reservation() {
         let (_directory, store, quote) = setup();
-        for mutate in 0..6 {
+        for mutate in 0..4 {
             let mut permit = approval(&quote);
             match mutate {
                 0 => permit.plan_digest = crate::sha256_bytes(b"other"),
                 1 => permit.model = AUDIO_MODEL.into(),
                 2 => permit.max_requests = 2,
-                3 => permit.expires_at_ms = TEST_NOW_MS,
-                4 => permit.max_reservation_microusd = Some(1),
-                _ => permit.total_limit_microusd += 1,
+                _ => permit.expires_at_ms = TEST_NOW_MS,
             }
             assert!(store
                 .with_development_validation(&quote.id, permit)
@@ -697,12 +607,11 @@ mod tests {
             let totals = store.validation_totals().unwrap();
             assert_eq!(totals.attempted_requests, 2);
             assert_eq!(totals.attempted_audio_duration_ms, 2000);
-            assert_eq!(totals.charged_or_held_microusd, 0);
             let next = store
                 .with_development_validation(&quote.id, approval(&quote))
                 .unwrap();
             assert!(
-                matches!(next.reapprove(&quote.id,&quote.digest),Err(AiError::BudgetExceeded(which)) if which == expected_error)
+                matches!(next.reapprove(&quote.id,&quote.digest),Err(AiError::ValidationLimit(which)) if which == expected_error)
             );
         }
     }
@@ -797,46 +706,5 @@ mod tests {
             32
         );
         assert_eq!(evidence["evidenceTruncated"], true);
-    }
-    #[test]
-    fn lifetime_budget_survives_acknowledgement_restart_and_month_boundary() {
-        let (directory, store, quote) = setup();
-        let scoped = store
-            .with_development_validation(&quote.id, approval(&quote))
-            .unwrap();
-        scoped.approve(&quote.id, &quote.digest).unwrap();
-        let reservation = scoped.reserve_next(&quote.id).unwrap().unwrap();
-        scoped.mark_unknown(&reservation.attempt_id).unwrap();
-        scoped.acknowledge_unknown(&reservation.attempt_id).unwrap();
-        let reopened = AiStore::open(directory.path().join("validation.sqlite")).unwrap();
-        reopened.set_test_time(TEST_NOW_MS + 24 * 24 * 60 * 60 * 1000);
-        assert_eq!(
-            reopened
-                .validation_totals()
-                .unwrap()
-                .charged_or_held_microusd,
-            reservation.reserved_microusd.unwrap()
-        );
-        assert!(reopened.initialize_validation_total(4_000_000).is_err());
-        // Old unknowns keep consuming the lifetime pool, independently of daily
-        // and monthly totals and independently of explicit acknowledgement.
-        let connection = reopened.connect().unwrap();
-        connection
-            .execute(
-                "UPDATE ai_validation_settings SET total_limit_microusd=?",
-                [reservation.reserved_microusd.unwrap() as i64],
-            )
-            .unwrap();
-        let mut next = approval(&quote);
-        next.expires_at_ms = reopened.now_ms() + 60_000;
-        next.total_limit_microusd = reservation.reserved_microusd.unwrap();
-        let retry = reopened
-            .with_development_validation(&quote.id, next)
-            .unwrap();
-        retry.refresh_quote(&quote.id).unwrap();
-        assert!(matches!(
-            retry.reapprove(&quote.id, &quote.digest),
-            Err(AiError::BudgetExceeded("validation lifetime"))
-        ));
     }
 }

@@ -25,6 +25,7 @@ use gpui_kit::component::{
     menu::{DropdownMenu, PopupMenuItem},
     progress::Progress,
     resizable::{HandleEdge, resize_handle},
+    scroll::ScrollableElement as _,
     slider::{SliderEvent, SliderState, SliderValue},
 };
 use gpui_kit::{
@@ -39,7 +40,7 @@ mod panels;
 use controls::{PendingControl, WheelSteps};
 use panels::{BoundCandidate, CompanionMotion, CompanionTab};
 
-const RAIL_OUTER_WIDTH: f32 = 52.;
+const RAIL_OUTER_WIDTH: f32 = 100.;
 const COMPANION_MIN_WIDTH: f32 = 280.;
 const COMPANION_MAX_WIDTH: f32 = 560.;
 
@@ -51,6 +52,55 @@ impl gpui_kit::Render for CompanionResizeDrag {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         gpui_kit::Empty
     }
+}
+
+/// Bring a control row into the short Watch viewport when its first keyboard
+/// or accessibility focus arrives. Mouse-wheel scrolling remains independent.
+fn reveal_focused_controls<
+    T: gpui_kit::InteractiveElement + gpui_kit::ParentElement + gpui_kit::Styled,
+>(
+    row: T,
+    id: &'static str,
+    scroll: &gpui_kit::ScrollHandle,
+    window: &mut Window,
+    cx: &mut gpui_kit::App,
+) -> T {
+    use std::{cell::RefCell, rc::Rc};
+    let state = window.use_keyed_state(id, cx, |_, cx| {
+        (
+            cx.focus_handle(),
+            Rc::new(RefCell::new(None::<gpui_kit::FocusHandle>)),
+        )
+    });
+    let (focus, previous) = state.read(cx).clone();
+    let scroll = scroll.clone();
+    row.track_focus(&focus).relative().child(
+        canvas(
+            move |rect, window, cx| {
+                let current = window
+                    .focused(cx)
+                    .filter(|_| focus.contains_focused(window, cx));
+                if previous.replace(current.clone()) == current || current.is_none() {
+                    return;
+                }
+                let viewport = scroll.bounds();
+                let delta = if rect.top() < viewport.top() {
+                    viewport.top() - rect.top()
+                } else if rect.bottom() > viewport.bottom() {
+                    viewport.bottom() - rect.bottom()
+                } else {
+                    return;
+                };
+                let mut offset = scroll.offset();
+                offset.y += delta;
+                scroll.set_offset(offset);
+                window.request_animation_frame();
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .inset_0(),
+    )
 }
 
 pub(crate) struct StudyView {
@@ -80,6 +130,8 @@ pub(crate) struct StudyView {
     companion_header_focus: gpui_kit::FocusHandle,
     companion_focus: [gpui_kit::FocusHandle; 5],
     companion_visible: bool,
+    narrow_reading: bool,
+    watch_scroll: gpui_kit::ScrollHandle,
     pub(super) companion_custom_width: Option<f32>,
     looping: Option<(u64, u64)>,
     selection_source: Option<String>,
@@ -95,6 +147,13 @@ pub(crate) struct StudyView {
     segments_loaded: bool,
     applied_scroll_target: Option<super::session::StudyTarget>,
     load_succeeded: bool,
+    play_when_ready: bool,
+    capturing: bool,
+    captured: Option<surtitle_core::EditorDraftVersion>,
+    already_captured: bool,
+    embedded_ai: Option<Entity<super::ai::AiView>>,
+    extracting_subtitles: bool,
+    embedded_tracks: Option<(String, Vec<crate::application::media_tools::MediaStream>)>,
     load_error: Option<String>,
     dismissed_player_error: Option<String>,
     has_marked: bool,
@@ -102,6 +161,7 @@ pub(crate) struct StudyView {
     loop_revision: u64,
     empty_issues: Vec<surtitle_core::TranscriptIssueRecord>,
     companion_open: bool,
+    activity_visible: bool,
     companion_tab: CompanionTab,
     companion_motion: CompanionMotion,
     viewport_size: Option<gpui_kit::Size<gpui_kit::Pixels>>,
@@ -218,6 +278,7 @@ impl StudyView {
                         this.refresh_candidates(cx);
                     }
                     UiEvent::Playback => {
+                        this.start_requested_playback(cx);
                         if !this.load_succeeded
                             || this.session.read(cx).player.media_id.as_deref()
                                 != Some(this.media_id.as_str())
@@ -272,6 +333,15 @@ impl StudyView {
                     }
                     UiEvent::SurfaceClick => {
                         this.surface_click(window, cx);
+                    }
+                    UiEvent::CloseStudyAi if this.embedded_ai.is_some() => {
+                        let was_visible = this.ai_visible();
+                        this.embedded_ai = None;
+                        if was_visible {
+                            this.select_companion(CompanionTab::Transcript, window, cx);
+                        } else {
+                            cx.notify();
+                        }
                     }
                     UiEvent::Snapshot => {
                         let placeholder =
@@ -337,13 +407,27 @@ impl StudyView {
             segments_loaded: false,
             applied_scroll_target: None,
             load_succeeded: false,
+            play_when_ready: false,
+            capturing: false,
+            captured: None,
+            already_captured: false,
+            embedded_ai: None,
+            extracting_subtitles: false,
+            embedded_tracks: None,
             load_error: None,
             dismissed_player_error: None,
             has_marked: false,
             loop_source: None,
             loop_revision: 0,
             empty_issues: vec![],
-            companion_open: memo.as_ref().is_none_or(|memo| memo.companion_open),
+            activity_visible: false,
+            companion_open: memo
+                .as_ref()
+                .map_or(window.viewport_size().width >= px(980.), |memo| {
+                    memo.companion_open
+                }),
+            narrow_reading: false,
+            watch_scroll: Default::default(),
             companion_tab: CompanionTab::Transcript,
             companion_motion: CompanionMotion::new(CompanionTab::Transcript),
             viewport_size: None,
@@ -389,6 +473,11 @@ impl StudyView {
         run(&backend, cx, task, |this, result, cx| {
             this.load_succeeded = result.is_ok();
             this.load_error = result.err();
+            if this.load_succeeded {
+                this.start_requested_playback(cx);
+            } else {
+                this.play_when_ready = false;
+            }
             this.apply_pending_study_target(None, cx);
         });
     }
@@ -432,6 +521,7 @@ impl StudyView {
                                         && old.text == new.text
                                         && old.status == new.status
                                         && old.timing_precision == new.timing_precision
+                                        && old.reading == new.reading
                                 })
                             })
                         }) {
@@ -477,6 +567,40 @@ impl StudyView {
         self.load_succeeded
             && player.ready
             && player.media_id.as_deref() == Some(self.media_id.as_str())
+    }
+    pub(super) fn request_play(&mut self, cx: &mut Context<Self>) {
+        self.play_when_ready = true;
+        self.start_requested_playback(cx);
+    }
+
+    fn start_requested_playback(&mut self, cx: &mut Context<Self>) {
+        if self.play_when_ready && self.playback_ready(cx) && !self.sources.read(cx).frozen() {
+            self.play_when_ready = false;
+            self.control("play", None, cx);
+        }
+    }
+
+    pub(super) fn show_ai(
+        &mut self,
+        ai: Entity<super::ai::AiView>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if ai.read(cx).panel_media(cx).as_deref() == Some(self.media_id.as_str()) {
+            if window.is_fullscreen() {
+                self.control("fullscreen", Some(0.), cx);
+            }
+            self.select_companion(CompanionTab::Transcription, window, cx);
+            self.embedded_ai = Some(ai);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn ai_visible(&self) -> bool {
+        self.embedded_ai.is_some()
+            && self.companion_open
+            && self.companion_tab == CompanionTab::Transcription
+            && !self.activity_visible
     }
     #[cfg(test)]
     pub(super) fn mark_load_succeeded_for_test(&mut self, cx: &mut Context<Self>) {
@@ -727,10 +851,20 @@ impl StudyView {
                 return;
             };
             self.loop_source = Some(cues.iter().map(|cue| (*cue).clone()).collect());
-            Some((start, cues.iter().map(|cue| cue.end_ms).max().unwrap()))
+            if let [cue] = cues.as_slice() {
+                let [from, to] = cue.listen_range();
+                Some((from, to))
+            } else {
+                Some((start, cues.iter().map(|cue| cue.end_ms).max().unwrap()))
+            }
         };
         self.set_loop(range, cx);
     }
+    pub(super) fn set_activity_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
+        self.activity_visible = visible;
+        cx.notify();
+    }
+
     fn set_loop(&mut self, range: Option<(u64, u64)>, cx: &mut Context<Self>) {
         self.loop_revision += 1;
         let revision = self.loop_revision;
@@ -817,6 +951,87 @@ impl StudyView {
             },
         );
     }
+    fn choose_embedded(&mut self, cx: &mut Context<Self>) {
+        if self.sources.read(cx).frozen() || self.extracting_subtitles || !self.segments.is_empty()
+        {
+            return;
+        }
+        let Some(signature) = self.current_media_signature(cx) else {
+            return;
+        };
+        self.extracting_subtitles = true;
+        let backend = self.session.read(cx).backend.clone();
+        let state = backend.state.clone();
+        let media = self.media_id.clone();
+        run(
+            &backend,
+            cx,
+            async move { commands::media_tools::list_media_streams(&state, media, None).await },
+            move |this, result, cx| {
+                this.extracting_subtitles = false;
+                if this.current_media_signature(cx).as_ref() != Some(&signature) {
+                    return;
+                }
+                match result {
+                    Ok(streams) => {
+                        let tracks: Vec<_> = streams
+                            .into_iter()
+                            .filter(|track| track.kind == "subtitle" && track.supported_text)
+                            .collect();
+                        let single = (tracks.len() == 1).then(|| tracks[0].index);
+                        this.embedded_tracks = Some((signature, tracks));
+                        if let Some(index) = single {
+                            this.import_embedded(index, cx);
+                        }
+                    }
+                    Err(error) => this.error = Some(error),
+                }
+            },
+        );
+    }
+
+    fn import_embedded(&mut self, index: u32, cx: &mut Context<Self>) {
+        if self.extracting_subtitles || !self.segments.is_empty() || self.sources.read(cx).frozen()
+        {
+            return;
+        }
+        let Some((signature, tracks)) = &self.embedded_tracks else {
+            return;
+        };
+        if self.current_media_signature(cx).as_ref() != Some(signature)
+            || !tracks.iter().any(|track| track.index == index)
+        {
+            return;
+        }
+        self.extracting_subtitles = true;
+        let backend = self.session.read(cx).backend.clone();
+        let state = backend.state.clone();
+        let media = self.media_id.clone();
+        run(
+            &backend,
+            cx,
+            async move {
+                commands::media_tools::extract_embedded_subtitles(
+                    &state,
+                    media,
+                    index,
+                    Some(false),
+                    None,
+                )
+                .await
+            },
+            |this, result, cx| {
+                this.extracting_subtitles = false;
+                match result {
+                    Ok(()) => {
+                        this.embedded_tracks = None;
+                        this.refresh(cx);
+                    }
+                    Err(error) => this.error = Some(error),
+                }
+            },
+        );
+    }
     fn listen_issue(&mut self, start: u64, end: u64, cx: &mut Context<Self>) {
         if self.sources.read(cx).frozen() || !self.playback_ready(cx) {
             return;
@@ -872,10 +1087,11 @@ impl StudyView {
         self.save_study_memo(cx);
         self.control("pause", None, cx);
     }
-    fn edit_source(&mut self, kind: &str, window: &mut Window, cx: &mut Context<Self>) {
-        if self.sources.read(cx).frozen() {
-            return;
-        }
+    fn phrase_selection(
+        &self,
+        window: &mut Window,
+        cx: &mut gpui_kit::App,
+    ) -> (Vec<SubtitleSegment>, Option<String>) {
         let current = self.current_caption(cx);
         let selected: Vec<_> = if self.selected.is_empty() {
             current.into_iter().collect()
@@ -892,6 +1108,13 @@ impl StudyView {
         } else {
             None
         };
+        (cues, term)
+    }
+    fn edit_source(&mut self, kind: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.sources.read(cx).frozen() {
+            return;
+        }
+        let (cues, term) = self.phrase_selection(window, cx);
         if let Err(error) = super::source_form::open_with_term(
             self.session.clone(),
             self.sources.clone(),
@@ -903,6 +1126,85 @@ impl StudyView {
             self.error = Some(error.to_string());
             cx.notify();
         }
+    }
+    fn capture_phrase(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (cues, term) = self.phrase_selection(window, cx);
+        self.capture(cues, term, cx);
+    }
+
+    fn capture(
+        &mut self,
+        cues: Vec<SubtitleSegment>,
+        term: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.capturing || self.sources.read(cx).frozen() || cues.is_empty() {
+            return;
+        }
+        let backend = self.session.read(cx).backend.clone();
+        let state = backend.state.clone();
+        self.capturing = true;
+        run(
+            &backend,
+            cx,
+            async move {
+                tokio::task::spawn_blocking(move || {
+                    commands::editor_drafts::capture_candidate(&state, cues, term)
+                })
+                .await
+                .map_err(|error| error.to_string())?
+            },
+            |this, result, cx| {
+                this.capturing = false;
+                match result {
+                    Ok((view, created)) => this.candidate_saved(view, created),
+                    Err(error) => this.error = Some(error),
+                }
+                cx.notify();
+            },
+        );
+    }
+
+    fn candidate_saved(&mut self, view: surtitle_core::EditorDraftView, created: bool) {
+        self.already_captured = !created;
+        self.captured = created.then_some(surtitle_core::EditorDraftVersion {
+            id: view.draft.id,
+            version: view.draft.version,
+        });
+        self.error = None;
+    }
+
+    fn undo_capture(&mut self, cx: &mut Context<Self>) {
+        if self.capturing || self.sources.read(cx).frozen() {
+            return;
+        }
+        let Some(reference) = self.captured.clone() else {
+            return;
+        };
+        let backend = self.session.read(cx).backend.clone();
+        let state = backend.state.clone();
+        self.capturing = true;
+        run(
+            &backend,
+            cx,
+            async move {
+                tokio::task::spawn_blocking(move || {
+                    commands::editor_drafts::delete_editor_draft(&state, reference)
+                })
+                .await
+                .map_err(|error| error.to_string())?
+            },
+            |this, result, _| {
+                this.capturing = false;
+                match result {
+                    Ok(()) => {
+                        this.captured = None;
+                        this.error = None;
+                    }
+                    Err(error) => this.error = Some(error),
+                }
+            },
+        );
     }
     fn current_caption(&self, cx: &gpui_kit::App) -> Option<usize> {
         let session = self.session.read(cx);
@@ -997,14 +1299,23 @@ impl Render for StudyView {
             .is_some_and(|previous| previous != viewport);
         self.viewport_size = Some(viewport);
         self.apply_pending_study_target(Some(window), cx);
-        let subtitle_panel = self.companion_open && !window.is_fullscreen();
+        let subtitle_panel =
+            self.companion_open && !self.activity_visible && !window.is_fullscreen();
+        let short = viewport.height < px(600.) && !window.is_fullscreen();
+        let narrow = (viewport.width < px(980.) || short) && !window.is_fullscreen();
+        let reading_only = narrow && subtitle_panel;
+        let scroll_watch = short && !reading_only;
+        if reading_only && !self.narrow_reading {
+            let _ = self.session.read(cx).backend.state.hide_player_surface();
+        }
+        self.narrow_reading = reading_only;
         // Layout, rather than a transform on the video ancestor, owns this
         // reveal. The native canvas consequently receives its real bounds in
         // the same frame's prepaint, including every intermediate width.
         let companion_progress = motion::reveal(
             "study-companion-width",
             subtitle_panel,
-            if window.is_fullscreen() || resized {
+            if window.is_fullscreen() || resized || narrow {
                 std::time::Duration::ZERO
             } else if subtitle_panel {
                 motion::ENTER
@@ -1093,8 +1404,8 @@ impl Render for StudyView {
             .accessibility_id("player-viewport")
             .aria_label(t("映像", "Video"))
             .w_full()
-            .flex_1()
-            .min_h(px(100.))
+            .when(scroll_watch, |v| v.flex_none().h(px(88.)))
+            .when(!scroll_watch, |v| v.flex_1().min_h(px(100.)))
             .on_click(cx.listener(|this, _, window, cx| this.surface_click(window, cx)))
             .on_scroll(cx.listener(|this, event, _, cx| this.scroll_video(event, cx)))
             .child(
@@ -1117,13 +1428,24 @@ impl Render for StudyView {
                                 border_radius: RADIUS_LG as f64,
                             });
                         }
+                        let visible = rect.intersect(&window.content_mask().bounds);
+                        if visible.size.width <= px(0.) || visible.size.height <= px(0.) {
+                            let _ = surface_services.hide_player_surface();
+                            return;
+                        }
+                        let clip = (visible != rect).then_some(crate::player::SurfaceRect {
+                            x: f32::from(visible.left()) as f64,
+                            y: f32::from(visible.top()) as f64,
+                            width: f32::from(visible.size.width) as f64,
+                            height: f32::from(visible.size.height) as f64,
+                        });
                         let _ = surface_services.set_player_bounds(Bounds {
                             x: f32::from(rect.origin.x) as f64,
                             y: f32::from(rect.origin.y) as f64,
                             width: f32::from(rect.size.width) as f64,
                             height: f32::from(rect.size.height) as f64,
                             scale_factor: window.scale_factor() as f64,
-                            clip: None,
+                            clip,
                             occlusions,
                             input_blocked: false,
                         });
@@ -1182,6 +1504,15 @@ impl Render for StudyView {
         let transport = div()
             .id("study-chrome-transport")
             .test_support()
+            .when(scroll_watch, |row| {
+                reveal_focused_controls(
+                    row,
+                    "watch-focus-transport",
+                    &self.watch_scroll,
+                    window,
+                    cx,
+                )
+            })
             .flex_shrink_0()
             .child(self.transport(&player, playback_disabled, window.is_fullscreen(), cx));
         if self.list.item_count() != visible.len() {
@@ -1243,7 +1574,7 @@ impl Render for StudyView {
                                                 } else {
                                                     IconName::Play
                                                 },
-                                                t("再生", "Play"),
+                                                if cue.timing_precision == "cue" { t("再生", "Play") } else if cue.reading.is_some_and(|r| r.listen_range_ms.is_some()) { t("この付近を聴く", "Listen nearby") } else { t("元音声を聴く", "Play source audio") },
                                             )
                                             .accessibility_id(format!("cue-play-{}", cue.id))
                                             .w(px(32.))
@@ -1283,7 +1614,7 @@ impl Render for StudyView {
                                                             );
                                                         })
                                                 })
-                                                .child(timestamp(cue.start_ms)),
+                                                .child(if cue.timing_precision == "cue" { timestamp(cue.start_ms) } else { t("時刻未確定", "Untimed").into() }),
                                         ),
                                 )
                                 .child(
@@ -1300,8 +1631,7 @@ impl Render for StudyView {
                                                 .aria_label(t("字幕本文", "Subtitle text"))
                                                 .w_full()
                                                 .min_w(px(0.))
-                                                .max_h(px(180.))
-                                                .overflow_y_scroll()
+                                                .whitespace_normal()
                                                 .on_click(move |event, window, cx| {
                                                     let dragged = matches!(
                                                         event,
@@ -1500,8 +1830,8 @@ impl Render for StudyView {
                                                         format!("cue-save-{}", cue.id),
                                                         IconName::BookmarkPlus,
                                                         t(
-                                                            "フレーズを確認・保存",
-                                                            "Review and save phrase",
+                                                            "候補に残す",
+                                                            "Save as candidate",
                                                         ),
                                                     )
                                                     .w(px(28.))
@@ -1516,8 +1846,7 @@ impl Render for StudyView {
                                                                     this.selection_anchor =
                                                                         Some(index);
                                                                 }
-                                                                this.control("pause", None, cx);
-                                                                this.edit_source("phrase", window, cx);
+                                                                this.capture_phrase(window, cx);
                                                             });
                                                         },
                                                     ),
@@ -1601,10 +1930,8 @@ impl Render for StudyView {
         .flex_1()
         .min_h(px(0.));
         let query_empty = self.search.read(cx).value().is_empty();
-        let transcript = column()
-            .flex_1()
-            .min_h(px(0.))
-            .gap_0()
+        let transcript_filters = column()
+            .flex_shrink_0()
             .child(
                 row()
                     .px_3()
@@ -1629,8 +1956,8 @@ impl Render for StudyView {
                                         )
                                         .w(px(30.))
                                         .h(px(30.))
-                                        .on_click(cx.listener(
-                                            |this, _, window, cx| {
+                                        .on_click(
+                                            cx.listener(|this, _, window, cx| {
                                                 this.search.update(cx, |search, cx| {
                                                     search.set_value("", window, cx)
                                                 });
@@ -1639,8 +1966,8 @@ impl Render for StudyView {
                                                     .focus_handle(cx)
                                                     .focus(window, cx);
                                                 this.filter_from_user(window, cx);
-                                            },
-                                        )),
+                                            }),
+                                        ),
                                     )
                                 }),
                         ),
@@ -1688,14 +2015,17 @@ impl Render for StudyView {
                                 .accessibility_label(t("絞り込みをリセット", "Reset filters"))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.marked_only = false;
-                                    this.search.update(cx, |search, cx| {
-                                        search.set_value("", window, cx)
-                                    });
+                                    this.search
+                                        .update(cx, |search, cx| search.set_value("", window, cx));
                                     this.filter_from_user(window, cx);
                                 })),
                         )
                     }),
-            )
+            );
+        let transcript = column()
+            .flex_1()
+            .min_h(px(0.))
+            .when(!self.segments.is_empty(), |body| body.child(transcript_filters))
             .when(!self.empty_issues.is_empty(), |body| {
                 body.child(
                     column()
@@ -1754,13 +2084,14 @@ impl Render for StudyView {
                             .child(
                                 Empty::new()
                                     .p_4()
+                                    .when(short, |empty| empty.p_2().gap_2())
                                     .header(
                                         EmptyHeader::new()
-                                            .media(
+                                            .when(!short, |header| header.media(
                                                 EmptyMedia::new()
                                                     .with_variant(EmptyMediaVariant::Icon)
                                                     .child(Icon::new(IconName::Captions)),
-                                            )
+                                            ))
                                             .title(
                                                 EmptyTitle::new().text_size(px(16.)).child(t(
                                                     "字幕がまだありません",
@@ -1768,8 +2099,8 @@ impl Render for StudyView {
                                                 )),
                                             )
                                             .description(EmptyDescription::new().child(t(
-                                                "SRT / VTT ファイルを取り込むか、教材の埋め込み字幕や AI 文字起こしから字幕を作成できます。",
-                                                "Import an SRT/VTT file, select embedded tracks in Manage media, or create subtitles with AI transcription.",
+                                                "SRT / VTT ファイルを取り込むか、埋め込み字幕または AI 文字起こしを選べます。",
+                                                "Import an SRT/VTT file, use embedded text subtitles, or create subtitles with AI transcription.",
                                             ))),
                                     )
                                     .content(
@@ -1790,26 +2121,28 @@ impl Render for StudyView {
                                             )
                                             .child(
                                                 button("empty-manage-media")
-                                                    .icon(IconName::Settings2)
-                                                    .label(t(
-                                                        "教材の管理・埋め込み字幕",
-                                                        "Manage media / embedded tracks",
-                                                    ))
+                                                    .icon(IconName::Captions)
+                                                    .label(if self.extracting_subtitles {t("字幕を確認中…","Checking subtitles…")} else {t("埋め込み字幕を使う","Use embedded subtitles")})
                                                     .w_full()
-                                                    .disabled(frozen)
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        let id = this.media_id.clone();
-                                                        this.session.update(cx, |session, cx| {
-                                                            session.manage_media(id, cx)
-                                                        });
-                                                    })),
+                                                    .disabled(frozen || self.extracting_subtitles)
+                                                    .on_click(cx.listener(|this, _, _, cx|this.choose_embedded(cx))),
                                             )
+                                            .when_some(self.embedded_tracks.as_ref().filter(|(sig,_)|self.current_media_signature(cx).as_ref()==Some(sig)), |body,(_,tracks)| {
+                                                body.when(tracks.is_empty(), |body|body.child(muted(t("取り込めるテキスト字幕がありません", "No supported text subtitles found"))))
+                                                    .children(tracks.iter().map(|track| {
+                                                        let index=track.index;
+                                                        let name = track.title.as_deref().or(track.language.as_deref()).unwrap_or_else(|| t("字幕", "Subtitles"));
+                                                        button(("empty-embedded-track",index as usize)).label(format!("#{index} · {name}")).disabled(frozen || self.extracting_subtitles)
+                                                            .on_click(cx.listener(move |this,_,_,cx|this.import_embedded(index,cx)))
+                                                    }))
+                                            })
                                             .child(
                                                 button("empty-ai-transcription")
+                                                    .accessibility_id("empty-ai-transcription")
                                                     .icon(IconName::AudioLines)
                                                     .label(t(
-                                                        "AI で文字起こし",
-                                                        "Transcribe with AI",
+                                                        "文字起こしの音声を準備",
+                                                        "Prepare audio for transcription",
                                                     ))
                                                     .w_full()
                                                     .disabled(frozen)
@@ -1865,7 +2198,8 @@ impl Render for StudyView {
                     )
                 }
             })
-            .when(!visible.is_empty(), |body| body.child(rows))
+            .when(!visible.is_empty(), |body| body.child(column()
+                .id("transcript-reading-list").test_support().w_full().flex_1().min_h(px(0.)).child(rows)))
             .when(!self.selected.is_empty(), |body| {
                 let count = self.selected.len();
                 body.child(
@@ -1951,12 +2285,22 @@ impl Render for StudyView {
                     ),
             );
         let viewport_w = f32::from(window.viewport_size().width);
-        let default_companion_width = if viewport_w >= 1400. { 360. } else { 320. };
+        let default_companion_width = if self.ai_visible() {
+            512.
+        } else if viewport_w >= 1400. {
+            360.
+        } else {
+            320.
+        };
         let max_companion_width = (viewport_w - 560.).clamp(320., COMPANION_MAX_WIDTH);
-        let companion_width = self
-            .companion_custom_width
-            .map(|width| width.clamp(COMPANION_MIN_WIDTH, max_companion_width))
-            .unwrap_or(default_companion_width);
+        let companion_width = if narrow {
+            (viewport_w - if compact_height { 32. } else { 48. }).max(1.)
+        } else {
+            self.companion_custom_width
+                .map(|width| width.clamp(COMPANION_MIN_WIDTH, max_companion_width))
+                .unwrap_or(default_companion_width)
+                .min(max_companion_width)
+        };
         // Rail siblings use a short vertical micro-shift + fade aligned with the
         // vertical Activity Rail, while Transcript <-> Meaning uses horizontal
         // push/pop. All displayed layers share one clock across retargets.
@@ -1985,7 +2329,15 @@ impl Render for StudyView {
             let x = layer.x_fraction * (companion_width - 2.);
             let panel = match tab {
                 CompanionTab::Transcript => transcript.take().unwrap(),
-                CompanionTab::Transcription => self.transcription_panel(cx).into_any_element(),
+                CompanionTab::Transcription => {
+                    if let Some(ai) = self.embedded_ai.as_ref().filter(|ai| {
+                        ai.read(cx).panel_media(cx).as_deref() == Some(self.media_id.as_str())
+                    }) {
+                        ai.clone().into_any_element()
+                    } else {
+                        self.transcription_panel(cx).into_any_element()
+                    }
+                }
                 CompanionTab::Suggestions => self.suggestions_panel(cx).into_any_element(),
                 CompanionTab::Meaning => self.meaning_panel(cx).into_any_element(),
                 CompanionTab::Tools => self.tools_panel(cx).into_any_element(),
@@ -2018,7 +2370,9 @@ impl Render for StudyView {
         }
         let companion = div()
             .id("study-companion-reveal")
-            .w(px((companion_width + 12.) * companion_progress))
+            .w(px(
+                (companion_width + if narrow { 0. } else { 12. }) * companion_progress
+            ))
             .h_full()
             .flex_shrink_0()
             .min_h(px(0.))
@@ -2028,7 +2382,7 @@ impl Render for StudyView {
                     .id("subtitle-panel")
                     .test_support()
                     .relative()
-                    .ml(px(12. * companion_progress))
+                    .ml(px(if narrow { 0. } else { 12. * companion_progress }))
                     .w(px(companion_width))
                     .h_full()
                     .flex_shrink_0()
@@ -2039,10 +2393,15 @@ impl Render for StudyView {
                     .border_color(cx.theme().border)
                     .bg(cx.theme().popover)
                     .overflow_hidden()
-                    .child(motion::interactive(
-                        self.companion_header(cx),
-                        subtitle_panel,
-                    ))
+                    .when(
+                        !short || self.companion_tab == CompanionTab::Meaning,
+                        |panel| {
+                            panel.child(motion::interactive(
+                                self.companion_header(cx),
+                                subtitle_panel,
+                            ))
+                        },
+                    )
                     .child(
                         div()
                             .id("study-companion-body")
@@ -2053,7 +2412,7 @@ impl Render for StudyView {
                             .overflow_hidden()
                             .children(pages),
                     )
-                    .when(subtitle_panel, |panel| {
+                    .when(subtitle_panel && !narrow, |panel| {
                         panel.child(
                             resize_handle("study-companion-resize-handle", Axis::Horizontal)
                                 .inside(HandleEdge::Leading)
@@ -2071,7 +2430,8 @@ impl Render for StudyView {
         let caption_area_height = if compact_height { px(108.) } else { px(120.) };
         let content = row()
             .id("study-main-content")
-            .flex_1()
+            .when(scroll_watch, |body| body.flex_none().h_auto())
+            .when(!scroll_watch, |body| body.flex_1())
             .min_h(px(0.))
             .items_stretch()
             .gap_0()
@@ -2092,7 +2452,7 @@ impl Render for StudyView {
                     }
                 },
             ))
-            .child(
+            .when(!reading_only, |body| body.child(
                 column()
                     .flex_1()
                     .min_w(px(0.))
@@ -2100,8 +2460,8 @@ impl Render for StudyView {
                     .gap_0()
                     .child(
                         column()
-                            .flex_1()
-                            .min_h(if compact_height { px(140.) } else { px(180.) })
+                            .when(scroll_watch, |stack| stack.flex_none().h_auto())
+                            .when(!scroll_watch, |stack| stack.flex_1().min_h(if compact_height { px(140.) } else { px(180.) }))
                             .gap_0()
                             .rounded(px(8.))
                             .overflow_hidden()
@@ -2113,10 +2473,16 @@ impl Render for StudyView {
                         column()
                             .flex_shrink_0()
                             .pt(if compact_height { px(8.) } else { px(12.) })
+                            .when(scroll_watch, |stack| stack.flex_col_reverse())
                             .gap_2()
                             .child(
                                 column()
-                                    .h(caption_area_height)
+                                    .id("study-caption-reading")
+                                    .test_support()
+                                    .min_h(caption_area_height)
+                                    .when(!scroll_watch, |reading| reading
+                                        .max_h(px((f32::from(viewport.height) * 0.30).max(f32::from(caption_area_height))))
+                                        .overflow_y_scroll())
                                     .flex_shrink_0()
                                     .gap(px(8. * translation_progress))
                                     .child(
@@ -2126,10 +2492,8 @@ impl Render for StudyView {
                                             .role(gpui_kit::accesskit::Role::Group)
                                             .accessibility_id("caption-selection")
                                             .aria_label(t("現在の字幕", "Current subtitle"))
-                                            .flex_basis(px(0.))
-                                            .flex_grow(2. - translation_progress)
-                                            .min_h(px(0.))
-                                            .overflow_y_scroll()
+                                            .flex_shrink_0()
+                                            .min_h((caption_area_height - px(8. * translation_progress)) * (1. - 0.5 * translation_progress))
                                             .px_1()
                                             .capture_any_mouse_down(cx.listener(
                                                 move |this, event: &gpui_kit::MouseDownEvent, _, cx| {
@@ -2159,10 +2523,7 @@ impl Render for StudyView {
                                     .when(translation_progress > 0., |body| {
                                         body.child(
                                             div()
-                                                .flex_basis(px(0.))
-                                                .flex_grow(translation_progress)
-                                                .min_h(px(0.))
-                                                .overflow_hidden()
+                                                .flex_shrink_0()
                                                 .child(motion::interactive(
                                                     div()
                                                         .id("caption-translation-text")
@@ -2172,9 +2533,7 @@ impl Render for StudyView {
                                                             "caption-translation-text",
                                                         )
                                                         .aria_value(translation.clone())
-                                                        .h_full()
-                                                        .min_h(px(0.))
-                                                        .overflow_y_scroll()
+                                                        .min_h((caption_area_height - px(8. * translation_progress)) * (0.5 * translation_progress))
                                                         .px_1()
                                                         .pt(px(8. * translation_progress))
                                                         .border_t_1()
@@ -2193,6 +2552,7 @@ impl Render for StudyView {
                             )
                             .child(
                                 row()
+                                    .when(scroll_watch, |row| reveal_focused_controls(row, "watch-focus-captions", &self.watch_scroll, window, cx))
                                     .justify_between()
                                     .items_end()
                                     .gap_2()
@@ -2255,13 +2615,13 @@ impl Render for StudyView {
                                                     )),
                                             )
                                             .child(
-                                                compact_button("save-phrase")
-                                                    .ghost()
+                                                button("save-phrase")
+                                                    .primary()
                                                     .icon(IconName::BookmarkPlus)
-                                                    .label(t("保存", "Save"))
+                                                    .label(t("候補に残す", "Save as candidate"))
                                                     .tooltip(t(
-                                                        "フレーズを保存 (S)",
-                                                        "Save phrase (S)",
+                                                        "字幕や選んだ語句を候補に残す (S)",
+                                                        "Save the subtitle or selected words as a candidate (S)",
                                                     ))
                                                     .disabled(
                                                         caption.is_none()
@@ -2269,7 +2629,7 @@ impl Render for StudyView {
                                                     )
                                                     .on_click(cx.listener(
                                                         |this, _, window, cx| {
-                                                            this.edit_source("phrase", window, cx)
+                                                            this.capture_phrase(window, cx)
                                                         },
                                                     )),
                                             ),
@@ -2407,12 +2767,90 @@ impl Render for StudyView {
                                     ),
                             ),
                     ),
-            )
+            ))
             .when(companion_progress > 0., |body| body.child(companion))
-            .when(!window.is_fullscreen(), |body| {
+            .when(!narrow && !window.is_fullscreen(), |body| {
                 body.child(self.activity_rail(subtitle_panel, resized, window, cx))
             });
-        column().key_context("SurtitleStudy").track_focus(&self.focus).tab_group()
+        let mut heading = Some(
+            row()
+                .id("study-chrome-heading")
+                .test_support()
+                .when(scroll_watch, |row| {
+                    reveal_focused_controls(
+                        row,
+                        "watch-focus-heading",
+                        &self.watch_scroll,
+                        window,
+                        cx,
+                    )
+                })
+                .min_h(px(44.))
+                .flex_shrink_0()
+                .gap_3()
+                .child(
+                    icon_button(
+                        "study-back",
+                        IconName::ArrowLeft,
+                        t("ライブラリへ", "Back to library"),
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.session.update(cx, |session, cx| {
+                            session.navigate(super::session::Route::Library, cx)
+                        })
+                    })),
+                )
+                .child(
+                    column()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .gap_0()
+                        .child(
+                            div()
+                                .text_size(px(if short { TEXT_SUBHEADING } else { TEXT_HEADING }))
+                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                .whitespace_normal()
+                                .child(title_text),
+                        )
+                        .child(
+                            div()
+                                .id("player-metadata")
+                                .test_support()
+                                .role(gpui_kit::accesskit::Role::Label)
+                                .accessibility_id("player-metadata")
+                                .aria_value(format!(
+                                    "{} · {} × {}",
+                                    timestamp(player.duration_ms),
+                                    player.video_width,
+                                    player.video_height
+                                ))
+                                .child(
+                                    div()
+                                        .text_size(px(TEXT_CAPTION))
+                                        .text_color(cx.theme().muted_foreground)
+                                        .font_features(tabular_numbers())
+                                        .child(format!(
+                                            "{} / {}",
+                                            language_name(
+                                                self.session
+                                                    .read(cx)
+                                                    .snapshot
+                                                    .as_ref()
+                                                    .and_then(|s| s
+                                                        .media
+                                                        .iter()
+                                                        .find(|m| m.id == self.media_id))
+                                                    .map(|m| m.learning_language.as_str())
+                                                    .unwrap_or("en"),
+                                                japanese
+                                            ),
+                                            timestamp(player.duration_ms)
+                                        )),
+                                ),
+                        ),
+                ),
+        );
+        column().id("study-watch-scroll").test_support().key_context("SurtitleStudy").track_focus(&self.focus).tab_group()
             .capture_key_down(cx.listener(|this, event: &gpui_kit::KeyDownEvent, window, cx| {
                 if this.clear_retained_after_up
                     && gpui_kit::base::TextSelection::selected_text(window, cx)
@@ -2553,12 +2991,16 @@ impl Render for StudyView {
                         }
                         "s" if !event.is_held => {
                             if this.current_caption(cx).is_some() || !this.selected.is_empty() {
-                                this.control("pause", None, cx);
-                                this.edit_source("phrase", window, cx);
+                                if this.companion_open && this.companion_tab == CompanionTab::Meaning {
+                                    this.edit_meaning("phrase", cx);
+                                } else {
+                                    this.capture_phrase(window, cx);
+                                }
                             } else {
                                 return;
                             }
                         }
+                        "b" if !event.is_held => this.session.update(cx, |session,cx|session.navigate(super::session::Route::Cards,cx)),
                         "[" => this.step_rate(-0.05, window, cx),
                         "]" => this.step_rate(0.05, window, cx),
                         "f" if !event.is_held
@@ -2573,6 +3015,7 @@ impl Render for StudyView {
                 }),
             )
             .size_full()
+            .when(scroll_watch, |body| body.relative().overflow_y_scroll().track_scroll(&self.watch_scroll).vertical_scrollbar(&self.watch_scroll))
             .when(compact_height, |root| root.px_4().pt_2().pb_2().gap_2())
             .when(!compact_height, |root| root.px_6().pt_3().pb_4().gap_4())
             .bg(cx.theme().background)
@@ -2671,20 +3114,34 @@ impl Render for StudyView {
                 .child(div().flex_1().child(t("AI依頼の新しい出典を選んでください。モデル設定と入力は保持されています。","Select new source subtitles for the saved AI request.")))
                 .child(button("confirm-ai-source").primary().label(t("選択した字幕を使う","Use selected subtitles")).disabled(self.selected.is_empty()||self.sources.read(cx).frozen()).on_click(cx.listener(|this,_,_,cx|this.confirm_ai_source(cx))))
                 .child(button("cancel-ai-rebind").label(t("選び直しを終了","Cancel reselection")).on_click(cx.listener(|this,_,_,cx|{this.rebind_request=None;cx.notify();})))))
-            .child(row().id("study-chrome-heading").test_support().h(px(44.)).flex_shrink_0().gap_3()
-                .child(icon_button("study-back",IconName::ArrowLeft,t("ライブラリへ","Back to library"))
-                    .on_click(cx.listener(|this,_,_,cx|this.session.update(cx,|session,cx|session.navigate(super::session::Route::Library,cx)))))
-                .child(column().flex_1().min_w(px(0.)).gap_0()
-                    .child(div().text_size(px(TEXT_HEADING)).font_weight(gpui_kit::FontWeight::SEMIBOLD).truncate().child(title_text))
-                    .child(div().id("player-metadata").test_support().role(gpui_kit::accesskit::Role::Label).accessibility_id("player-metadata")
-                        .aria_value(format!("{} · {} × {}",timestamp(player.duration_ms),player.video_width,player.video_height))
-                        .child(div().text_size(px(TEXT_CAPTION)).text_color(cx.theme().muted_foreground).font_features(tabular_numbers()).child(format!("{} / {}",language_name(self.session.read(cx).snapshot.as_ref().and_then(|s|s.media.iter().find(|m|m.id==self.media_id)).map(|m|m.learning_language.as_str()).unwrap_or("en"),japanese),timestamp(player.duration_ms)))))))
+            .when(!short, |body| body.child(heading.take().unwrap()))
+            .when(self.captured.is_some() || self.already_captured, |body| body.child(row().flex_none().flex_wrap().gap_2()
+                .when(scroll_watch, |row| reveal_focused_controls(row, "watch-focus-feedback", &self.watch_scroll, window, cx))
+                .child(muted(if self.already_captured {t("候補に保存済み", "Already saved as a candidate")} else {t("候補に残しました", "Candidate saved")}))
+                .child(compact_button("open-candidate-notebook").ghost().label(t("学習ノートを開く (B)", "Open notebook (B)"))
+                    .on_click(cx.listener(|this,_,_,cx|this.session.update(cx,|session,cx|session.navigate(super::session::Route::Cards,cx)))))
+                .when(self.captured.is_some(), |actions| actions.child(compact_button("undo-save-candidate").label(t("取り消す", "Undo"))
+                    .disabled(self.capturing || self.sources.read(cx).frozen())
+                    .on_click(cx.listener(|this, _, _, cx|this.undo_capture(cx))))) ))
+            .when(narrow && !self.activity_visible, |body| body.child(row().flex_none().gap_1().flex_wrap()
+                .when(scroll_watch, |row| reveal_focused_controls(row, "watch-focus-tabs", &self.watch_scroll, window, cx))
+                .child(compact_button("study-narrow-watch").toggled(!reading_only).label(t("視聴", "Watch"))
+                    .on_click(cx.listener(|this,_,window,cx| this.close_companion(window,cx))))
+                .children([
+                    ("study-rail-transcript", CompanionTab::Transcript, t("字幕", "Transcript")),
+                    ("study-rail-transcription", CompanionTab::Transcription, if self.embedded_ai.is_some() { t("AI依頼", "AI request") } else { t("文字起こし", "Transcription") }),
+                    ("study-rail-suggestions", CompanionTab::Suggestions, t("AIの提案", "Suggestions")),
+                    ("study-rail-tools", CompanionTab::Tools, t("教材管理", "Tools")),
+                ].into_iter().map(|(id,tab,label)|compact_button(id).accessibility_id(id).toggled(reading_only && self.companion_tab == tab).label(label)
+                    .on_click(cx.listener(move|this,_,window,cx|this.select_companion(tab,window,cx)))))))
             .child(content)
-            .when_some(self.load_error.clone(), |body, error| {
+            .when(scroll_watch, |body| body.child(heading.take().unwrap()))
+            .when_some(self.load_error.clone().filter(|_| !(short && reading_only)), |body, error| {
                 body.child(
                     row()
                         .id("study-load-error")
                         .test_support()
+                        .when(scroll_watch, |row| reveal_focused_controls(row, "watch-focus-load-error", &self.watch_scroll, window, cx))
                         .items_center()
                         .gap_2()
                         .flex_wrap()
@@ -2724,6 +3181,7 @@ impl Render for StudyView {
                         row()
                             .id("study-error-banner")
                             .test_support()
+                            .when(scroll_watch, |row| reveal_focused_controls(row, "watch-focus-error", &self.watch_scroll, window, cx))
                             .items_center()
                             .gap_2()
                             .child(

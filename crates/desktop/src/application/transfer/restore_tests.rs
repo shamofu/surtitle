@@ -30,6 +30,7 @@ fn seed(state: &AppState, source: &Path) -> LearningArchive {
         "restore-media",
         &[
             SubtitleSegment {
+                reading: None,
                 timing_precision: "cue".into(),
                 id: "restore-a".into(),
                 media_id: "restore-media".into(),
@@ -41,6 +42,7 @@ fn seed(state: &AppState, source: &Path) -> LearningArchive {
                 review_issues: vec![],
             },
             SubtitleSegment {
+                reading: None,
                 timing_precision: "cue".into(),
                 id: "restore-b".into(),
                 media_id: "restore-media".into(),
@@ -140,7 +142,7 @@ fn restore_preserves_operational_files_and_backs_up_replaced_learning() {
         state.preferences.save_test_value(&preferences).unwrap();
     }
     let preferences = std::fs::read(state.root.join("preferences.json")).unwrap();
-    let costs = surtitle_tools::sha256_file(&state.root.join("charges.sqlite")).unwrap();
+    let costs = surtitle_tools::sha256_file(&state.root.join("data-v1/ai-usage.sqlite")).unwrap();
     let summary = serde_json::to_value(state.ai.summary().unwrap()).unwrap();
     {
         let db = lock(&state.db).unwrap();
@@ -175,7 +177,7 @@ fn restore_preserves_operational_files_and_backs_up_replaced_learning() {
         preferences
     );
     assert_eq!(
-        surtitle_tools::sha256_file(&state.root.join("charges.sqlite")).unwrap(),
+        surtitle_tools::sha256_file(&state.root.join("data-v1/ai-usage.sqlite")).unwrap(),
         costs
     );
     assert_eq!(

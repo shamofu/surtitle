@@ -12,7 +12,7 @@ pub use output::{
 };
 pub(crate) use output::{parse_output, parse_text_output};
 pub use plan::{
-    PreparationBinding, PreparedJob, RequestEstimate, TextFailurePolicy, TranscriptApplyPolicy,
+    PreparationBinding, PreparedJob, RequestScope, TextFailurePolicy, TranscriptApplyPolicy,
 };
 pub(crate) use task::contains_term as contains_term_flexible;
 pub use task::{RequestTask, SourceCue};

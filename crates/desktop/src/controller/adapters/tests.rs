@@ -50,7 +50,6 @@ fn saves_valid_settings_without_discarding_incomplete_numeric_input() {
     fields.insert("theme".into(), "light".into());
     fields.insert("retention".into(), "-".into());
     fields.insert("replayContextMs".into(), "1.5".into());
-    fields.insert("dailyBudgetUsd".into(), "".into());
     fields.insert(
         "modelInputs".into(),
         r#"{"vertex:translation":{"maxOutputTokens":"-"}}"#.into(),
@@ -75,7 +74,6 @@ fn saves_valid_settings_without_discarding_incomplete_numeric_input() {
     assert_eq!(settings.theme, "light");
     assert_eq!(settings.retention, 0.9);
     assert_eq!(settings.replay_context_ms, 150);
-    assert_eq!(settings.daily_budget_usd, 0.0);
     let retained = commands::ui_drafts::get_ui_draft(&state, "settings".into(), "default".into())
         .unwrap()
         .unwrap();
@@ -84,31 +82,6 @@ fn saves_valid_settings_without_discarding_incomplete_numeric_input() {
         retained.fields["modelInputs"],
         r#"{"vertex:translation":{"maxOutputTokens":"-"}}"#
     );
-}
-
-#[test]
-fn returns_each_committed_revision_before_writing_another_budget_store() {
-    let (_directory, state) = profile();
-    let loaded = load(&state, "settings", "default");
-    let mut fields = loaded.state.fields.clone();
-    fields.insert("locale".into(), "en".into());
-    fields.insert("dailyBudgetUsd".into(), "2.125".into());
-    fields.insert("monthlyBudgetUsd".into(), "-".into());
-    fields.insert("openaiDailyBudgetUsd".into(), "3.5".into());
-    let normal = commit(&state, fields.clone(), loaded.state).unwrap();
-    assert_eq!(normal.applied, ["locale"]);
-    assert_eq!(state.settings().unwrap().daily_budget_usd, 0.0);
-    assert_eq!(state.settings().unwrap().openai.daily_budget_usd, 0.0);
-    let vertex = commit(&state, fields.clone(), normal.state.clone()).unwrap();
-    assert_eq!(vertex.applied, ["dailyBudgetUsd"]);
-    assert_ne!(vertex.state.revision, normal.state.revision);
-    assert_eq!(state.settings().unwrap().daily_budget_usd, 2.125);
-    assert_eq!(state.settings().unwrap().monthly_budget_usd, Some(0.0));
-    assert_eq!(state.settings().unwrap().openai.daily_budget_usd, 0.0);
-    let openai = commit(&state, fields, vertex.state.clone()).unwrap();
-    assert_eq!(openai.applied, ["openaiDailyBudgetUsd"]);
-    assert_ne!(openai.state.revision, vertex.state.revision);
-    assert_eq!(state.settings().unwrap().openai.daily_budget_usd, 3.5);
 }
 
 #[test]
@@ -140,7 +113,8 @@ fn credential_only_changes_rebase_but_other_writers_do_not() {
 }
 
 fn seed_card(directory: &tempfile::TempDir) {
-    let store = surtitle_core::Store::open(directory.path().join("learning.sqlite")).unwrap();
+    let store =
+        surtitle_core::Store::open(directory.path().join("data-v1/learning.sqlite")).unwrap();
     let card: surtitle_core::StudyCard = serde_json::from_value(serde_json::json!({
         "id":"card", "mediaId":"media", "segmentId":"segment", "term":"original", "meaning":"meaning", "example":"example",
         "language":"en", "dueAt":"2026-11-06T00:00:00Z", "createdAt":"2026-11-06T00:00:00Z", "reviewCount":7,
@@ -274,7 +248,8 @@ fn saved_draft_revisions_guard_deletes_and_archives_never_replace_active_input()
 #[test]
 fn bookmark_input_has_source_revision_and_never_creates_a_card_implicitly() {
     let (directory, state) = profile();
-    let store = surtitle_core::Store::open(directory.path().join("learning.sqlite")).unwrap();
+    let store =
+        surtitle_core::Store::open(directory.path().join("data-v1/learning.sqlite")).unwrap();
     let media_path = directory.path().join("fixture.wav");
     std::fs::write(&media_path, b"isolated fixture").unwrap();
     let media: surtitle_core::Media = serde_json::from_value(serde_json::json!({
@@ -352,16 +327,14 @@ fn bookmark_input_has_source_revision_and_never_creates_a_card_implicitly() {
 }
 
 #[test]
-fn location_change_does_not_resubmit_the_price_invalidated_by_the_service() {
+fn location_change_preserves_selected_model_settings() {
     let (_directory, state) = profile();
     let initial = commands::models::get_settings_state(&state).unwrap();
     commands::models::update_settings_patch(
         &state,
         initial.revision,
         serde_json::from_value(serde_json::json!({"aiModels":{"translation":{
-            "modelId":"", "maxOutputTokens":4096, "thinkingLevel":null, "thinkingBudget":null,
-            "price":{"id":"manual", "source":"manual", "observedAtMs":0,
-                "inputMicrousdPerMillion":1000,"outputMicrousdPerMillion":2000}
+            "modelId":"", "maxOutputTokens":4096, "thinkingLevel":null, "thinkingBudget":null
         }}}))
         .unwrap(),
     )
@@ -403,8 +376,5 @@ fn location_change_does_not_resubmit_the_price_invalidated_by_the_service() {
     assert!(!session.view().dirty);
     let saved = state.settings().unwrap();
     assert_eq!(saved.vertex_location, "us-central1");
-    assert!(
-        saved.ai_models["translation"].price.is_none(),
-        "changing location must invalidate the old price permanently"
-    );
+    assert_eq!(saved.ai_models["translation"].max_output_tokens, 4096);
 }

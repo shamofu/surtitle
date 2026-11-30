@@ -1,10 +1,10 @@
-//! Strict named argument parsing and explicit model/budget settings.
-use super::files::{absolute, read_document};
+//! Strict named argument parsing and explicit model and token settings.
+use super::files::absolute;
 use super::{MAX_AUDIO_SECONDS, Result, ai_error};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::PathBuf;
-use surtitle_ai::{ExecutionConfig, PriceSnapshot, ResponseMode, ThinkingConfig};
+use surtitle_ai::{ExecutionConfig, ResponseMode, ThinkingConfig};
 
 pub(super) struct Arguments {
     values: BTreeMap<String, OsString>,
@@ -18,7 +18,7 @@ impl Arguments {
             if !option.starts_with("--") || option == "--" {
                 return Err("Use named --options only".into());
             }
-            let value = if ["--retry", "--approve-unpriced", "--acknowledge-unqualified"]
+            let value = if ["--retry", "--approve-send", "--acknowledge-unqualified"]
                 .contains(&option.as_str())
             {
                 OsString::from("true")
@@ -47,9 +47,6 @@ impl Arguments {
         let path = PathBuf::from(self.required(name)?);
         absolute(&path)?;
         Ok(path)
-    }
-    pub(super) fn money(&mut self, name: &str) -> Result<u64> {
-        usd(&self.string(name)?)
     }
     pub(super) fn finish(self) -> Result<()> {
         if self.values.is_empty() {
@@ -89,21 +86,12 @@ pub(super) fn parse_execution(args: &mut Arguments) -> Result<ExecutionConfig> {
         },
         _ => return Err("Thinking level and budget are mutually exclusive".into()),
     };
-    let price = args
-        .take("--price-file")
-        .map(|path| {
-            let path = PathBuf::from(path);
-            absolute(&path)?;
-            read_document::<PriceSnapshot>(&path)
-        })
-        .transpose()?;
     let config = ExecutionConfig {
         provider: surtitle_ai::AiProvider::Vertex,
         model_id,
         location,
         max_output_tokens,
         thinking,
-        price,
         response_mode,
         openai_audio_chunking_strategy: None,
         openai_audio_language_hint_format: None,
@@ -122,38 +110,4 @@ pub(super) fn parse_audio_seconds(value: &str) -> Result<u32> {
         return Err("Audio limit must be from 1 to 240 seconds".into());
     }
     Ok(seconds)
-}
-
-pub(super) fn format_usd(value: u64) -> String {
-    format!("{}.{:06}", value / 1_000_000, value % 1_000_000)
-}
-
-pub(super) fn usd(value: &str) -> Result<u64> {
-    let (whole, fractional) = value.split_once('.').unwrap_or((value, ""));
-    if whole.is_empty()
-        || !whole.bytes().all(|b| b.is_ascii_digit())
-        || fractional.len() > 6
-        || !fractional.bytes().all(|b| b.is_ascii_digit())
-    {
-        return Err("USD must be a positive decimal with at most six fractional digits".into());
-    }
-    let whole = whole
-        .parse::<u64>()
-        .map_err(|_| "USD amount is too large")?;
-    let fraction = if fractional.is_empty() {
-        0
-    } else {
-        fractional
-            .parse::<u64>()
-            .map_err(|_| "Invalid USD fraction")?
-            * 10u64.pow(6 - fractional.len() as u32)
-    };
-    let amount = whole
-        .checked_mul(1_000_000)
-        .and_then(|n| n.checked_add(fraction))
-        .ok_or("USD amount is too large")?;
-    if amount == 0 || amount > 1_000_000_000_000 {
-        return Err("USD amount is outside the supported positive range".into());
-    }
-    Ok(amount)
 }

@@ -4,7 +4,7 @@ use std::fs;
 
 fn saved(id: &str, hash: &str, cues: Value) -> Value {
     json!({"id":id,"state":"completed","taskKind":"audio_transcription","sourceAudioSha256":hash,
-        "output":{"kind":"transcript","cues":cues},"attempts":[{"id":format!("attempt-{id}"),"state":"settled","chargedMicrousd":99}]})
+        "output":{"kind":"transcript","cues":cues},"attempts":[{"id":format!("attempt-{id}"),"state":"settled","usage":{"promptTokenCount":99}}]})
 }
 
 #[test]
@@ -44,7 +44,7 @@ fn saved_transcribe_reparse_is_explicit_derived_output_without_ledger_or_input_c
     );
     assert_eq!(fs::read(&source).unwrap(), original);
     assert_eq!(fs::read(&audio).unwrap(), pcm);
-    assert!(!directory.path().join("charges.sqlite").exists());
+    assert!(!directory.path().join("ai-usage.sqlite").exists());
     request["attempts"][0]["evidence"]["evidenceTruncated"] = json!(true);
     fs::write(
         &source,
@@ -88,7 +88,7 @@ fn rebase_preserves_repeated_text_and_missing_invalid_results_never_become_silen
 }
 
 #[test]
-fn twenty_real_workflow_boundaries_use_shared_engine_without_mutating_input_or_costs() {
+fn twenty_real_workflow_boundaries_use_shared_engine_without_mutating_input_or_usage() {
     let directory = tempfile::tempdir().unwrap();
     let audio = directory.path().join("source & clip.wav");
     let bytes = super::super::tests::wav(7 * 16_000);
@@ -145,7 +145,7 @@ fn twenty_real_workflow_boundaries_use_shared_engine_without_mutating_input_or_c
     assert_eq!(fs::read(&manifest_path).unwrap(), before_manifest);
     assert_eq!(fs::read(&results_path).unwrap(), before_results);
     assert_eq!(fs::read(&audio).unwrap(), bytes);
-    assert!(!directory.path().join("charges.sqlite").exists());
+    assert!(!directory.path().join("ai-usage.sqlite").exists());
     assert!(!directory.path().join("instance.lock").exists());
     assert!(run(&manifest_path, &results_path, &output).is_err());
 }

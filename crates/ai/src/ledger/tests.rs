@@ -1,7 +1,6 @@
-use super::accounting::{period_breakdown, period_starts};
 use super::*;
 use crate::sha256_bytes;
-const AT: i64 = 1_788_825_600_000; // before the catalog expiry
+const AT: i64 = 1_788_825_600_000;
 pub(super) fn plan() -> PreparedJob {
     PreparedJob::fixture(
         "Sample".into(),
@@ -33,14 +32,6 @@ pub(super) fn store() -> (tempfile::TempDir, AiStore) {
     let s = AiStore::open(d.path().join("ai.db")).unwrap();
     (d, s)
 }
-pub(super) fn enable(s: &AiStore) {
-    s.set_budget(BudgetLimits {
-        per_job_microusd: 10_000_000,
-        daily_microusd: 10_000_000,
-        monthly_microusd: 100_000_000,
-    })
-    .unwrap();
-}
 #[test]
 fn default_store_cannot_approve_reserve_or_dispatch_a_validation_database() {
     for marker in [
@@ -50,7 +41,6 @@ fn default_store_cannot_approve_reserve_or_dispatch_a_validation_database() {
     ] {
         for stage in 0..3 {
             let (directory, store) = store();
-            enable(&store);
             let quote = store.prepare(plan()).unwrap();
             if stage > 0 {
                 store.approve(&quote.id, &quote.digest).unwrap();
@@ -97,7 +87,6 @@ fn default_store_cannot_approve_reserve_or_dispatch_a_validation_database() {
 #[test]
 fn untimed_diagnostic_cannot_use_an_ordinary_store_after_feature_unification() {
     let (_directory, store) = store();
-    enable(&store);
     let source = plan();
     let request = RequestTask::TranscribeDiagnostic {
         language: "en".into(),
@@ -123,7 +112,6 @@ fn untimed_diagnostic_cannot_use_an_ordinary_store_after_feature_unification() {
         Err(AiError::ApprovalRequired)
     ));
     assert!(store.reserve_next(&quote.id).is_err());
-    assert_eq!(store.summary().unwrap().monthly_charged_or_held_microusd, 0);
 }
 #[test]
 fn zero_is_unlimited_and_preparation_is_deduplicated() {
@@ -135,45 +123,8 @@ fn zero_is_unlimited_and_preparation_is_deduplicated() {
 }
 
 #[test]
-fn positive_caps_are_enforced_when_other_caps_are_unlimited() {
-    for (limits, expected) in [
-        (
-            BudgetLimits {
-                per_job_microusd: 1,
-                daily_microusd: 0,
-                monthly_microusd: 0,
-            },
-            "job",
-        ),
-        (
-            BudgetLimits {
-                per_job_microusd: 0,
-                daily_microusd: 1,
-                monthly_microusd: 0,
-            },
-            "daily",
-        ),
-        (
-            BudgetLimits {
-                per_job_microusd: 0,
-                daily_microusd: 0,
-                monthly_microusd: 1,
-            },
-            "monthly",
-        ),
-    ] {
-        let (_d, s) = store();
-        s.set_budget(limits).unwrap();
-        let q = s.prepare_at(plan(), AT).unwrap();
-        assert!(
-            matches!(s.approve_at(&q.id, &q.digest, AT, false), Err(AiError::BudgetExceeded(label)) if label == expected)
-        );
-    }
-}
-#[test]
 fn digest_and_expiry_are_enforced() {
     let (_d, s) = store();
-    enable(&s);
     let q = s.prepare_at(plan(), AT).unwrap();
     assert!(s.approve_at(&q.id, "changed", AT, false).is_err());
     assert!(s
@@ -187,7 +138,6 @@ fn digest_and_expiry_are_enforced() {
 #[test]
 fn concurrent_claim_has_exactly_one_winner() {
     let (_d, s) = store();
-    enable(&s);
     let q = s.prepare_at(plan(), AT).unwrap();
     s.approve_at(&q.id, &q.digest, AT, false).unwrap();
     let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
@@ -212,85 +162,42 @@ fn concurrent_claim_has_exactly_one_winner() {
     );
 }
 #[test]
-fn restart_unknown_requires_two_explicit_steps_and_preserves_charge() {
+fn restart_unknown_requires_two_explicit_steps_and_preserves_dispatch_history() {
     let (d, s) = store();
-    enable(&s);
     let q = s.prepare_at(plan(), AT).unwrap();
     s.approve_at(&q.id, &q.digest, AT, false).unwrap();
     let r = s.reserve_next_at(&q.id, AT).unwrap().unwrap();
+    s.validate_dispatch(&r).unwrap();
     let reopened = AiStore::open(d.path().join("ai.db")).unwrap();
     assert_eq!(reopened.recover_interrupted().unwrap(), 1);
     assert!(reopened.approve_at(&q.id, &q.digest, AT, true).is_err());
     reopened.acknowledge_unknown(&r.attempt_id).unwrap();
     assert!(reopened.reserve_next_at(&q.id, AT).is_err());
     reopened.approve_at(&q.id, &q.digest, AT, true).unwrap();
-    let r2 = reopened.reserve_next_at(&q.id, AT).unwrap().unwrap();
+    let r2 = reopened
+        .reserve_next_at(&q.id, AT + 15_000)
+        .unwrap()
+        .unwrap();
     assert_ne!(r.attempt_id, r2.attempt_id);
-    assert_eq!(
-        reopened
-            .quote(&q.id)
-            .unwrap()
-            .already_charged_or_held_microusd,
-        r.reserved_microusd.unwrap() * 2
-    );
 }
 #[test]
 fn successful_request_is_not_replayed_and_usage_settles_once() {
     let (_d, s) = store();
-    enable(&s);
     let q = s.prepare_at(plan(), AT).unwrap();
     s.approve_at(&q.id, &q.digest, AT, false).unwrap();
     let r = s.reserve_next_at(&q.id, AT).unwrap().unwrap();
     let response = ParsedOutput::Vocabulary { items: vec![] };
-    s.settle(
-        &r.attempt_id,
-        120,
-        &serde_json::json!({}),
-        Some(&response),
-        None,
-    )
-    .unwrap();
+    s.settle(&r.attempt_id, &serde_json::json!({}), Some(&response), None)
+        .unwrap();
     assert!(s
-        .settle(
-            &r.attempt_id,
-            120,
-            &serde_json::json!({}),
-            Some(&response),
-            None
-        )
+        .settle(&r.attempt_id, &serde_json::json!({}), Some(&response), None)
         .is_err());
     assert_eq!(s.quote(&q.id).unwrap().state, "completed");
     assert!(s.approve_at(&q.id, &q.digest, AT, true).is_err());
 }
 #[test]
-fn changing_budget_after_approval_blocks_dispatch() {
-    let (_d, s) = store();
-    enable(&s);
-    let q = s.prepare_at(plan(), AT).unwrap();
-    s.approve_at(&q.id, &q.digest, AT, false).unwrap();
-    s.set_budget(BudgetLimits {
-        per_job_microusd: 1,
-        daily_microusd: 1,
-        monthly_microusd: 1,
-    })
-    .unwrap();
-    assert!(matches!(
-        s.reserve_next_at(&q.id, AT),
-        Err(AiError::BudgetExceeded(_))
-    ));
-}
-#[test]
-fn midnight_budgets_use_utc_calendar() {
-    let at = chrono::DateTime::parse_from_rfc3339("2026-09-01T00:00:00Z")
-        .unwrap()
-        .timestamp_millis();
-    assert_eq!(period_starts(at).unwrap(), (at, at));
-}
-
-#[test]
 fn preview_requires_explicit_unqualified_scope_acknowledgement() {
     let (_d, s) = store();
-    enable(&s);
     let mut p = plan();
     p.requests = vec![RequestTask::TranscribePreview {
         language: "en-US".into(),
@@ -305,31 +212,95 @@ fn preview_requires_explicit_unqualified_scope_acknowledgement() {
     }];
     let q = s.prepare_at(p.refreeze(), AT).unwrap();
     assert!(matches!(
-        s.approve_scope(&q.id, &q.digest, false, false),
+        s.approve_scope(&q.id, &q.digest, false),
         Err(AiError::ApprovalRequired)
     ));
-    assert_eq!(s.quote(&q.id).unwrap().already_charged_or_held_microusd, 0);
 }
 
 #[test]
-fn summary_separates_actual_and_unresolved_without_refunding_unknown() {
+fn summary_separates_actual_and_unresolved_after_acknowledging_unknown() {
     let (_d, s) = store();
-    enable(&s);
     let q = s.prepare_at(plan(), AT).unwrap();
     s.approve_at(&q.id, &q.digest, AT, false).unwrap();
     let r = s.reserve_next_at(&q.id, AT).unwrap().unwrap();
-    let conn = s.connect().unwrap();
-    assert_eq!(
-        period_breakdown(&conn, AT, crate::AiProvider::Vertex).unwrap(),
-        (0, r.reserved_microusd.unwrap())
-    );
+    s.validate_dispatch(&r).unwrap();
     s.mark_unknown(&r.attempt_id).unwrap();
     s.acknowledge_unknown(&r.attempt_id).unwrap();
-    assert_eq!(
-        period_breakdown(&conn, AT, crate::AiProvider::Vertex).unwrap(),
-        (0, r.reserved_microusd.unwrap())
-    );
     assert!(s
-        .release_unsent(&r.attempt_id, "cannot_refund_accepted_unknown")
+        .release_unsent(&r.attempt_id, "cannot_release_reviewed_unknown")
         .is_err());
+}
+
+#[test]
+fn delete_job_removes_saved_results_while_preserving_dispatch_history_and_blocking_active_or_unknown(
+) {
+    let (_d, s) = store();
+    let q = s.prepare_at(plan(), AT).unwrap();
+    s.approve_at(&q.id, &q.digest, AT, false).unwrap();
+    // Running job cannot be deleted.
+    assert!(s.delete_job(&q.id).is_err());
+    let r = s.reserve_next_at(&q.id, AT).unwrap().unwrap();
+    // In-flight attempt cannot be deleted.
+    assert!(s.delete_job(&q.id).is_err());
+    s.validate_dispatch(&r).unwrap();
+    s.mark_unknown(&r.attempt_id).unwrap();
+    // Unacknowledged unknown outcome cannot be deleted.
+    assert!(s.delete_job(&q.id).is_err());
+    s.acknowledge_unknown(&r.attempt_id).unwrap();
+    assert_eq!(s.summary().unwrap().totals.started_sends, 1);
+    // Once paused/needs_review and unknown acknowledged, deletion succeeds while preserving accounting.
+    s.delete_job(&q.id).unwrap();
+    assert!(!s.job_exists(&q.id).unwrap());
+    assert!(s.prepared_job(&q.id).is_err());
+    assert!(s.current_approval_id(&q.id).unwrap().is_none());
+    assert!(!s
+        .recoverable_transcript_applications()
+        .unwrap()
+        .contains(&q.id));
+    assert!(s.list_jobs().unwrap().is_empty());
+    assert_eq!(s.summary().unwrap().totals.started_sends, 1);
+    // Deleting again is idempotent.
+    s.delete_job(&q.id).unwrap();
+}
+
+#[test]
+fn deleting_completed_payload_keeps_service_usage_across_restart() {
+    let (directory, store) = store();
+    let job = store.prepare_at(plan(), AT).unwrap();
+    store.approve_at(&job.id, &job.digest, AT, false).unwrap();
+    let request = store.reserve_next_at(&job.id, AT).unwrap().unwrap();
+    store.validate_dispatch(&request).unwrap();
+    let usage = serde_json::json!({"promptTokenCount": 61, "candidatesTokenCount": 12, "thoughtsTokenCount": 3});
+    store
+        .settle(
+            &request.attempt_id,
+            &usage,
+            Some(&ParsedOutput::Vocabulary { items: vec![] }),
+            None,
+        )
+        .unwrap();
+    store.delete_job(&job.id).unwrap();
+    let reopened = AiStore::open(directory.path().join("ai.db")).unwrap();
+    assert!(reopened.list_jobs().unwrap().is_empty());
+    let totals = reopened
+        .summary_for(crate::AiProvider::Vertex)
+        .unwrap()
+        .totals;
+    assert_eq!(
+        (
+            totals.started_sends,
+            totals.token_reports,
+            totals.input_tokens,
+            totals.output_tokens
+        ),
+        (1, 1, 61, 15)
+    );
+    assert_eq!(
+        reopened
+            .summary_for(crate::AiProvider::Openai)
+            .unwrap()
+            .totals
+            .started_sends,
+        0
+    );
 }

@@ -29,8 +29,8 @@ impl<T> From<(T, T)> for PhysicalSize<T> {
         Self { width, height }
     }
 }
-const MINIMUM_WIDTH: f64 = 1280.0;
-const MINIMUM_HEIGHT: f64 = 720.0;
+const MINIMUM_WIDTH: f64 = 840.0;
+const MINIMUM_HEIGHT: f64 = 443.0;
 
 /// Physical resize borders outside the visible DWM frame. These may extend
 /// beyond the work area while the visible titlebar and client remain inside it.
@@ -172,7 +172,7 @@ mod tests {
             PhysicalPosition::new(50, 50),
             Insets::default(),
         );
-        assert_eq!(fit.minimum, PhysicalSize::new(1600, 900));
+        assert_eq!(fit.minimum, PhysicalSize::new(1050, 553));
         assert_eq!(fit.size, PhysicalSize::new(1800, 1175));
         assert_eq!(fit.position, PhysicalPosition::new(50, 50));
     }
@@ -186,7 +186,7 @@ mod tests {
             PhysicalPosition::new(0, 0),
             Insets::default(),
         );
-        assert_eq!(fit.minimum, PhysicalSize::new(2534, 1273));
+        assert_eq!(fit.minimum, PhysicalSize::new(1680, 886));
         assert_eq!(fit.size, PhysicalSize::new(2534, 1273));
         assert_eq!(fit.size.height as f64 / 2.0, 636.5);
         assert_eq!(fit.position, PhysicalPosition::new(0, 0));
@@ -201,8 +201,8 @@ mod tests {
             PhysicalPosition::new(400, 300),
             Insets::default(),
         );
-        assert_eq!(fit.minimum, PhysicalSize::new(1260, 665));
-        assert_eq!(fit.size, fit.minimum);
+        assert_eq!(fit.minimum, PhysicalSize::new(1260, 664));
+        assert_eq!(fit.size, PhysicalSize::new(1260, 665));
         assert_eq!(fit.position, PhysicalPosition::new(0, 0));
     }
 
@@ -239,8 +239,8 @@ mod tests {
             PhysicalPosition::new(2600, 100),
             Insets::default(),
         );
-        assert_eq!(normal.minimum, PhysicalSize::new(1280, 720));
-        assert_eq!(normal.size, PhysicalSize::new(1280, 720));
+        assert_eq!(normal.minimum, PhysicalSize::new(840, 443));
+        assert_eq!(normal.size, PhysicalSize::new(1267, 636));
         assert_eq!(
             plan(
                 destination,

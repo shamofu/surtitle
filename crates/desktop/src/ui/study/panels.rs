@@ -385,7 +385,7 @@ impl StudyView {
             self.clear_retained_after_up = false;
             gpui_kit::base::TextSelection::clear(window, cx);
             if transfer_focus {
-                let focus = if tab == CompanionTab::Transcript {
+                let focus = if tab == CompanionTab::Transcript && !self.segments.is_empty() {
                     self.search.read(cx).focus_handle(cx)
                 } else {
                     self.companion_focus[tab.order()].clone()
@@ -451,108 +451,30 @@ impl StudyView {
             .overflow_y_scroll()
             .p_4()
             .gap_4()
-            .child(
-                div()
-                    .text_size(px(16.))
-                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                    .child(t("この教材の処理", "Activity for this media")),
+            .when(
+                self.viewport_size
+                    .is_some_and(|size| size.height < px(600.)),
+                |body| {
+                    body.when_some(
+                        snapshot.as_ref().and_then(|snapshot| {
+                            snapshot
+                                .media
+                                .iter()
+                                .find(|media| media.id == self.media_id)
+                        }),
+                        |body, media| {
+                            body.child(
+                                div()
+                                    .text_size(px(TEXT_HEADING))
+                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                    .child(media.title.clone()),
+                            )
+                        },
+                    )
+                },
             )
-            .when(jobs.is_empty(), |body| {
-                body.child(
-                    Empty::new().p_3().header(
-                        EmptyHeader::new()
-                            .media(
-                                EmptyMedia::new()
-                                    .with_variant(EmptyMediaVariant::Icon)
-                                    .child(Icon::new(IconName::Activity)),
-                            )
-                            .description(EmptyDescription::new().child(t(
-                                "実行中の処理はありません。",
-                                "No activity for this media.",
-                            ))),
-                    ),
-                )
-            })
-            .children(jobs.into_iter().map(|job| {
-                let id = job.id.clone();
-                let kind = match job.kind.as_str() {
-                    "transcribe" => t("文字起こし", "Transcription").to_owned(),
-                    "translate" => t("翻訳", "Translation").to_owned(),
-                    "vocabulary" => t("語彙・解説", "Vocabulary / explanation").to_owned(),
-                    other => other.to_owned(),
-                };
-                let status = match job.status.as_str() {
-                    "queued" => t("開始待ち", "Queued").to_owned(),
-                    "running" => t("実行中", "Running").to_owned(),
-                    "paused" => t("一時停止", "Paused").to_owned(),
-                    "completed" => t("完了", "Completed").to_owned(),
-                    "failed" => t("失敗", "Failed").to_owned(),
-                    "cancelled" => t("中止", "Cancelled").to_owned(),
-                    "unknown" => t("結果不明", "Unknown outcome").to_owned(),
-                    other => other.to_owned(),
-                };
-                let pct = (job.progress * 100.).clamp(0., 100.) as f32;
-                let loading =
-                    job.status == "queued" || (job.status == "running" && job.progress <= 0.);
-                let progress_label = format!("{kind} · {status}");
-                let live_line = self
-                    .session
-                    .read(cx)
-                    .ai_runtime(&job.id)
-                    .and_then(|runtime| super::super::ai::format_live_runtime_status(runtime, cx));
-                column()
-                    .gap_2()
-                    .p_3()
-                    .rounded(px(8.))
-                    .border_1()
-                    .border_color(cx.theme().border)
-                    .child(
-                        row()
-                            .justify_between()
-                            .gap_2()
-                            .child(
-                                row()
-                                    .gap_2()
-                                    .child(div().text_size(px(13.)).child(kind))
-                                    .child(status_tag(status, job_status_tone(&job.status), cx)),
-                            )
-                            .child(
-                                muted(format!("{pct:.0}%"))
-                                    .flex_shrink_0()
-                                    .font_features(tabular_numbers()),
-                            ),
-                    )
-                    .child(
-                        Progress::new(format!("study-job-progress-{id}"))
-                            .value(pct)
-                            .loading(loading)
-                            .xsmall()
-                            .accessibility_label(progress_label),
-                    )
-                    .when_some(live_line, |card, line| {
-                        card.child(
-                            div()
-                                .text_size(px(12.))
-                                .text_color(cx.theme().muted_foreground)
-                                .font_features(tabular_numbers())
-                                .child(line),
-                        )
-                    })
-                    .child(
-                        compact_button(format!("study-job-{id}"))
-                            .self_start()
-                            .label(t("結果・処理を確認", "Review result and activity"))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.session
-                                    .update(cx, |_, cx| cx.emit(UiEvent::OpenAiJob(id.clone())))
-                            })),
-                    )
-            }))
             .child(
                 div()
-                    .pt_4()
-                    .border_t_1()
-                    .border_color(cx.theme().border)
                     .text_size(px(16.))
                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                     .child(t("教材と字幕", "Media and subtitles")),
@@ -594,9 +516,110 @@ impl StudyView {
                             .update(cx, |session, cx| session.request_draft_study(id, cx));
                     })),
             )
+            .child(
+                div()
+                    .pt_4()
+                    .border_t_1()
+                    .border_color(cx.theme().border)
+                    .text_size(px(16.))
+                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                    .child(t("この教材の処理", "Activity for this media")),
+            )
+            .when(jobs.is_empty(), |body| {
+                body.child(
+                    Empty::new().p_3().header(
+                        EmptyHeader::new()
+                            .media(
+                                EmptyMedia::new()
+                                    .with_variant(EmptyMediaVariant::Icon)
+                                    .child(Icon::new(IconName::Activity)),
+                            )
+                            .description(EmptyDescription::new().child(t(
+                                "実行中の処理はありません。",
+                                "No activity for this media.",
+                            ))),
+                    ),
+                )
+            })
+            .children(jobs.into_iter().map(|job| {
+                let id = job.id.clone();
+                let kind = match job.kind.as_str() {
+                    "transcribe" => t("文字起こし", "Transcription").to_owned(),
+                    "translate" => t("翻訳", "Translation").to_owned(),
+                    "vocabulary" => t("語彙・解説", "Vocabulary / explanation").to_owned(),
+                    other => other.to_owned(),
+                };
+                let status = match job.status.as_str() {
+                    "queued" => t("開始待ち", "Queued").to_owned(),
+                    "running" => t("実行中", "Running").to_owned(),
+                    "paused" => t("一時停止", "Paused").to_owned(),
+                    "completed" => t("完了", "Completed").to_owned(),
+                    "failed" => t("失敗", "Failed").to_owned(),
+                    "cancelled" => t("中止", "Cancelled").to_owned(),
+                    "unknown" => t("結果不明", "Unknown outcome").to_owned(),
+                    other => other.to_owned(),
+                };
+                let pct = (job.progress * 100.).clamp(0., 100.) as f32;
+                let progress_label = format!("{kind} · {status}");
+                let live_line = self
+                    .session
+                    .read(cx)
+                    .ai_runtime(&job.id)
+                    .and_then(|runtime| super::super::ai::format_live_runtime_status(runtime, cx));
+                column()
+                    .gap_2()
+                    .p_3()
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .child(
+                        row()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                row()
+                                    .gap_2()
+                                    .child(div().text_size(px(13.)).child(kind))
+                                    .child(status_tag(status, job_status_tone(&job.status), cx)),
+                            )
+                            .when(job.request_counts.total > 0, |row| {
+                                row.child(
+                                    muted(format!("{pct:.0}%"))
+                                        .flex_shrink_0()
+                                        .font_features(tabular_numbers()),
+                                )
+                            }),
+                    )
+                    .when(job.request_counts.total > 0 && job.progress > 0., |body| {
+                        body.child(
+                            Progress::new(format!("study-job-progress-{id}"))
+                                .value(pct)
+                                .xsmall()
+                                .accessibility_label(progress_label),
+                        )
+                    })
+                    .when_some(live_line, |card, line| {
+                        card.child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(cx.theme().muted_foreground)
+                                .font_features(tabular_numbers())
+                                .child(line),
+                        )
+                    })
+                    .child(
+                        compact_button(format!("study-job-{id}"))
+                            .self_start()
+                            .label(t("結果・処理を確認", "Review result and activity"))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.session
+                                    .update(cx, |_, cx| cx.emit(UiEvent::OpenAiJob(id.clone())))
+                            })),
+                    )
+            }))
     }
 
-    fn current_media_signature(&self, cx: &gpui_kit::App) -> Option<String> {
+    pub(super) fn current_media_signature(&self, cx: &gpui_kit::App) -> Option<String> {
         let snapshot = self.session.read(cx).snapshot.as_ref()?;
         let media = snapshot
             .media
@@ -695,6 +718,7 @@ impl StudyView {
                     && saved.text == current.text
                     && saved.status == current.status
                     && saved.timing_precision == current.timing_precision
+                    && saved.reading == current.reading
             })
         })
     }
@@ -732,10 +756,13 @@ impl StudyView {
         if self.meaning_stale(cx) || self.sources.read(cx).frozen() {
             return;
         }
-        if kind == "phrase"
-            && let Some(index) = self.meaning_candidate(cx)
-        {
-            self.prepare_suggestion(index, cx);
+        if kind == "phrase" {
+            let cues = self
+                .meaning_cues
+                .iter()
+                .filter_map(|saved| self.segments.iter().find(|cue| cue.id == saved.id).cloned())
+                .collect();
+            self.capture(cues, self.meaning_term.clone(), cx);
             return;
         }
         if let Err(error) = super::super::source_form::open_with_term(
@@ -889,7 +916,7 @@ impl StudyView {
                 .when(!meaning.is_empty(),|body|body.child(div().id("meaning-definition").test_support().role(gpui_kit::Role::Paragraph).aria_label(meaning.clone()).child(meaning)))
                 .when(!translation.is_empty(),|body|body.child(div().id("meaning-translation").test_support().role(gpui_kit::Role::Paragraph).aria_label(translation.clone()).child(translation)))
                 .when(!explanation.is_empty(),|body|body.child(div().id("meaning-explanation").test_support().role(gpui_kit::Role::Paragraph).aria_label(explanation.clone()).child(explanation)))
-                .when(candidate.is_none() && self.meaning_cues.iter().all(|saved|self.segments.iter().find(|cue|cue.id==saved.id).is_none_or(|cue|cue.translation.as_ref().is_none_or(|text|text.is_empty()))), |body|body.child(div().child(t("訳や解説はまだありません。意味を入力して保存するか、AIへの依頼を見積もれます。", "No meaning or explanation yet. Enter a meaning to save, or request an AI estimate."))))))
+                .when(candidate.is_none() && self.meaning_cues.iter().all(|saved|self.segments.iter().find(|cue|cue.id==saved.id).is_none_or(|cue|cue.translation.as_ref().is_none_or(|text|text.is_empty()))), |body|body.child(div().child(t("訳や解説はまだありません。候補に残して意味を入力するか、AIに解説を依頼できます。", "No explanation yet. Save a candidate to add your own meaning, or ask AI to explain it."))))))
             .child(row().flex_wrap().gap_2()
                 .child(compact_button("meaning-play-range").icon(IconName::Play).label(t("この区間を再生", "Play this passage")).disabled(playback_disabled)
                     .on_click(cx.listener(|this, _, _, cx| this.play_cues(this.meaning_cues.iter().map(|cue| cue.id.clone()).collect(), cx))))
@@ -938,7 +965,7 @@ impl StudyView {
                         button("save-meaning-phrase")
                             .primary()
                             .icon(IconName::BookmarkPlus)
-                            .label(t("フレーズを保存", "Save phrase"))
+                            .label(t("候補に保存", "Save as candidate"))
                             .disabled(disabled)
                             .on_click(cx.listener(|this, _, _, cx| this.edit_meaning("phrase", cx))),
                     )
@@ -1054,6 +1081,21 @@ impl StudyView {
         );
     }
 
+    #[cfg(test)]
+    pub(in crate::ui) fn show_suggestion_fixture(
+        &mut self,
+        value: VocabularyCandidate,
+        cues: Vec<SubtitleSegment>,
+        cx: &mut Context<Self>,
+    ) {
+        self.candidates = vec![BoundCandidate {
+            value,
+            cues,
+            media_signature: self.current_media_signature(cx).unwrap(),
+        }];
+        cx.notify();
+    }
+
     fn prepare_suggestion(&mut self, index: usize, cx: &mut Context<Self>) {
         if self.candidate_busy || self.sources.read(cx).frozen() {
             return;
@@ -1074,18 +1116,19 @@ impl StudyView {
         cx.spawn(async move |view, cx| {
             let result = receiver.await.unwrap_or_else(|_| {
                 Err(if ja {
-                    "候補エディタの呼び出しが中断されました。"
+                    "候補の保存が中断されました。"
                 } else {
-                    "Candidate editor request interrupted."
+                    "Saving the candidate was interrupted."
                 }
                 .into())
             });
             let _ = view.update(cx, |this, cx| {
                 this.candidate_busy = false;
                 match result {
-                    Ok(draft) => this
-                        .session
-                        .update(cx, |session, cx| session.open_source_draft(draft, cx)),
+                    Ok((view, created)) => {
+                        this.candidates_error = None;
+                        this.candidate_saved(view, created);
+                    }
                     Err(error) => this.candidates_error = Some(error),
                 }
                 cx.notify();
@@ -1125,21 +1168,27 @@ impl StudyView {
                     div()
                         .text_size(px(14.))
                         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                        .truncate()
+                        .whitespace_normal()
                         .child(t("意味・解説", "Meaning")),
                 )
         } else {
-            let (icon, heading) = match self.companion_tab {
-                CompanionTab::Transcript => (IconName::Captions, t("字幕一覧", "Transcript")),
-                CompanionTab::Transcription => {
-                    (IconName::AudioLines, t("文字起こし", "Transcription"))
+            let (icon, heading) = if self.ai_visible() {
+                (IconName::Sparkles, t("AI依頼", "AI request"))
+            } else {
+                match self.companion_tab {
+                    CompanionTab::Transcript => (IconName::Captions, t("字幕一覧", "Transcript")),
+                    CompanionTab::Transcription => {
+                        (IconName::AudioLines, t("文字起こし", "Transcription"))
+                    }
+                    CompanionTab::Suggestions => {
+                        (IconName::Sparkles, t("AI の提案", "AI suggestions"))
+                    }
+                    CompanionTab::Tools => (
+                        IconName::SlidersHorizontal,
+                        t("処理・管理", "Activity & tools"),
+                    ),
+                    CompanionTab::Meaning => unreachable!(),
                 }
-                CompanionTab::Suggestions => (IconName::Sparkles, t("AI の提案", "AI suggestions")),
-                CompanionTab::Tools => (
-                    IconName::SlidersHorizontal,
-                    t("処理・管理", "Activity & tools"),
-                ),
-                CompanionTab::Meaning => unreachable!(),
             };
             row()
                 .flex_1()
@@ -1150,7 +1199,7 @@ impl StudyView {
                     div()
                         .text_size(px(14.))
                         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                        .truncate()
+                        .whitespace_normal()
                         .child(heading),
                 )
         };
@@ -1158,7 +1207,7 @@ impl StudyView {
             .id("study-companion-header")
             .test_support()
             .track_focus(&self.companion_header_focus)
-            .h(px(44.))
+            .min_h(px(44.))
             .flex_shrink_0()
             .px_3()
             .justify_between()
@@ -1200,7 +1249,7 @@ impl StudyView {
             theme.warning,
         );
         let spring_move = theme.motion.spring_move;
-        let indicator_target = 16. + self.companion_tab.rail_order() as f32 * 40.;
+        let indicator_target = 22. + self.companion_tab.rail_order() as f32 * 58.;
         let settle = resized || !window.is_visible();
         let indicator_top = if settle {
             gpui_kit::base::motion::spring(
@@ -1298,8 +1347,16 @@ impl StudyView {
             (
                 "study-rail-transcription",
                 CompanionTab::Transcription,
-                IconName::AudioLines,
-                t("文字起こし", "Transcription"),
+                if self.embedded_ai.is_some() {
+                    IconName::Sparkles
+                } else {
+                    IconName::AudioLines
+                },
+                if self.embedded_ai.is_some() {
+                    t("AI依頼", "AI request")
+                } else {
+                    t("文字起こし", "Transcription")
+                },
                 subtitle_panel && self.companion_tab == CompanionTab::Transcription,
                 transcription_dot,
             ),
@@ -1327,7 +1384,7 @@ impl StudyView {
             .role(gpui_kit::accesskit::Role::Toolbar)
             .aria_label(t("サイドパネル切替", "Study side panels"))
             .relative()
-            .w(px(44.))
+            .w(px(RAIL_OUTER_WIDTH - 8.))
             .h_full()
             .flex_shrink_0()
             .ml(px(8.))
@@ -1370,10 +1427,11 @@ impl StudyView {
                         };
                         Toggle::new(id)
                             .pressed(active)
+                            .accessibility_id(id)
                             .accessibility_label(label)
                             .relative()
-                            .w(px(36.))
-                            .h(px(36.))
+                            .w_full()
+                            .h(px(54.))
                             .rounded(px(8.))
                             .cursor_pointer()
                             .text_color(if active { primary } else { muted_fg })
@@ -1383,7 +1441,19 @@ impl StudyView {
                             })
                             .focus_visible(move |style| style.border_1().border_color(ring))
                             .tooltip(move |window, cx| Tooltip::new(label).build(window, cx))
-                            .child(glyph)
+                            .child(column().gap_1().items_center().child(glyph).child(
+                                div().text_size(px(12.)).child(match tab {
+                                    CompanionTab::Transcript | CompanionTab::Meaning => {
+                                        t("字幕", "Transcript")
+                                    }
+                                    CompanionTab::Transcription if self.embedded_ai.is_some() => {
+                                        t("AI依頼", "AI request")
+                                    }
+                                    CompanionTab::Transcription => t("文字起こし", "Transcribe"),
+                                    CompanionTab::Suggestions => t("AIの提案", "Suggestions"),
+                                    CompanionTab::Tools => t("教材管理", "Tools"),
+                                }),
+                            ))
                             .on_mouse_down(gpui_kit::MouseButton::Left, |_, window, _| {
                                 window.prevent_default();
                             })
@@ -1429,12 +1499,26 @@ impl StudyView {
             )))
             .child(
                 button("ai-transcription")
+                    .accessibility_id("ai-transcription")
                     .self_start()
                     .icon(IconName::AudioLines)
-                    .label(t("音声から字幕を作成", "Create subtitles from audio"))
+                    .label(t(
+                        "文字起こしの音声を準備",
+                        "Prepare audio for transcription",
+                    ))
                     .disabled(self.sources.read(cx).frozen())
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.request_ai(super::super::ai::AiKind::Transcription, window, cx)
+                    })),
+            )
+            .child(
+                button("transcript-saved-excerpts")
+                    .self_start()
+                    .label(t("教材に保存した抜粋", "Saved excerpts for this media"))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.session.update(cx, |session, cx| {
+                            session.request_draft_study(this.media_id.clone(), cx)
+                        });
                     })),
             )
             .when(jobs.is_empty(), |body| {
@@ -1465,8 +1549,6 @@ impl StudyView {
                     _ => t("確認が必要", "Needs review"),
                 };
                 let pct = (job.progress * 100.).clamp(0., 100.) as f32;
-                let loading =
-                    job.status == "queued" || (job.status == "running" && job.progress <= 0.);
                 column()
                     .gap_2()
                     .pb_4()
@@ -1476,37 +1558,27 @@ impl StudyView {
                         row()
                             .justify_between()
                             .child(status_tag(state, job_status_tone(&job.status), cx))
-                            .child(
-                                muted(format!("{pct:.0}%"))
-                                    .w(px(40.))
-                                    .flex_shrink_0()
-                                    .text_right()
-                                    .font_features(tabular_numbers()),
-                            ),
-                    )
-                    .child(
-                        Progress::new(format!("transcript-job-progress-{id}"))
-                            .value(pct)
-                            .loading(loading)
-                            .xsmall()
-                            .accessibility_label(state),
-                    )
-                    .child(
-                        div()
-                            .id(format!("transcript-job-message-{}", id))
-                            .h(px(40.))
-                            .flex_shrink_0()
-                            .overflow_y_scroll()
-                            .text_size(px(13.))
-                            .line_height(px(20.))
-                            .text_color(cx.theme().muted_foreground)
-                            .when_some(job.message.clone(), |body, message| {
-                                body.child(gpui_kit::base::SelectableText::new(
-                                    format!("transcript-job-message-text-{}", id),
-                                    message,
-                                ))
+                            .when(job.request_counts.total > 0, |row| {
+                                row.child(
+                                    muted(format!("{pct:.0}%"))
+                                        .w(px(40.))
+                                        .flex_shrink_0()
+                                        .text_right()
+                                        .font_features(tabular_numbers()),
+                                )
                             }),
                     )
+                    .child(div().h(px(4.)).w_full().when(
+                        job.request_counts.total > 0 && job.progress > 0.,
+                        |slot| {
+                            slot.child(
+                                Progress::new(format!("transcript-job-meter-{id}"))
+                                    .value(pct)
+                                    .xsmall()
+                                    .accessibility_label(state),
+                            )
+                        },
+                    ))
                     .child(muted(job.created_at.clone()))
                     .child(
                         compact_button(format!("transcript-job-{}", id))
@@ -1529,7 +1601,7 @@ impl StudyView {
         let playback_disabled = !self.playback_ready(cx) || self.sources.read(cx).frozen();
         column().id("study-suggestions-panel").flex_1().min_h(px(0.)).gap_0()
             .child(row().p_3().gap_2().flex_wrap()
-                .child(compact_button("ai-vocabulary").ghost().icon(IconName::Sparkles).label(t("候補を見積もる", "Estimate suggestions"))
+                .child(compact_button("ai-vocabulary").ghost().icon(IconName::Sparkles).label(t("語彙の提案を依頼", "Request suggestions"))
                     .disabled(self.sources.read(cx).frozen()).on_click(cx.listener(|this, _, window, cx| this.request_ai(super::super::ai::AiKind::Vocabulary, window, cx))))
                 .child(icon_button("refresh-suggestions", IconName::RefreshCw, t("候補を更新", "Refresh suggestions"))
                     .disabled(self.candidates_loading).on_click(cx.listener(|this, _, _, cx| this.refresh_candidates(cx)))))
@@ -1566,7 +1638,7 @@ impl StudyView {
                                     ))
                                     .description(EmptyDescription::new().child(t(
                                         "字幕から学びたい言葉やフレーズの候補を作成できます。",
-                                        "Estimate vocabulary and phrase suggestions from the subtitles.",
+                                        "Request vocabulary and phrase suggestions for these subtitles.",
                                     ))),
                             ),
                         )
@@ -1598,7 +1670,7 @@ impl StudyView {
                                 .child(
                                     compact_button(format!("save-suggestion-{}", value.id))
                                         .icon(IconName::BookmarkPlus)
-                                        .label(t("確認して保存", "Review and save"))
+                                        .label(t("候補に保存", "Save as candidate"))
                                         .disabled(self.candidate_busy || self.sources.read(cx).frozen())
                                         .on_click(cx.listener(move |this, _, _, cx| this.prepare_suggestion(index, cx))),
                                 ),
@@ -1645,6 +1717,7 @@ mod projection_tests {
             text: "Keep the source context.".into(),
             translation: None,
             status: "confirmed".into(),
+            reading: None,
             timing_precision: "cue".into(),
             review_issues: vec![],
         };

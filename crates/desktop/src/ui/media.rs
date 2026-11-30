@@ -349,7 +349,7 @@ impl Render for MediaView {
                 .iter()
                 .any(|stream| stream.kind == "subtitle" && stream.supported_text);
         column().id("media-management").size_full().overflow_y_scroll().p_5().gap_3().bg(cx.theme().background).text_color(cx.theme().foreground)
-        .child(title(media_name.clone()))
+        .child(title("media-title", media_name.clone()))
         .when_some(media.clone(),|body,media|body.child(muted(media.path)))
         .when(self.retired(cx),|body|body.child(muted(t("データが復元されました。この画面を閉じて開き直してください。", "Data was restored; close and reopen this window."))))
         .when_some(self.confirm.clone(),|body,action|body.child(column().p_4().rounded(px(8.)).border_1().border_color(if action==Action::Remove { cx.theme().danger } else { cx.theme().border })
@@ -388,10 +388,10 @@ impl Render for MediaView {
         })
         .child(muted(t("字幕ファイルは SRT または WebVTT を選択します。切り替えても、保存したフレーズの文脈・音声・復習履歴は保持します。", "Choose an SRT or WebVTT subtitle file. Saved phrases keep their context, audio and review history when subtitles change.")))
         .when(!self.streams_loaded, |body| body.child(muted(t("トラックを確認すると利用できる音声・字幕を表示します。初回はメディアツールをダウンロードする場合があります。", "Inspect tracks to see available audio and subtitles. Media tools may download on first use."))))
-        .when(no_subtitles, |body| body.child(muted(t("埋め込み字幕はありません。字幕ファイルを読み込むか、全編の文字起こしを見積もれます。", "No embedded subtitles were found. Import a subtitle file or estimate full transcription."))))
+        .when(no_subtitles, |body| body.child(muted(t("埋め込み字幕はありません。字幕ファイルを読み込むか、AIに送る範囲を確認してください。", "No embedded subtitles were found. Import a subtitle file or review the audio to send for transcription."))))
         .when(unsupported_subtitles, |body| body.child(muted(t("画像などの非対応字幕は学習用に読み込めません。字幕ファイルか全編の文字起こしを利用してください。", "Unsupported captions, including image subtitles, cannot be imported for study. Use a subtitle file or full transcription."))))
         .when(no_subtitles || unsupported_subtitles, |body| body.when_some(media.clone().filter(|media| media.duration_ms > 0), |body, media| body.child(
-            button("media-transcribe").self_start().accessibility_id("media-transcribe").label(t("全編の文字起こしを見積もる", "Estimate full transcription")).disabled(disabled)
+            button("media-transcribe").self_start().accessibility_id("media-transcribe").label(t("全編の文字起こしを確認", "Review full transcription")).disabled(disabled)
                 .on_click(cx.listener(move |this, _, window, cx| {
                     let session = this.session.clone();
                     let intent = super::ai::AiIntent {

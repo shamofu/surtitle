@@ -8,7 +8,7 @@ impl AiStore {
         let conn = self.connect()?;
         let mut query = conn.prepare(
             "SELECT j.id FROM ai_jobs j
-            WHERE json_extract(j.plan_json,'$.apply_policy')='auto'
+            WHERE j.deleted_at_ms IS NULL AND json_extract(j.plan_json,'$.apply_policy')='auto'
             AND j.state IN ('completed','needs_review','paused')
             AND NOT EXISTS(SELECT 1 FROM ai_requests r WHERE r.job_id=j.id AND r.state!='completed')
             AND (NOT EXISTS(SELECT 1 FROM ai_local_applications a WHERE a.job_id=j.id)
@@ -42,10 +42,12 @@ impl AiStore {
             return Err(AiError::PreparationChanged);
         }
         self.connect()?.execute(
-            "INSERT OR IGNORE INTO ai_local_applications(job_id,job_digest,applied_at_ms) VALUES(?,?,?)",
+            "INSERT OR IGNORE INTO ai_local_applications(job_id,job_digest,applied_at_ms) SELECT ?1,?2,?3 FROM ai_jobs WHERE id=?1 AND deleted_at_ms IS NULL",
             params![job_id, digest, self.now_ms()],
         )?;
-        self.transcript_application_recorded(job_id, digest)?;
+        if !self.transcript_application_recorded(job_id, digest)? {
+            return Err(AiError::PreparationChanged);
+        }
         Ok(())
     }
 }

@@ -49,6 +49,122 @@ fn click_rail(harness: &Harness, label: &str, cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn narrow_study_gives_video_and_transcript_the_full_reading_width(cx: &mut TestAppContext) {
+    let harness = Harness::open(cx);
+    let mut db = Store::open(harness.root.path().join("data-v1/learning.sqlite")).unwrap();
+    let mut media = db.media("ui-media").unwrap();
+    media.title = format!(
+        "Morning conversations / {} 最終章",
+        "FieldRecordingWithoutSpaces".repeat(6)
+    );
+    db.put_media(&media).unwrap();
+    let mut cues = db.list_segments("ui-media").unwrap();
+    cues[0].text = format!(
+        "Welcome to the morning lesson. {} 最後の行",
+        "LongEnglishIdentifierWithoutSpaces".repeat(32)
+    );
+    db.set_segments("ui-media", &cues).unwrap();
+    harness.update(cx, |root, _, cx| {
+        root.session.update(cx, |session, cx| session.refresh(cx))
+    });
+    harness.wait(cx, "long media title in the snapshot", |root, app| {
+        root.session
+            .read(app)
+            .snapshot
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.media.iter().any(|item| item.title == media.title))
+    });
+    cx.simulate_window_resize(harness.window, size(px(840.), px(443.)));
+    cx.update_window(harness.window, |_, window, app| {
+        window.render_frame(app);
+        window.click(("study", 0usize), app);
+    })
+    .unwrap();
+    harness.wait_window(
+        cx,
+        harness.window,
+        "loaded long caption and narrow controls",
+        |window| {
+            window
+                .try_find("save-phrase")
+                .is_some_and(|button| button.visible() && button.disabled() != Some(true))
+                && window.find("caption-accessible-text").value() == Some(cues[0].text.as_str())
+        },
+    );
+    cx.update_window(harness.window, |_, window, app| {
+        let video = window.find("player-viewport").bounds();
+        let save = window.find("save-phrase").bounds();
+        assert!(
+            video.size.width > window.viewport_size().width * 0.85,
+            "video bounds {video:?}"
+        );
+        assert!(
+            save.bottom() <= window.viewport_size().height,
+            "save bounds {save:?}"
+        );
+        let transport = window.find("study-chrome-transport").bounds();
+        let play = window.find("play-toggle").bounds();
+        assert!(play.top() >= transport.top() && play.bottom() <= transport.bottom());
+        let source = window.find("caption-selection").bounds();
+        assert!(source.size.height > window.viewport_size().height);
+        // A single page scroll reaches the full title following the final line.
+        window.scroll(
+            "save-phrase",
+            ScrollDelta::Pixels(point(px(0.), px(-100_000.))),
+            app,
+        );
+        window.render_frame(app);
+        let heading = window.find("study-chrome-heading").bounds();
+        assert!(heading.bottom() <= window.viewport_size().height);
+        assert!(window.find("caption-selection").bounds().bottom() <= heading.top());
+        // Tab to an offscreen companion control. Focus reveals its row.
+        for _ in 0..60 {
+            window.press("tab", app);
+            window.render_frame(app);
+            if window.find("study-rail-transcript").focused() == Some(true) {
+                break;
+            }
+        }
+        assert_eq!(window.find("study-rail-transcript").focused(), Some(true));
+    })
+    .unwrap();
+    harness.wait_window(
+        cx,
+        harness.window,
+        "keyboard focus scrolls the panel selector into view",
+        |window| {
+            let tab = window.find("study-rail-transcript");
+            tab.focused() == Some(true)
+                && tab.bounds().top() >= window.find("study-watch-scroll").bounds().top()
+        },
+    );
+    cx.update_window(harness.window, |_, window, app| {
+        window.click("study-rail-transcript", app);
+    })
+    .unwrap();
+    harness.wait_window(cx, harness.window, "full-width subtitle list", |window| {
+        window
+            .try_find("subtitle-search")
+            .is_some_and(|control| control.visible())
+            && window.try_find("player-viewport").is_none()
+    });
+    cx.update_window(harness.window, |_, window, app| {
+        let panel = window.find("subtitle-panel").bounds();
+        assert!(panel.size.width > window.viewport_size().width * 0.85);
+        assert!(window.find("transcript-reading-list").bounds().size.height > px(120.));
+        window.click("study-narrow-watch", app);
+    })
+    .unwrap();
+    harness.wait_window(cx, harness.window, "return to video", |window| {
+        window
+            .try_find("player-viewport")
+            .is_some_and(|video| video.visible())
+            && window.try_find("subtitle-search").is_none()
+    });
+    harness.close(cx);
+}
+
+#[gpui_kit::test]
 fn transcription_progress_keeps_history_actions_in_place(cx: &mut TestAppContext) {
     for (locale, width) in [("en", 1600.), ("ja", 1600.), ("en", 1100.), ("ja", 1100.)] {
         let harness = Harness::open(cx);
@@ -95,7 +211,7 @@ fn transcription_progress_keeps_history_actions_in_place(cx: &mut TestAppContext
                 "paused",
                 0.99,
                 Some(
-                    "処理を一時停止しました。受信済みの字幕と費用記録は保持しています。設定を確認し、残りの処理を再開してください。 Processing is paused. Received subtitles and accounting are retained; review settings before resuming the remaining work.",
+                    "処理を一時停止しました。受信済みの字幕は利用できます。残りを送信する前に内容を確認してください。 Processing is paused. Received subtitles remain available. Review the remaining scope before sending.",
                 ),
             ),
             ("completed", 1.0, None),
@@ -106,6 +222,7 @@ fn transcription_progress_keeps_history_actions_in_place(cx: &mut TestAppContext
             snapshot.jobs = ["progress-first", "progress-second"]
                 .into_iter()
                 .map(|id| crate::application::ai::JobSummary {
+                    usage: Default::default(),
                     provider: surtitle_core::AiProvider::Vertex,
                     id: id.into(),
                     media_id: Some("ui-media".into()),
@@ -120,7 +237,7 @@ fn transcription_progress_keeps_history_actions_in_place(cx: &mut TestAppContext
                     transcript_review: false,
                     has_transcript_result: false,
                     needs_attention: status == "paused",
-                    result_state: "none".into(),
+                    result_state: crate::application::ai::JobResultState::None,
                     issue: None,
                     automatic_transcript: false,
                     transcription_ranges: Vec::new(),
@@ -153,6 +270,32 @@ fn transcription_progress_keeps_history_actions_in_place(cx: &mut TestAppContext
                 baseline = Some(positions);
             }
         }
+        click_rail(
+            &harness,
+            if locale == "ja" {
+                "処理・管理"
+            } else {
+                "Activity & tools"
+            },
+            cx,
+        );
+        harness.wait_window(
+            cx,
+            harness.window,
+            "media actions precede completed jobs",
+            |window| {
+                let Some(history) = window.try_find("study-job-progress-first") else {
+                    return false;
+                };
+                ["manage-media", "study-export", "draft-study"]
+                    .iter()
+                    .all(|id| {
+                        window.try_find(*id).is_some_and(|button| {
+                            button.visible() && button.bounds().bottom() <= history.bounds().top()
+                        })
+                    })
+            },
+        );
         harness.close(cx);
     }
 }
@@ -221,6 +364,63 @@ fn companion_tabs_present_real_content_and_keep_the_transcript_query(cx: &mut Te
 }
 
 #[gpui_kit::test]
+fn study_suggestion_saves_to_notebook_without_leaving_the_list(cx: &mut TestAppContext) {
+    let harness = Harness::open(cx);
+    let cues = commands::subtitles::list_segments(&harness.state, "ui-media".into()).unwrap();
+    let cue = &cues[0];
+    let candidate = crate::application::ai::VocabularyCandidate {
+        id: "one".into(),
+        media_id: cue.media_id.clone(),
+        segment_id: cue.id.clone(),
+        source_cue_ids: vec![cue.id.clone()],
+        start_ms: cue.start_ms,
+        end_ms: cue.end_ms,
+        term: "suggested term".into(),
+        meaning: "its definition".into(),
+        example: cue.text.clone(),
+        explanation: "learner note".into(),
+        translation: cue.translation.clone(),
+    };
+    cx.update_window(harness.window, |_, window, app| {
+        window.click(("study", 0usize), app)
+    })
+    .unwrap();
+    click_rail(&harness, "AI suggestions", cx);
+    harness.drain_callbacks(cx);
+    harness.update(cx, |root, _, cx| {
+        root.study.as_ref().unwrap().update(cx, |study, cx| {
+            study.show_suggestion_fixture(candidate, vec![cue.clone()], cx);
+        });
+    });
+    cx.update_window(harness.window, |_, window, app| {
+        window.render_frame(app);
+        window.click("save-suggestion-one", app);
+    })
+    .unwrap();
+    harness.wait_window(cx, harness.window, "suggestion saved in place", |window| {
+        window.try_find("undo-save-candidate").is_some()
+            && window.find("study-page-suggestions").visible()
+    });
+    let db = Store::open(harness.root.path().join("data-v1/learning.sqlite")).unwrap();
+    let drafts = db.study_candidates().unwrap();
+    assert_eq!(drafts.len(), 1);
+    assert_eq!(drafts[0].draft.fields["term"], "suggested term");
+    assert_eq!(drafts[0].draft.fields["meaning"], "its definition");
+    assert_eq!(drafts[0].draft.source_cues[0].id, cue.id);
+    assert_eq!(cx.read(|app| app.windows().len()), 1);
+    cx.update_window(harness.window, |_, window, app| {
+        window.click("save-suggestion-one", app)
+    })
+    .unwrap();
+    harness.wait_window(cx, harness.window, "duplicate safely retained", |window| {
+        window.try_find("undo-save-candidate").is_none()
+            && window.find("open-candidate-notebook").visible()
+    });
+    assert_eq!(db.study_candidates().unwrap().len(), 1);
+    harness.close(cx);
+}
+
+#[gpui_kit::test]
 fn meaning_keeps_its_selected_source_and_refuses_a_changed_source(cx: &mut TestAppContext) {
     let harness = Harness::open(cx);
     let first = commands::subtitles::list_segments(&harness.state, "ui-media".into())
@@ -234,7 +434,7 @@ fn meaning_keeps_its_selected_source_and_refuses_a_changed_source(cx: &mut TestA
         translation: Some("選択した別の文脈。".into()),
         ..first.clone()
     };
-    let mut store = Store::open(harness.root.path().join("learning.sqlite")).unwrap();
+    let mut store = Store::open(harness.root.path().join("data-v1/learning.sqlite")).unwrap();
     let mut media = store.media("ui-media").unwrap();
     media.duration_ms = 2000;
     store.put_media(&media).unwrap();
@@ -301,30 +501,21 @@ fn meaning_keeps_its_selected_source_and_refuses_a_changed_source(cx: &mut TestA
         window.click("save-meaning-phrase", app)
     })
     .unwrap();
-    harness.wait(cx, "deliberate owned phrase edit", |_, app| {
-        app.windows().len() == 2
-    });
-    let dialog = cx.read(|app| {
-        app.windows()
-            .into_iter()
-            .find(|window| *window != harness.window)
-            .unwrap()
-    });
     harness.wait_window(
         cx,
-        dialog,
-        "captured second source in phrase editor",
-        |window| {
-            window
-                .try_find_by_label("Example and original context")
-                .is_some_and(|input| input.value() == Some(second.text.as_str()))
-        },
+        harness.window,
+        "candidate saved from Meaning",
+        |window| window.try_find("undo-save-candidate").is_some(),
     );
-    cx.update_window(dialog, |_, window, _| window.remove_window())
-        .unwrap();
-    harness.wait(cx, "returned to retained meaning", |_, app| {
-        app.windows().len() == 1
-    });
+    assert_eq!(cx.read(|app| app.windows().len()), 1);
+    let captured = store.study_candidates().unwrap().pop().unwrap().draft;
+    assert_eq!(captured.fields["example"], second.text);
+    assert_eq!(captured.source_cues.len(), 1);
+    assert_eq!(captured.source_cues[0].id, second.id);
+    assert_eq!(
+        captured.source_cues[0].translation.as_deref(),
+        Some("A freshly applied translation for the selected passage.")
+    );
     let changed = SubtitleSegment {
         text: "Replacement source must not silently rebind the inspector.".into(),
         ..second
@@ -355,7 +546,7 @@ fn study_caption_status_distinguishes_empty_untimed_and_pre_cue_silence(cx: &mut
         .remove(0);
 
     // 1. Empty segments -> "Add subtitles to display them here." + guided empty state.
-    Store::open(harness.root.path().join("learning.sqlite"))
+    Store::open(harness.root.path().join("data-v1/learning.sqlite"))
         .unwrap()
         .set_segments("ui-media", &[])
         .unwrap();
@@ -383,10 +574,11 @@ fn study_caption_status_distinguishes_empty_untimed_and_pre_cue_silence(cx: &mut
     // 2. All source_block untimed transcript -> untimed caption status copy.
     let untimed = SubtitleSegment {
         id: "block-1".into(),
+        reading: None,
         timing_precision: "source_block".into(),
         ..template.clone()
     };
-    Store::open(harness.root.path().join("learning.sqlite"))
+    Store::open(harness.root.path().join("data-v1/learning.sqlite"))
         .unwrap()
         .set_segments("ui-media", &[untimed])
         .unwrap();
@@ -404,10 +596,11 @@ fn study_caption_status_distinguishes_empty_untimed_and_pre_cue_silence(cx: &mut
         id: "delayed-1".into(),
         start_ms: 5000,
         end_ms: 6000,
+        reading: None,
         timing_precision: "cue".into(),
         ..template
     };
-    Store::open(harness.root.path().join("learning.sqlite"))
+    Store::open(harness.root.path().join("data-v1/learning.sqlite"))
         .unwrap()
         .set_segments("ui-media", &[delayed_cue])
         .unwrap();
@@ -445,7 +638,7 @@ fn study_filter_empty_state_resets_and_shift_click_selects_visible_range_only(
         ..template.clone()
     })
     .collect::<Vec<_>>();
-    Store::open(harness.root.path().join("learning.sqlite"))
+    Store::open(harness.root.path().join("data-v1/learning.sqlite"))
         .unwrap()
         .set_segments("ui-media", &cues)
         .unwrap();
@@ -561,7 +754,7 @@ fn study_compact_viewport_continuity_and_error_recovery(cx: &mut TestAppContext)
             ..template.clone()
         })
         .collect::<Vec<_>>();
-    Store::open(harness.root.path().join("learning.sqlite"))
+    Store::open(harness.root.path().join("data-v1/learning.sqlite"))
         .unwrap()
         .set_segments("ui-media", &cues)
         .unwrap();

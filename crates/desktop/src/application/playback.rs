@@ -4,7 +4,6 @@ use super::lock;
 use crate::player::{Player, PlayerState};
 use anyhow::{Context, Result};
 use std::sync::{Mutex, MutexGuard};
-use surtitle_core::Store;
 
 #[derive(Default)]
 pub(super) struct PlaybackCoordinator {
@@ -60,7 +59,7 @@ impl PlaybackCoordinator {
         session.player.take();
         Ok(())
     }
-    pub(super) fn tick(&self, database: &Mutex<Store>, persist: bool) -> Result<PlayerState> {
+    pub(super) fn tick(&self, services: &super::Services, persist: bool) -> Result<PlayerState> {
         let mut operation = self.operation()?;
         let state = operation.poll();
         // The sampled state and DB write share the restore coordinator's lifetime.
@@ -68,9 +67,13 @@ impl PlaybackCoordinator {
             && state.ready
             && let Some(id) = operation.current_media()
         {
-            let db = lock(database)?;
+            let db = lock(&services.db)?;
             if let Ok(mut media) = db.media(&id) {
-                media.duration_ms = state.duration_ms;
+                let old_duration = media.duration_ms;
+                let old_audio_stream = media.audio_stream_index;
+                if state.duration_ms > 0 {
+                    media.duration_ms = state.duration_ms;
+                }
                 media.last_position_ms = state.position_ms;
                 if media.audio_stream_index.is_none() {
                     media.audio_stream_index = state
@@ -80,6 +83,13 @@ impl PlaybackCoordinator {
                         .and_then(|track| track.ff_index);
                 }
                 db.put_media(&media)?;
+                if (media.duration_ms, media.audio_stream_index) != (old_duration, old_audio_stream)
+                {
+                    drop(db);
+                    services
+                        .changes
+                        .publish(super::changes::ChangeDomain::Media, Some(id));
+                }
             }
         }
         Ok(state)
@@ -88,6 +98,10 @@ impl PlaybackCoordinator {
 impl PlaybackOperation<'_> {
     pub(super) fn current_media(&self) -> Option<String> {
         self.session.media_id.clone()
+    }
+    fn controls_current_media(&self, media_id: &str) -> bool {
+        self.session.media_id.as_deref() == Some(media_id)
+            && self.session.media_generation == self.session.load_generation
     }
     pub(super) fn attach(&mut self, media_id: String) {
         self.session.media_id = Some(media_id);
@@ -146,9 +160,8 @@ impl PlaybackOperation<'_> {
         control: impl FnOnce(&mut Self) -> Result<T>,
     ) -> Result<T> {
         ensure!(
-            self.session.media_id.as_deref() == Some(lease.media_id.as_str())
-                && self.session.media_generation == lease.media_generation
-                && self.session.load_generation == lease.media_generation,
+            self.controls_current_media(&lease.media_id)
+                && self.session.media_generation == lease.media_generation,
             "The media player source changed; wait for this media to finish loading"
         );
         ensure!(
@@ -307,7 +320,7 @@ pub(super) fn refresh_current_subtitles_locked(
     // A unique path prevents mpv's subtitle cache from retaining old text.
     let path = state
         .root
-        .join("prepared")
+        .join("data-v1/prepared")
         .join(format!("{}.srt", surtitle_core::id()));
     std::fs::write(
         &path,
@@ -345,6 +358,10 @@ fn source_playback_range(segments: &[SubtitleSegment], ids: &[String]) -> Result
         .map(|cue| cue.media_id.as_str())
         .unwrap_or("");
     let range = surtitle_core::confirmed_cue_range(segments, media_id, ids)?;
+    if let [cue] = range.cues {
+        let [start, end] = cue.listen_range();
+        return Ok((start, end));
+    }
     Ok((range.start_ms, range.end_ms))
 }
 
@@ -457,7 +474,7 @@ pub fn preview_media_range(
         Err(anyhow::anyhow!("Preview end time must follow start time"))
     } else {
         state.playback.operation().and_then(|mut operation| {
-            if operation.current_media().as_deref() == Some(media_id.as_str()) {
+            if operation.controls_current_media(&media_id) {
                 operation
                     .reserve_control(
                         media_id.clone(),
@@ -535,16 +552,17 @@ pub fn preview_media_range(
                             padded_start,
                             media.audio_stream_index,
                         )?;
-                        player.control(&Control {
+                        // The native source now belongs to an editor preview. Even if
+                        // its seek fails, ticks must not update a Study resume position.
+                        playback.detach();
+                        playback.control(&Control {
                             action: "seek".into(),
                             value: None,
                             start_ms: Some(padded_start),
                             end_ms: Some(padded_end),
                             bounds: None,
                             track_kind: None,
-                        })?;
-                        playback.detach();
-                        Ok(())
+                        })
                     })
                 }
             }
@@ -579,9 +597,9 @@ async fn player_control_with_lease(
     mut request: Control,
     lease: Option<MediaControlLease>,
 ) -> IpcResult<()> {
-    let state = state.clone();
+    let recency_state = state.clone();
     let handle = app.clone();
-    on_main(app, move || {
+    let watched = on_main(app, move || {
         let mut playback = state.playback.operation()?;
         if let Some(lease) = &lease {
             playback.apply_control(lease, |_| Ok(()))?;
@@ -592,7 +610,8 @@ async fn player_control_with_lease(
             return persist_volume(&state.preferences, previous, requested, |volume| {
                 request.value = Some(volume);
                 playback.control(&request)
-            });
+            })
+            .map(|()| None);
         }
         if request.action == "sentence-pause" {
             ensure!(
@@ -614,11 +633,11 @@ async fn player_control_with_lease(
                 })?;
             }
             configure_sentence_pause(&mut playback, &segments, enabled)?;
-            return Ok(());
+            return Ok(None);
         }
         if request.action == "fullscreen" {
             handle.set_fullscreen(request.value.map(|v| v != 0.))?;
-            return Ok(());
+            return Ok(None);
         }
         let player = playback.player()?;
         let selection =
@@ -663,6 +682,8 @@ async fn player_control_with_lease(
             request.action = request.action.trim_start_matches("source-").into();
         }
         player.control(&request)?;
+        let watched =
+            matches!(request.action.as_str(), "play" | "toggle-pause") && !player.poll().paused;
         if let Some(index) = selection
             && let Some(id) = playback.current_media()
         {
@@ -671,10 +692,25 @@ async fn player_control_with_lease(
             media.audio_stream_index = Some(index);
             db.put_media(&media)?;
         }
-        Ok(())
+        Ok(if watched { lease } else { None })
     })
     .await
-    .map_err(err)
+    .map_err(err)?;
+    if let Some(lease) = watched {
+        tokio::task::spawn_blocking(move || {
+            // Restore and newer playback intents invalidate the old history write.
+            let mut playback = recency_state.playback.operation()?;
+            if playback.apply_control(&lease, |_| Ok(())).is_ok() {
+                let generation = lock(&recency_state.db)?.learning_generation()?;
+                lock(&recency_state.workspace)?.record_watch(&lease.media_id, &generation)?;
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|error| error.to_string())?
+        .map_err(err)?;
+    }
+    Ok(())
 }
 pub async fn play_card_audio(
     app: crate::runtime::DesktopHost,
@@ -902,6 +938,7 @@ mod source_playback_tests {
     use surtitle_core::AppSettings;
     fn cue(id: &str, start_ms: u64, end_ms: u64) -> SubtitleSegment {
         SubtitleSegment {
+            reading: None,
             timing_precision: "cue".into(),
             id: id.into(),
             media_id: "media".into(),
@@ -1014,6 +1051,10 @@ mod source_playback_tests {
                 .contains("Preview end time must follow start time")
         );
 
+        // Leaving Study cancels loads but keeps its last media identity. A
+        // notebook preview of that same work must validate as a detached clip.
+        state.playback.operation().unwrap().attach("m1".into());
+        cancel_pending_media_loads(&state).unwrap();
         let out_of_bounds =
             preview_media_range(host.clone(), state.clone(), "m1".into(), 100, 1200).await;
         assert!(
@@ -1029,7 +1070,43 @@ mod source_playback_tests {
         // Player is uninitialized here; verify failure is clean and never touches last_position_ms.
         let uninitialized =
             preview_media_range(host.clone(), state.clone(), "m1".into(), 100, 500).await;
-        assert!(uninitialized.is_err());
+        assert!(
+            uninitialized
+                .unwrap_err()
+                .contains("Native player is unavailable")
+        );
+
+        let preview = crate::commands::playback::preview_media_range(
+            host.clone(),
+            &state,
+            "m1".into(),
+            100,
+            500,
+        );
+        let newer = crate::commands::playback::load_media(host.clone(), &state, "m1".into());
+        assert!(preview.await.unwrap_err().contains("superseded"));
+        drop(newer);
+
+        #[cfg(all(not(windows), feature = "e2e-test"))]
+        {
+            state.initialize_player(dir.path(), 0, || {}).unwrap();
+            crate::commands::playback::load_media(host.clone(), &state, "m1".into())
+                .await
+                .unwrap();
+            cancel_pending_media_loads(&state).unwrap();
+            crate::commands::playback::preview_media_range(
+                host.clone(),
+                &state,
+                "m1".into(),
+                100,
+                500,
+            )
+            .await
+            .unwrap();
+            let snapshot = state.playback_tick(true).unwrap();
+            assert!(snapshot.media_id.is_none());
+            assert!(!snapshot.paused);
+        }
 
         assert_eq!(
             lock(&state.db)

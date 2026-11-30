@@ -28,8 +28,12 @@ pub(super) fn uuid_id(id: &str) -> Result<()> {
     Ok(())
 }
 pub(super) fn bindings_root(state: &AppState) -> Result<PathBuf> {
-    let root = state.root.join("transcript-jobs");
+    let root = state.root.join("data-v1/transcript-jobs");
     fs::create_dir_all(&root)?;
+    ensure!(
+        root.canonicalize()? == state.root.canonicalize()?.join("data-v1/transcript-jobs"),
+        "Transcript binding directory changed"
+    );
     Ok(root)
 }
 pub(super) fn binding_path(state: &AppState, id: &str) -> Result<PathBuf> {
@@ -63,7 +67,7 @@ pub(super) fn load_binding(state: &AppState, job_id: &str) -> Result<TranscriptJ
     Ok(binding)
 }
 pub(super) fn receipts(state: &AppState) -> Result<Vec<AudioPreparationReceipt>> {
-    let directory = state.root.join("prepared");
+    let directory = state.root.join("data-v1/prepared");
     if !directory.exists() {
         return Ok(Vec::new());
     }
@@ -108,7 +112,9 @@ pub(super) fn receipts(state: &AppState) -> Result<Vec<AudioPreparationReceipt>>
             }
             Ok(receipt)
         })();
-        if let Ok(receipt) = loaded {
+        if let Ok(receipt) = loaded
+            && !state.ai.preparation_was_deleted(&receipt.id)?
+        {
             out.push(receipt);
         }
     }
@@ -199,6 +205,25 @@ pub(super) fn verify_source_identity(
                 == receipt.prepared_job.binding.transcript_revision,
         "元字幕が変わっています。新しい準備を確認してください。"
     );
+    drop(db);
+    verify_recording(media, receipt, hash)
+}
+
+/// Rechecking an applied result compares subtitle ownership separately and still
+/// verifies the submitted recording, selected track, language and duration.
+pub(super) fn verify_publication_audio(
+    state: &AppState,
+    receipt: &AudioPreparationReceipt,
+    hash: bool,
+) -> Result<SourceIdentity> {
+    let media = lock(&state.db)?.media(&receipt.prepared_job.binding.media_id)?;
+    verify_recording(media, receipt, hash)
+}
+fn verify_recording(
+    media: surtitle_core::Media,
+    receipt: &AudioPreparationReceipt,
+    hash: bool,
+) -> Result<SourceIdentity> {
     for task in &receipt.prepared_job.requests {
         let language = match task {
             RequestTask::AudioTranscription { language, .. }
@@ -223,7 +248,6 @@ pub(super) fn verify_source_identity(
         }),
         "Prepared audio range exceeds the current media duration. Prepare a new transcription."
     );
-    drop(db);
     ensure!(
         Path::new(&media.path).canonicalize()? == receipt.source_path.canonicalize()?,
         "教材ファイルの場所が変わっています。"

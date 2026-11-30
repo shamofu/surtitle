@@ -33,13 +33,7 @@ impl Store {
         self.all("SELECT data FROM reviews ORDER BY rowid")
     }
     pub fn list_segments(&self, media_id: &str) -> Result<Vec<SubtitleSegment>> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT data FROM segments WHERE media_id=? ORDER BY start_ms,id")?;
-        let rows = stmt
-            .query_map([media_id], |r| r.get::<_, String>(0))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        rows.iter().map(|s| Ok(serde_json::from_str(s)?)).collect()
+        super::transcript_publication::read_segments(&self.conn, media_id)
     }
     pub fn put_media(&self, media: &Media) -> Result<()> {
         ensure!(

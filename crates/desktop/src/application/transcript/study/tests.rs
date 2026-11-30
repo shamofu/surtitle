@@ -60,7 +60,7 @@ fn update(
 
 fn charge_snapshot(conn: &rusqlite::Connection) -> Vec<String> {
     [
-        "SELECT json_group_array(json_array(id,job_id,ordinal,state,reserve_microusd,charged_microusd,created_at_ms,dispatched_at_ms,settled_at_ms,usage_json,model_version)) FROM (SELECT * FROM ai_attempts ORDER BY id)",
+        "SELECT json_group_array(json_array(id,job_id,ordinal,state,created_at_ms,dispatched_at_ms,settled_at_ms,usage_json,model_version)) FROM (SELECT * FROM ai_attempts ORDER BY id)",
         "SELECT json_group_array(json_array(job_id,ordinal,state,response_json,error_code)) FROM (SELECT * FROM ai_requests ORDER BY job_id,ordinal)",
         "SELECT json_group_array(json_array(id,digest,state,approved_at_ms,approval_json)) FROM (SELECT * FROM ai_jobs ORDER BY id)",
         "SELECT json_group_array(json_array(attempt_id,evidence_json,evidence_sha256)) FROM (SELECT * FROM ai_transcript_evidence ORDER BY attempt_id)",
@@ -69,7 +69,7 @@ fn charge_snapshot(conn: &rusqlite::Connection) -> Vec<String> {
 
 fn insert_invalid_unknown(state: &AppState, conn: &rusqlite::Connection, job: &str) -> String {
     let attempt = uuid::Uuid::new_v4().to_string();
-    conn.execute("INSERT INTO ai_attempts(id,job_id,ordinal,state,reserve_microusd,created_at_ms,dispatched_at_ms) VALUES(?,?,1,'unknown',12345,1,2)", rusqlite::params![attempt, job]).unwrap();
+    conn.execute("INSERT INTO ai_attempts(id,job_id,ordinal,state,created_at_ms,dispatched_at_ms) VALUES(?,?,1,'unknown',1,2)", rusqlite::params![attempt, job]).unwrap();
     conn.execute("UPDATE ai_requests SET state='unknown',error_code='invalid_response' WHERE job_id=? AND ordinal=1", [job]).unwrap();
     let binding = load_binding(state, job).unwrap();
     let receipt = receipt_for_job(state, &binding).unwrap();
@@ -146,7 +146,8 @@ fn optional_local_draft_study_does_not_require_canonical_changes() {
         .unwrap()
         .list_segments(&original.media_id)
         .unwrap();
-    let charges = rusqlite::Connection::open(directory.path().join("charges.sqlite")).unwrap();
+    let charges =
+        rusqlite::Connection::open(directory.path().join("data-v1/ai-usage.sqlite")).unwrap();
     let before = charge_snapshot(&charges);
     let prepared = prepare_cue(&state, &job, "Hello.");
     assert!(!prepared.stale);
@@ -178,7 +179,8 @@ fn optional_local_draft_study_does_not_require_canonical_changes() {
 fn invalid_held_source_block_keeps_raw_text_and_allows_a_separately_authored_manual_excerpt() {
     let (directory, state) = fixture();
     let job = job(&state, PENDING);
-    let charges = rusqlite::Connection::open(directory.path().join("charges.sqlite")).unwrap();
+    let charges =
+        rusqlite::Connection::open(directory.path().join("data-v1/ai-usage.sqlite")).unwrap();
     let attempt = insert_invalid_unknown(&state, &charges, &job);
     let before = charge_snapshot(&charges);
     let prepared = prepare_selection(
@@ -227,8 +229,8 @@ fn invalid_held_source_block_keeps_raw_text_and_allows_a_separately_authored_man
             .iter()
             .find(|row| row.id == attempt)
             .unwrap()
-            .held_or_charged_microusd,
-        Some(12345)
+            .state,
+        "unknown"
     );
 }
 
@@ -236,7 +238,8 @@ fn invalid_held_source_block_keeps_raw_text_and_allows_a_separately_authored_man
 fn manually_recovered_source_block_bookmark_keeps_selected_text_and_separate_raw_evidence() {
     let (directory, state) = fixture();
     let job = job(&state, PENDING);
-    let charges = rusqlite::Connection::open(directory.path().join("charges.sqlite")).unwrap();
+    let charges =
+        rusqlite::Connection::open(directory.path().join("data-v1/ai-usage.sqlite")).unwrap();
     insert_invalid_unknown(&state, &charges, &job);
     let before = charge_snapshot(&charges);
     let original = view(&state, &job).unwrap();
@@ -251,6 +254,7 @@ fn manually_recovered_source_block_bookmark_keeps_selected_text_and_separate_raw
         0,
         ManualTranscriptContent::Subtitles {
             segments: vec![ReviewText {
+                reading: None,
                 timing_precision: "cue".into(),
                 word_anchors: vec![],
                 start_ms: 7500,
@@ -398,7 +402,8 @@ fn selected_bookmark_survives_restart_without_restoring_any_paid_authority() {
         &state,
         &update_selection(&state, update(&prepared, "Hello.", 500, 1000, true)).unwrap(),
     );
-    let charges = rusqlite::Connection::open(directory.path().join("charges.sqlite")).unwrap();
+    let charges =
+        rusqlite::Connection::open(directory.path().join("data-v1/ai-usage.sqlite")).unwrap();
     let before = charge_snapshot(&charges);
     drop(state);
     let reopened = Services::open(directory.path().to_path_buf()).unwrap();
@@ -418,9 +423,11 @@ fn unrelated_later_result_does_not_stale_a_local_range_but_new_relevant_raw_evid
     let (directory, state) = fixture();
     let job = job(&state, PENDING);
     let selected = stored(&state, &prepare_cue(&state, &job, "Hello."));
-    let charges = rusqlite::Connection::open(directory.path().join("charges.sqlite")).unwrap();
+    let charges =
+        rusqlite::Connection::open(directory.path().join("data-v1/ai-usage.sqlite")).unwrap();
     let output = serde_json::to_string(&ParsedOutput::Transcript {
         cues: vec![GeneratedCue {
+            reading: None,
             timing_precision: "cue".into(),
             word_anchors: vec![],
             start_ms: 7500,
@@ -458,7 +465,7 @@ fn unrelated_later_result_does_not_stale_a_local_range_but_new_relevant_raw_evid
         .unwrap(),
     );
     let other_charges =
-        rusqlite::Connection::open(other_directory.path().join("charges.sqlite")).unwrap();
+        rusqlite::Connection::open(other_directory.path().join("data-v1/ai-usage.sqlite")).unwrap();
     insert_invalid_unknown(&other, &other_charges, &other_job);
     let after_response = charge_snapshot(&other_charges);
     assert!(validate_source(&other, &block, true).is_err());

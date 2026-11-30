@@ -32,7 +32,7 @@ fn study_toggles_report_filter_and_translation_state_after_real_actions(cx: &mut
         ..marked.clone()
     };
     marked.status = "generated_review".into();
-    Store::open(harness.root.path().join("learning.sqlite"))
+    Store::open(harness.root.path().join("data-v1/learning.sqlite"))
         .unwrap()
         .set_segments("ui-media", &[marked, plain])
         .unwrap();
@@ -149,6 +149,7 @@ fn study_toggles_report_pause_loop_and_rate_after_applied_playback_actions(
     harness.wait_window(cx, harness.window, "ready playback", |window| {
         window.find("playback-rate-trigger").disabled() != Some(true)
     });
+    harness.pause_playback_at(cx, 0);
     cx.update_window(harness.window, |_, window, app| {
         window.click("playback-settings", app)
     })

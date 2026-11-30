@@ -24,7 +24,11 @@ impl CardSourceSnapshot {
 }
 
 fn selected_source_range(request: &SaveCard, cues: &[SubtitleSegment]) -> Result<AudioClipRange> {
-    let start_ms = cues[0].start_ms;
+    let start_ms = cues
+        .iter()
+        .map(|cue| cue.start_ms)
+        .min()
+        .context("missing card source")?;
     let end_ms = cues
         .iter()
         .map(|cue| cue.end_ms)
@@ -85,11 +89,11 @@ impl Store {
         );
         // Read consecutive rows, not just the requested IDs: a newly inserted
         // subtitle between two selected cues must invalidate their adjacency.
-        let mut query = self.conn.prepare(
-            "SELECT data FROM segments WHERE media_id=?1 AND (start_ms,id) >= \
-             (SELECT start_ms,id FROM segments WHERE media_id=?1 AND id=?2) \
-             ORDER BY start_ms,id LIMIT ?3",
-        )?;
+        let mut query = self.conn.prepare(&format!(
+            "SELECT data FROM segments WHERE media_id=?1 AND ({SUBTITLE_READING_ORDER}) >=
+             (SELECT {SUBTITLE_READING_ORDER} FROM segments WHERE media_id=?1 AND id=?2)
+             ORDER BY {SUBTITLE_READING_ORDER} LIMIT ?3"
+        ))?;
         let rows = query
             .query_map(
                 params![request.media_id, request.segment_id, ids.len() as i64],

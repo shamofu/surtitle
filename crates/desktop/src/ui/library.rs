@@ -20,18 +20,19 @@ use gpui_kit::component::{
 };
 use gpui_kit::{
     AnyWindowHandle, AppContext, Context, Entity, ExternalPaths, FontWeight, SharedString,
-    Subscription, Window, div, prelude::*, px, relative, uniform_list,
+    Subscription, Window, div, prelude::*, px, relative,
 };
 
 pub(crate) struct LibraryView {
     session: Entity<Session>,
     search: Entity<InputState>,
+    primary_focus: gpui_kit::FocusHandle,
     kind: &'static str,
     imports: Entity<ImportWorkspace>,
     import_dialog: Option<AnyWindowHandle>,
     error: Option<String>,
     row_filter: Option<String>,
-    row_scroll: gpui_kit::UniformListScrollHandle,
+    page: usize,
     row_ids: Vec<String>,
     _subscriptions: Vec<Subscription>,
 }
@@ -59,15 +60,20 @@ impl LibraryView {
             }
         });
         let import_changes = cx.observe(&imports, |_, _, cx| cx.notify());
+        // The first Tab needs a dispatch path while the Library snapshot loads.
+        // The same handle belongs to Continue or Open once the data arrives.
+        let primary_focus = cx.focus_handle();
+        primary_focus.focus(window, cx);
         Self {
             session,
             search,
+            primary_focus,
             kind: "all",
             imports,
             import_dialog: None,
             error: None,
             row_filter: None,
-            row_scroll: gpui_kit::UniformListScrollHandle::new(),
+            page: 0,
             row_ids: Vec::new(),
             _subscriptions: vec![changed, snapshot, import_changes],
         }
@@ -109,6 +115,13 @@ impl LibraryView {
         }
         cx.notify();
     }
+    pub(super) fn watch_files(&mut self, paths: Option<Vec<String>>, cx: &mut Context<Self>) {
+        self.open_import(cx);
+        if self.import_dialog.is_some() && !self.imports.read(cx).view().frozen {
+            self.imports
+                .update(cx, |_, cx| cx.emit(import::WatchFiles(paths)));
+        }
+    }
     fn reset_filters(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.kind = "all";
         self.search
@@ -147,32 +160,20 @@ impl Render for LibraryView {
             .cloned()
             .collect();
         let row_ids: Vec<_> = rows.iter().map(|media| media.id.clone()).collect();
+        const PAGE_SIZE: usize = 12;
+        let pages = rows.len().div_ceil(PAGE_SIZE);
         if row_filter_changed {
-            let top = self
-                .row_scroll
-                .0
-                .borrow()
-                .base_handle
-                .logical_scroll_top()
-                .0;
-            if let Some(index) = retained_anchor(&self.row_ids, top, &row_ids) {
-                let scroll = self.row_scroll.0.borrow();
-                if let Some(item) = scroll.last_item_size {
-                    let offset = scroll.base_handle.offset();
-                    let within = offset.y + item.item.height * top as f32;
-                    scroll.base_handle.set_offset(gpui_kit::point(
-                        offset.x,
-                        within - item.item.height * index as f32,
-                    ));
-                }
-            }
+            self.page = retained_anchor(&self.row_ids, self.page * PAGE_SIZE, &row_ids)
+                .map_or(0, |index| index / PAGE_SIZE);
         }
+        self.page = self.page.min(pages.saturating_sub(1));
+        let page = self.page;
         self.row_ids = row_ids;
         let continuing = session
             .snapshot
             .as_ref()
             .map(|snapshot| {
-                snapshot
+                let mut eligible = snapshot
                     .media
                     .iter()
                     .filter(|media| {
@@ -181,9 +182,17 @@ impl Render for LibraryView {
                             && (media.duration_ms == 0
                                 || media.last_position_ms < media.duration_ms)
                     })
-                    .take(3)
                     .cloned()
-                    .collect::<Vec<_>>()
+                    .collect::<Vec<_>>();
+                let recent: std::collections::HashMap<_, _> = snapshot
+                    .recently_watched
+                    .iter()
+                    .enumerate()
+                    .map(|(rank, id)| (id, rank))
+                    .collect();
+                eligible.sort_by_key(|media| recent.get(&media.id).copied().unwrap_or(usize::MAX));
+                eligible.truncate(1);
+                eligible
             })
             .unwrap_or_default();
         let broken_media: Vec<(String, String)> = session
@@ -212,7 +221,7 @@ impl Render for LibraryView {
         let foreground = theme.foreground;
         let border = theme.border;
         let surface = theme.popover;
-        let raised = theme.secondary;
+
         let subdued = theme.muted_foreground;
         let accent = theme.primary;
         let accent_soft = theme.accent;
@@ -220,14 +229,15 @@ impl Render for LibraryView {
         let danger = theme.danger;
         let transparent = theme.transparent;
         let imports = self.imports.read(cx).view();
-        let wide = window.viewport_size().width >= px(1100.);
+
         let spacious = window.viewport_size().width >= px(1600.);
-        let table_max_height = (40. + total as f32 * 68.).max(120.);
+
         let row_tone = gpui_kit::component::button::ButtonCustomVariant::new(cx)
             .color(surface)
             .foreground(foreground)
             .hover(hover)
             .active(accent_soft);
+        let has_resume = !continuing.is_empty();
         let continuing_items: Vec<_> = continuing
             .into_iter()
             .map(|media| {
@@ -242,19 +252,17 @@ impl Render for LibraryView {
                 (media, fill)
             })
             .collect();
-        column().id("library-view").size_full().min_h(px(0.))
+        column().id("library-view").when(loading, |body| body.track_focus(&self.primary_focus)).size_full().min_h(px(0.))
             .px(px(24.)).pt(px(if spacious { 28. } else { 20. })).pb(px(24.))
             .gap(px(18.)).bg(background).text_color(foreground)
             .border_2().border_color(transparent)
             .drag_over::<ExternalPaths>(|style, _, _, cx| style.border_2().border_color(cx.theme().primary))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
                 if this.imports.read(cx).view().frozen { return; }
-                this.imports.update(cx, |imports, cx| imports.add(
-                    paths.paths().iter().map(|path| path.to_string_lossy().into_owned()).collect(), true, cx));
-                this.open_import(cx);
+                this.watch_files(Some(paths.paths().iter().map(|path| path.to_string_lossy().into_owned()).collect()), cx);
             }))
             .child(row().flex_shrink_0().flex_wrap().justify_between().items_end().gap(px(16.)).child(
-                column().flex_1().min_w(px(0.)).gap(px(4.)).child(title(t("ライブラリ", "Library")))
+                column().flex_1().min_w(px(0.)).gap(px(4.)).child(title("library-title", t("作品", "Library")))
                     .child(row().gap(px(8.)).text_color(subdued).text_size(px(TEXT_CAPTION))
                         .child(Icon::new(IconName::Upload).size(px(14.)))
                         .child(t(
@@ -274,10 +282,15 @@ impl Render for LibraryView {
                                     .update(cx, |session, cx| session.request_transfer(cx))
                             })),
                     )
-                    .child(button("open-import").primary().icon(IconName::Plus)
-                        .label(t("動画・音声を追加", "Add media"))
+                    .child(button("open-import").ghost().icon(IconName::Plus)
+                        .label(t("取り込み設定・一括追加", "Import options"))
                         .accessibility_id("library-add-media").disabled(imports.frozen)
                         .on_click(cx.listener(|this, _, _, cx| this.open_import(cx))))
+                    .when(overall > 0, |actions| actions.child(button("library-watch-file").primary().icon(IconName::Play)
+                        .when(!has_resume, |button| button.track_focus(&self.primary_focus))
+                        .label(t("動画・音声を開く", "Open video or audio"))
+                        .disabled(imports.frozen)
+                        .on_click(cx.listener(|this, _, _, cx| this.watch_files(None, cx)))))
             ))
             .when(!broken_media.is_empty(), |body| {
                 let first_id = broken_media[0].0.clone();
@@ -346,8 +359,8 @@ impl Render for LibraryView {
                         .children(continuing_items.into_iter().map(|(media, progress_fill)| {
                             let id = media.id.clone();
                             let progress_id = media.id.clone();
-                            Button::new(SharedString::from(format!("resume-{id}"))).custom(row_tone).surface_colors(surface, hover, accent_soft)
-                                .flex_1().min_w(px(260.)).h(px(76.)).px(px(16.)).rounded(px(RADIUS_MD))
+                            Button::new(SharedString::from(format!("resume-{id}"))).track_focus(&self.primary_focus).custom(row_tone).surface_colors(surface, hover, accent_soft)
+                                .flex_1().min_w(px(0.)).h_auto().min_h(px(76.)).py_3().px(px(16.)).rounded(px(RADIUS_MD))
                                 .border_1().border_l(px(3.)).border_color(border)
                                 .accessibility_id(format!("library-resume-{id}"))
                                 .accessibility_label(format!("{}: {}", media.title, t("続きを再生", "Continue")))
@@ -357,8 +370,8 @@ impl Render for LibraryView {
                                         .child(Icon::new(IconName::Play).size(px(16.))))
                                     .child(column().flex_1().min_w(px(0.)).gap(px(4.))
                                         .child(div().text_size(px(TEXT_SUBHEADING)).font_weight(FontWeight::SEMIBOLD)
-                                            .truncate().child(media.title))
-                                        .child(row().gap(px(10.)).text_size(px(TEXT_CAPTION)).text_color(subdued).font_features(tabular_numbers())
+                                            .whitespace_normal().child(media.title))
+                                        .child(row().flex_wrap().gap(px(8.)).text_size(px(TEXT_CAPTION)).text_color(subdued).font_features(tabular_numbers())
                                             .child(language_name(&media.learning_language, ja))
                                             .child(if media.duration_ms > 0 {
                                                 format!("{} / {}", timestamp(media.last_position_ms), timestamp(media.duration_ms))
@@ -376,7 +389,7 @@ impl Render for LibraryView {
                                                 .child(div().h_full().bg(accent).w(relative(fill)))
                                         ))))
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.session.update(cx, |session, cx| session.navigate(Route::Study(id.clone()), cx))
+                                    this.session.update(cx, |_, cx| cx.emit(UiEvent::PlayMedia(id.clone())))
                                 }))
                         }))
                     )
@@ -441,7 +454,7 @@ impl Render for LibraryView {
             } else if let Some(error) = failed.filter(|_| !has_snapshot) {
                 column().p_6().gap_3()
                     .child(Alert::error("library-load-error", error))
-                    .child(button("retry-library").self_start().label(t("再試行", "Retry"))
+                    .child(button("retry-library").track_focus(&self.primary_focus).self_start().label(t("再試行", "Retry"))
                         .accessibility_id("library-retry").on_click(cx.listener(|this,_,_,cx| {
                             this.session.update(cx, |session,cx| session.refresh(cx))
                         }))).into_any_element()
@@ -475,11 +488,12 @@ impl Render for LibraryView {
                     .content(
                         EmptyContent::new().child(
                             button("library-empty-action")
+                                .when(overall == 0, |button| button.track_focus(&self.primary_focus))
                                 .primary()
                                 .label(if filtering {
                                     t("条件をリセット", "Reset filters")
                                 } else {
-                                    t("動画・音声を追加する", "Add video or audio")
+                                    t("動画・音声を開く", "Open video or audio")
                                 })
                                 .accessibility_id("library-empty-action")
                                 .disabled(imports.frozen)
@@ -487,24 +501,16 @@ impl Render for LibraryView {
                                     if filtering {
                                         this.reset_filters(window, cx);
                                     } else {
-                                        this.open_import(cx);
+                                        this.watch_files(None, cx);
                                     }
                                 })),
                         ),
                     )
                     .into_any_element()
             } else {
-                column().gap_0().flex_1().min_h(px(0.)).max_h(px(table_max_height))
-                    .border_1().border_color(border).rounded(px(RADIUS_MD)).overflow_hidden()
-                    .child(row().h(px(40.)).flex_shrink_0().pl(px(18.)).pr(px(70.)).gap(px(16.))
-                        .bg(raised)
-                        .text_size(px(TEXT_CAPTION)).text_color(subdued)
-                        .child(div().flex_1().child(t("タイトル", "Title")))
-                        .when(wide, |row| row.child(div().w(px(100.)).child(t("学習言語", "Language"))))
-                        .child(div().w(px(105.)).child(t("字幕", "Subtitles")))
-                        .when(wide, |row| row.child(div().w(px(105.)).child(t("フレーズ", "Phrases"))))
-                        .child(div().w(px(150.)).child(t("再生位置 / 長さ", "Position / length"))))
-                    .child(uniform_list("library-media", rows.len(), move |range,window,cx| range.map(|index| {
+                column().gap_2().flex_1().min_h(px(0.))
+                    .child(column().id(("library-media", page)).flex_1().min_h(px(0.)).overflow_y_scroll()
+                    .children((page*PAGE_SIZE..((page+1)*PAGE_SIZE).min(rows.len())).map(|index| {
                         let media = &rows[index];
                         let id = media.id.clone();
                         let manage_id = media.id.clone();
@@ -517,68 +523,38 @@ impl Render for LibraryView {
                             "importing" => t("読み込み中", "Importing"),
                             _ => t("ローカルファイル", "Local file"),
                         };
-                        row().w_full().h(px(68.)).gap_0().bg(surface).border_t_1().border_color(border)
+                        row().w_full().min_h(px(64.)).flex_shrink_0().gap_0().bg(surface).border_t_1().border_color(border)
                             .child(
                                 Button::new(("study", index)).motion_identity(format!("study-{id}")).custom(row_tone).surface_colors(surface, hover, accent_soft)
                                     .accessibility_id(format!("study-{id}")).accessibility_label(media.title.clone())
-                                    .flex_1().min_w(px(0.)).h_full().px(px(18.)).rounded(px(0.))
-                                    .child(row().w_full().gap(px(16.)).text_size(px(TEXT_CAPTION)).text_color(subdued)
-                                            .child(row().flex_1().min_w(px(0.)).gap(px(12.))
-                                                .child(div().w(px(24.)).flex_shrink_0().child(
-                                                    if issue {
-                                                        Icon::new(IconName::TriangleAlert).size(px(19.)).text_color(danger)
-                                                    } else {
-                                                        Icon::new(if media.kind == "audio" {
-                                                            IconName::Headphones
-                                                        } else {
-                                                            IconName::FileVideoCamera
-                                                        })
-                                                        .size(px(19.))
-                                                    },
-                                                ))
-                                                .child(column().flex_1().min_w(px(0.)).gap(px(2.))
-                                                    .child(div().truncate().text_size(px(TEXT_SUBHEADING)).font_weight(FontWeight::SEMIBOLD)
-                                                        .text_color(foreground).child(media.title.clone()))
-                                                    .child(row().gap(px(10.)).text_size(px(TEXT_CAPTION))
-                                                        .child(if media.kind == "audio" { t("音声","Audio") } else { t("動画","Video") })
-                                                        .child(
-                                                            div()
-                                                                .when(issue, |el| {
-                                                                    el.text_color(danger)
-                                                                        .font_weight(FontWeight::MEDIUM)
-                                                                })
-                                                                .child(status),
-                                                        )
-                                                        .when(!wide, |r| r
-                                                            .child(language_name(&media.learning_language,ja))
-                                                            .child(div().font_features(tabular_numbers()).child(if ja {format!("{} 件", media.card_count)} else {format!("{} saved", media.card_count)}))))))
-                                            .when(wide, |row| row.child(div().w(px(100.)).child(language_name(&media.learning_language,ja))))
-                                            .child(div().w(px(105.)).font_features(tabular_numbers()).child(if media.segment_count == 0 {
-                                                t("字幕なし", "No subtitles").into()
-                                            } else if ja { format!("{} 行", media.segment_count) }
-                                            else { format!("{} lines", media.segment_count) }))
-                                            .when(wide, |row| row.child(div().w(px(105.)).font_features(tabular_numbers()).child(if ja {
-                                                format!("{} 件", media.card_count)
-                                            } else { format!("{} saved", media.card_count) })))
-                                            .child(column().w(px(150.)).gap(px(6.))
-                                                .child(row().gap(px(4.)).text_size(px(TEXT_CAPTION)).font_features(tabular_numbers())
-                                                    .child(div().text_color(foreground).child(timestamp(media.last_position_ms)))
-                                                    .child(format!("/ {}", if media.duration_ms > 0 { timestamp(media.duration_ms) } else { "—".into() })))
-                                                .when(media.duration_ms > 0, |col| col.child(div().id(SharedString::from(format!("library-progress-{}",media.id)))
-                                                    .role(gpui_kit::accesskit::Role::ProgressIndicator)
-                                                    .aria_label(t("再生位置", "Playback position"))
-                                                    .aria_numeric_value(media.last_position_ms.min(media.duration_ms) as f64)
-                                                    .aria_min_numeric_value(0.).aria_max_numeric_value(media.duration_ms as f64)
-                                                    .w_full().h(px(3.)).bg(border).rounded(px(2.))
-                                                    .child(div().h_full().bg(accent).w(relative(
-                                                        super::motion_controls::progress(format!("library-progress-{}-{}", media.id, media.duration_ms), (media.last_position_ms as f32 / media.duration_ms as f32).clamp(0.,1.), window, cx)
-                                                    )))))))
-                                        .on_click(move |_,_,cx| model.update(cx, |session,cx| session.navigate(Route::Study(id.clone()),cx))),
+                                    .flex_1().min_w(px(0.)).h_auto().min_h(px(64.)).py_2().px(px(12.)).rounded(px(0.))
+                                    .child(row().w_full().items_center().gap_3()
+                                        .child(Icon::new(if issue { IconName::TriangleAlert } else if media.kind == "audio" { IconName::Headphones } else { IconName::FileVideoCamera })
+                                            .size(px(20.)).text_color(if issue { danger } else { subdued }))
+                                        .child(column().flex_1().min_w_0().gap_1()
+                                            .child(div().whitespace_normal().font_weight(FontWeight::SEMIBOLD)
+                                                .text_size(px(TEXT_SUBHEADING)).child(media.title.clone()))
+                                            .child(row().flex_wrap().gap_3().text_size(px(TEXT_CAPTION)).text_color(subdued)
+                                                .child(language_name(&media.learning_language,ja))
+                                                .child(if ja { format!("字幕 {} 行", media.segment_count) } else {format!("{} subtitles",media.segment_count)})
+                                                .child(if ja { format!("フレーズ {} 件", media.card_count) } else {format!("{} phrases",media.card_count)})
+                                                .child(div().font_features(tabular_numbers()).child(format!("{} / {}", timestamp(media.last_position_ms), if media.duration_ms>0 { timestamp(media.duration_ms) } else { "—".into() })))
+                                                .when(issue, |meta| meta.child(div().text_color(danger).child(status))))
+                                            .when(media.duration_ms>0, |col| col.child(div().id(SharedString::from(format!("library-progress-{}",media.id)))
+                                                .role(gpui_kit::accesskit::Role::ProgressIndicator)
+                                                .aria_label(t("再生位置", "Playback position"))
+                                                .aria_numeric_value(media.last_position_ms.min(media.duration_ms) as f64)
+                                                .aria_min_numeric_value(0.).aria_max_numeric_value(media.duration_ms as f64)
+                                                .w_full().h(px(2.)).bg(border)
+                                                .child(div().h_full().bg(accent).w(relative((media.last_position_ms as f32 / media.duration_ms as f32).clamp(0.,1.))))))))
+                                    .on_click(move |_,_,cx| model.update(cx, |session,cx| {
+                                        if issue {session.navigate(Route::Study(id.clone()),cx);} else {cx.emit(UiEvent::PlayMedia(id.clone()));}
+                                    })),
                                 )
                                 .child(
                                     div()
-                                        .w(px(56.))
-                                        .h_full()
+                                        .w(px(42.))
+                                        .flex_shrink_0()
                                         .flex()
                                         .items_center()
                                         .justify_center()
@@ -598,7 +574,14 @@ impl Render for LibraryView {
                                         }),
                                     ),
                             )
-                    }).collect::<Vec<_>>()).track_scroll(&self.row_scroll).with_horizontal_sizing_behavior(gpui_kit::ListHorizontalSizingBehavior::FitList).w_full().flex_1().min_h(px(0.)))
+                    })))
+                    .when(pages > 1, |list| list.child(row().justify_end().flex_wrap().gap_3()
+                        .child(compact_button("library-prev").label(t("前へ","Previous")).disabled(page == 0)
+                            .on_click(cx.listener(|this,_,_,cx| { this.page = this.page.saturating_sub(1); cx.notify(); })))
+                        .child(muted(format!("{} / {pages}",page+1)).font_features(tabular_numbers()))
+                        .child(compact_button("library-next").label(t("次へ","Next")).disabled(page+1>=pages)
+                            .on_click(cx.listener(|this,_,_,cx| { this.page += 1; cx.notify(); })))))
+
                     .into_any_element()
             })
     }

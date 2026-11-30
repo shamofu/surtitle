@@ -1,10 +1,7 @@
 //! Offline contract tests for the production execution state machine. Neither a
 //! network listener nor real Google credentials are used or configurable here.
 use super::*;
-use crate::{
-    sha256_bytes, AudioAttachment, BudgetLimits, JobQuote, PreparationBinding, PreparedJob,
-    SourceCue,
-};
+use crate::{sha256_bytes, AudioAttachment, JobQuote, PreparationBinding, PreparedJob, SourceCue};
 use rusqlite::Connection;
 use serde_json::json;
 use std::{
@@ -16,6 +13,8 @@ use std::{
     },
 };
 
+#[cfg(feature = "e2e-fixtures")]
+mod mock_provider;
 mod model_boundary_replay;
 
 const FAKE_TOKEN: &str = "test-only-bearer-secret-never-persist";
@@ -35,7 +34,7 @@ fn transcript_task(directory: &std::path::Path) -> RequestTask {
 }
 
 #[tokio::test]
-async fn transcript_evidence_retains_rejected_response_and_exact_cost_without_resending() {
+async fn transcript_evidence_retains_rejected_response_and_reported_usage_without_resending() {
     let directory = tempfile::tempdir().unwrap();
     let mut response = transcript_response();
     response["candidates"][0]["content"]["parts"][0]["text"] =
@@ -71,7 +70,8 @@ async fn transcript_evidence_retains_rejected_response_and_exact_cost_without_re
 }
 
 #[tokio::test]
-async fn transcript_evidence_persistence_and_settlement_failures_keep_hold_and_block_candidates() {
+async fn transcript_evidence_persistence_and_settlement_failures_remain_unresolved_and_block_candidates(
+) {
     for evidence_failure in [true, false] {
         let directory = tempfile::tempdir().unwrap();
         let h = Harness::with_tasks(
@@ -131,117 +131,38 @@ async fn transcript_evidence_marks_unparseable_json_without_retaining_unsafe_byt
 type Events = Arc<Mutex<Vec<&'static str>>>;
 type Hook = Mutex<Option<Box<dyn FnOnce() + Send>>>;
 
-fn unprice(mut harness: Harness) -> Harness {
-    let plan = harness.store.prepared_job(&harness.quote.id).unwrap();
-    let mut execution = plan.execution.clone();
-    execution.model_id = "gemini-unlisted-future".into();
-    execution.location = "asia-northeast1".into();
-    execution.max_output_tokens = 2048;
-    execution.price = None;
-    harness.quote = harness
-        .store
-        .prepare(plan.with_execution(execution).unwrap())
-        .unwrap();
-    harness.store.set_budget(BudgetLimits::default()).unwrap();
-    harness
-}
-
 #[tokio::test]
-async fn unpriced_scope_runs_exact_approved_requests_and_keeps_cost_unknown_after_success() {
-    let h = unprice(Harness::with_approval(
-        vec![task(), task()],
-        vec![
-            Ok(FakeResponse::json(valid_response())),
-            Ok(FakeResponse::json(valid_response())),
-        ],
-        false,
-    ));
-    assert!(h.execute().await.is_err());
-    assert!(h
-        .store
-        .approve_scope(&h.quote.id, &h.quote.digest, false, true)
-        .is_err());
-    assert!(h
-        .store
-        .approve_scope(&h.quote.id, &h.quote.digest, true, false)
-        .is_err());
+async fn communication_unknown_is_a_separate_blocking_outcome() {
+    let h = Harness::with_approval(vec![task()], vec![Err(SendFailure::Timeout)], false);
     h.store
-        .approve_scope(&h.quote.id, &h.quote.digest, true, true)
-        .unwrap();
-    assert_eq!(h.quote.estimated_max_microusd, None);
-    assert_eq!(h.quote.total_output_tokens, 4096);
-    for ordinal in 0..2 {
-        let result = h.execute().await.unwrap().unwrap();
-        assert_eq!(result.ordinal, ordinal);
-        assert_eq!(result.charged_microusd, None);
-    }
-    let summary = h.store.summary().unwrap();
-    assert_eq!(summary.unpriced_attempts, 2);
-    assert!(!summary.monetary_totals_complete);
-    assert!(summary.unknown_attempts.is_empty());
-    assert_eq!(h.store.quote(&h.quote.id).unwrap().state, "completed");
-    assert!(h.execute().await.is_err());
-    assert!(h
-        .store
-        .reapprove_scope(&h.quote.id, &h.quote.digest, true, true)
-        .is_err());
-    assert_eq!(h.sends(), 2);
-    let requests = h.transport.requests.lock().unwrap();
-    assert!(requests[0]
-        .url
-        .starts_with("https://asia-northeast1-aiplatform.googleapis.com/"));
-    assert!(requests[0]
-        .url
-        .ends_with("/models/gemini-unlisted-future:generateContent"));
-    assert_eq!(
-        requests[0].body["generationConfig"]["maxOutputTokens"],
-        2048
-    );
-    assert_eq!(requests[0].body["generationConfig"]["candidateCount"], 1);
-    assert!(requests[0].body["generationConfig"]
-        .get("thinkingConfig")
-        .is_none());
-}
-
-#[tokio::test]
-async fn unpriced_communication_unknown_is_a_separate_blocking_outcome() {
-    let h = unprice(Harness::with_approval(
-        vec![task()],
-        vec![Err(SendFailure::Timeout)],
-        false,
-    ));
-    h.store
-        .approve_scope(&h.quote.id, &h.quote.digest, true, true)
+        .approve_scope(&h.quote.id, &h.quote.digest, true)
         .unwrap();
     assert!(matches!(h.execute().await, Err(AiError::UnknownOutcome)));
     assert!(h.execute().await.is_err());
     let summary = h.store.summary().unwrap();
-    assert_eq!(summary.unpriced_attempts, 1);
     assert_eq!(summary.unknown_attempts.len(), 1);
-    assert_eq!(summary.unknown_attempts[0].held_or_charged_microusd, None);
     assert!(h
         .store
-        .reapprove_scope(&h.quote.id, &h.quote.digest, true, true)
+        .reapprove_scope(&h.quote.id, &h.quote.digest, true)
         .is_err());
     let reopened = AiStore::open(&h.transport.db_path).unwrap();
     reopened.recover_interrupted().unwrap();
-    assert_eq!(reopened.summary().unwrap().unpriced_attempts, 1);
     assert_eq!(reopened.summary().unwrap().unknown_attempts.len(), 1);
     assert_eq!(h.sends(), 1);
 }
 
 #[tokio::test]
-async fn replacing_model_price_or_template_after_reservation_cannot_reuse_approval() {
-    let h = unprice(Harness::with_approval(vec![task()], vec![], false));
+async fn replacing_model_settings_or_template_after_reservation_cannot_reuse_approval() {
+    let h = Harness::with_approval(vec![task()], vec![], false);
     h.store
-        .approve_scope(&h.quote.id, &h.quote.digest, true, true)
+        .approve_scope(&h.quote.id, &h.quote.digest, true)
         .unwrap();
     let original = h.store.reserve_next(&h.quote.id).unwrap().unwrap();
     for mutation in 0..4 {
         let mut changed = original.clone();
         match mutation {
             0 => changed.execution.model_id = "gemini-another-model".into(),
-            1 => changed.execution.location = "global".into(),
+            1 => changed.execution.location = "us-east1".into(),
             2 => changed.execution.max_output_tokens += 1,
             _ => {
                 changed.body_snapshot["systemInstruction"]["parts"][0]["text"] =
@@ -303,6 +224,7 @@ impl Transport for FakeTransport {
 
     async fn send(
         &self,
+        _: &ReservedRequest,
         url: &str,
         token: &str,
         body: &Value,
@@ -411,15 +333,8 @@ impl Harness {
         mode: ResponseMode,
     ) -> Self {
         let directory = tempfile::tempdir().unwrap();
-        let db_path = directory.path().join("charges.sqlite");
+        let db_path = directory.path().join("ai-usage.sqlite");
         let store = AiStore::open(&db_path).unwrap();
-        store
-            .set_budget(BudgetLimits {
-                per_job_microusd: 1_000_000,
-                daily_microusd: 1_000_000,
-                monthly_microusd: 1_000_000,
-            })
-            .unwrap();
         let plan = PreparedJob::fixture(
             "Deterministic offline Vertex test".into(),
             "fixture-project".into(),
@@ -484,11 +399,7 @@ impl Harness {
         let summary = self.store.summary().unwrap();
         assert_eq!(summary.unknown_attempts.len(), 1);
         assert_eq!(summary.unknown_attempts[0].state, "unknown");
-        assert_eq!(summary.daily_actual_charged_microusd, 0);
-        assert_eq!(
-            summary.daily_held_microusd,
-            self.quote.requests[0].estimated_max_microusd.unwrap()
-        );
+        assert_eq!(summary.totals.unreported_sends, 0);
         assert_eq!(
             self.store.quote(&self.quote.id).unwrap().state,
             "needs_review"
@@ -497,9 +408,33 @@ impl Harness {
         assert_eq!(self.sends(), 1);
     }
 
+    async fn assert_received_without_usage(&self) {
+        let delivered = self.execute().await.unwrap().unwrap();
+        let saved = self.store.response(&self.quote.id, 0).unwrap().unwrap();
+        assert_eq!(
+            serde_json::to_value(saved).unwrap(),
+            serde_json::to_value(delivered.output).unwrap()
+        );
+        let quote = self.store.quote(&self.quote.id).unwrap();
+        let summary = self.store.summary_for(quote.execution.provider).unwrap();
+        assert_eq!(quote.state, "completed");
+        assert!(quote.remaining_ordinals.is_empty());
+        assert_eq!(
+            quote.usage,
+            crate::UsageTotals {
+                started_sends: 1,
+                unreported_sends: 1,
+                ..Default::default()
+            }
+        );
+        assert_eq!(summary.totals, quote.usage);
+        assert!(summary.unknown_attempts.is_empty());
+        assert!(!matches!(self.execute().await, Ok(Some(_))));
+        assert_eq!(self.sends(), 1);
+    }
+
     fn assert_unsent(&self) {
         let summary = self.store.summary().unwrap();
-        assert_eq!(summary.daily_charged_or_held_microusd, 0);
         assert!(summary.unknown_attempts.is_empty());
         assert_eq!(self.sends(), 0);
         let conn = Connection::open(&self.transport.db_path).unwrap();
@@ -593,7 +528,6 @@ async fn streaming_preview_is_scoped_and_only_final_validated_content_settles_on
                 .response(&event.job_id, event.ordinal)
                 .unwrap()
                 .is_none());
-            assert!(store.summary().unwrap().daily_held_microusd > 0);
         }
         events.lock().unwrap().push(event);
     });
@@ -609,11 +543,6 @@ async fn streaming_preview_is_scoped_and_only_final_validated_content_settles_on
     .await
     .unwrap()
     .unwrap();
-    assert_eq!(result.charged_microusd, Some(575));
-    assert_eq!(
-        h.store.summary().unwrap().daily_actual_charged_microusd,
-        575
-    );
     assert!(h.store.summary().unwrap().unknown_attempts.is_empty());
     assert!(h.execute().await.is_err());
     assert_eq!(h.sends(), 1);
@@ -646,7 +575,7 @@ async fn streaming_preview_is_scoped_and_only_final_validated_content_settles_on
 }
 
 #[tokio::test]
-async fn streaming_known_invalid_output_settles_but_partial_disconnect_keeps_hold() {
+async fn streaming_known_invalid_output_settles_but_partial_disconnect_remains_unknown() {
     let mut rejected = valid_response();
     rejected["candidates"][0]["finishReason"] = json!("MAX_TOKENS");
     let h = Harness::with_response_mode(
@@ -657,12 +586,7 @@ async fn streaming_known_invalid_output_settles_but_partial_disconnect_keeps_hol
     );
     let observed = Arc::new(Mutex::new(Vec::<ExecutionEvent>::new()));
     let events = observed.clone();
-    let store = h.store.clone();
     let observer: ExecutionObserver = Arc::new(move |event| {
-        if event.rejection_reason.is_some() {
-            assert_eq!(store.summary().unwrap().daily_held_microusd, 0);
-            assert_eq!(store.summary().unwrap().daily_actual_charged_microusd, 575);
-        }
         events.lock().unwrap().push(event);
     });
     assert!(matches!(
@@ -683,10 +607,6 @@ async fn streaming_known_invalid_output_settles_but_partial_disconnect_keeps_hol
     assert_eq!(
         observed.lock().unwrap().last().unwrap().rejection_reason,
         Some(crate::OutputFailureReason::OutputLimit)
-    );
-    assert_eq!(
-        h.store.summary().unwrap().daily_actual_charged_microusd,
-        575
     );
     assert!(h.store.response(&h.quote.id, 0).unwrap().is_none());
     assert_eq!(h.sends(), 1);
@@ -733,7 +653,6 @@ async fn successful_request_uses_real_body_and_durable_reservation_then_settles_
     let h = Harness::new(vec![Ok(FakeResponse::json(valid_response()))]);
     let result = h.execute().await.unwrap().unwrap();
     assert_eq!(result.ordinal, 0);
-    assert_eq!(result.charged_microusd.unwrap(), 575);
     assert!(matches!(result.output, ParsedOutput::Vocabulary { .. }));
     assert_eq!(*h.events.lock().unwrap(), ["auth", "guard", "send"]);
     {
@@ -753,9 +672,7 @@ async fn successful_request_uses_real_body_and_durable_reservation_then_settles_
         );
         assert_eq!(requests[0].token, FAKE_TOKEN);
     }
-    let summary = h.store.summary().unwrap();
-    assert_eq!(summary.daily_actual_charged_microusd, 575);
-    assert_eq!(summary.daily_held_microusd, 0);
+    assert_eq!(h.store.summary().unwrap().totals.started_sends, 1);
     assert_eq!(h.store.quote(&h.quote.id).unwrap().state, "completed");
     assert!(h.store.response(&h.quote.id, 0).unwrap().is_some());
     assert!(h.execute().await.is_err());
@@ -852,6 +769,7 @@ async fn semantic_refinements_are_frozen_and_old_approval_never_authorizes_new_p
             .approve(&h.quote.id, &historical_quote.digest)
             .is_err());
         reopened.approve(&h.quote.id, &h.quote.digest).unwrap();
+        reopened.set_test_time(reopened.now_ms() + crate::DEFAULT_PACING_INTERVAL_MS as i64);
         execute_with_io(&reopened, &h.auth, &h.transport, &h.quote.id, || Ok(()))
             .await
             .unwrap()
@@ -867,13 +785,12 @@ async fn semantic_refinements_are_frozen_and_old_approval_never_authorizes_new_p
         .await
         .is_err());
         assert_eq!(h.sends(), 2);
-        assert_eq!(reopened.summary().unwrap().daily_held_microusd, 0);
     }
 }
 
 #[cfg(feature = "development-validation")]
 #[tokio::test]
-async fn scoped_audio_validation_uses_the_shared_worker_and_retains_word_evidence() {
+async fn scoped_audio_validation_retains_word_evidence_without_usage_or_resending() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("offline-fixture.flac");
     std::fs::write(&path, b"fake audio bytes never sent to a network").unwrap();
@@ -884,7 +801,6 @@ async fn scoped_audio_validation_uses_the_shared_worker_and_retains_word_evidenc
             audio,
         }],
         vec![Ok(FakeResponse::json(json!({
-            "usageMetadata":{"promptTokenCount":100,"candidatesTokenCount":10,"thoughtsTokenCount":0},
             "candidates":[{"finishReason":"STOP","content":{"parts":[{"audioTranscription":{
                 "text":"Hello.","finished":true,"words":[{"word":"Hello","startOffset":"0.100s","endOffset":"0.500s"}]
             }}]}}]
@@ -892,11 +808,10 @@ async fn scoped_audio_validation_uses_the_shared_worker_and_retains_word_evidenc
         false,
     );
     assert!(matches!(
-        h.store
-            .approve_scope(&h.quote.id, &h.quote.digest, false, false),
+        h.store.approve_scope(&h.quote.id, &h.quote.digest, false),
         Err(AiError::ApprovalRequired)
     ));
-    h.store.initialize_validation_total(2_000_000).unwrap();
+    h.store.initialize_validation_scope().unwrap();
     let scoped = h
         .store
         .with_development_validation(
@@ -906,8 +821,6 @@ async fn scoped_audio_validation_uses_the_shared_worker_and_retains_word_evidenc
                 model: crate::TRANSCRIBE_MODEL.into(),
                 max_requests: 1,
                 expires_at_ms: crate::ledger::TEST_NOW_MS + 60_000,
-                max_reservation_microusd: h.quote.estimated_max_microusd,
-                total_limit_microusd: 2_000_000,
             },
         )
         .unwrap();
@@ -917,11 +830,12 @@ async fn scoped_audio_validation_uses_the_shared_worker_and_retains_word_evidenc
         .unwrap()
         .unwrap();
     assert!(matches!(result.output, ParsedOutput::Transcript { .. }));
-    assert_eq!(result.charged_microusd.unwrap(), 320);
     assert_eq!(h.sends(), 1);
     let attempts = scoped.validation_attempts().unwrap();
     assert_eq!(attempts.len(), 1);
-    assert_eq!(attempts[0].charged_microusd, Some(320));
+    assert_eq!(attempts[0].usage_state, "unreported");
+    assert!(attempts[0].usage.is_null());
+    assert!(attempts[0].evidence.as_ref().unwrap()["usage"].is_null());
     assert_eq!(
         attempts[0].evidence.as_ref().unwrap()["audioTranscriptions"][0]["words"][0]["startOffset"],
         "0.100s"
@@ -936,7 +850,8 @@ async fn scoped_audio_validation_uses_the_shared_worker_and_retains_word_evidenc
 
 #[cfg(feature = "development-validation")]
 #[tokio::test]
-async fn scoped_silence_settles_verified_zero_output_and_holds_ambiguous_usage_without_replay() {
+async fn scoped_silence_settles_verified_zero_output_and_marks_ambiguous_usage_unknown_without_replay(
+) {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("offline-silence.wav");
     // Deterministic local bytes exercise immutable request preparation only;
@@ -966,7 +881,7 @@ async fn scoped_silence_settles_verified_zero_output_and_holds_ambiguous_usage_w
             })))],
             false,
         );
-        h.store.initialize_validation_total(2_000_000).unwrap();
+        h.store.initialize_validation_scope().unwrap();
         let scoped = h
             .store
             .with_development_validation(
@@ -976,8 +891,6 @@ async fn scoped_silence_settles_verified_zero_output_and_holds_ambiguous_usage_w
                     model: crate::TRANSCRIBE_MODEL.into(),
                     max_requests: 1,
                     expires_at_ms: crate::ledger::TEST_NOW_MS + 60_000,
-                    max_reservation_microusd: h.quote.estimated_max_microusd,
-                    total_limit_microusd: 2_000_000,
                 },
             )
             .unwrap();
@@ -986,11 +899,9 @@ async fn scoped_silence_settles_verified_zero_output_and_holds_ambiguous_usage_w
         if accepts {
             let result = result.unwrap().unwrap();
             assert!(matches!(result.output, ParsedOutput::Transcript { cues } if cues.is_empty()));
-            assert_eq!(result.charged_microusd.unwrap(), 104);
             let attempts = scoped.validation_attempts().unwrap();
             assert_eq!(attempts.len(), 1);
             assert_eq!(attempts[0].state, "settled");
-            assert_eq!(attempts[0].charged_microusd, Some(104));
             assert_eq!(attempts[0].usage, usage);
             let evidence = attempts[0].evidence.as_ref().unwrap();
             assert_eq!(evidence["candidateDiagnostics"][0]["finishReason"], "STOP");
@@ -1001,14 +912,11 @@ async fn scoped_silence_settles_verified_zero_output_and_holds_ambiguous_usage_w
                 matches!(scoped.response(&h.quote.id, 0).unwrap(), Some(ParsedOutput::Transcript { cues }) if cues.is_empty())
             );
             let summary = scoped.summary().unwrap();
-            assert_eq!(summary.daily_actual_charged_microusd, 104);
-            assert_eq!(summary.daily_held_microusd, 0);
             assert!(summary.unknown_attempts.is_empty());
         } else {
             assert!(matches!(result, Err(AiError::UnknownOutcome)));
             h.assert_unknown();
         }
-        let before = scoped.validation_totals().unwrap().charged_or_held_microusd;
         assert!(
             execute_with_io(&scoped, &h.auth, &h.transport, &h.quote.id, || Ok(()))
                 .await
@@ -1016,10 +924,6 @@ async fn scoped_silence_settles_verified_zero_output_and_holds_ambiguous_usage_w
         );
         assert_eq!(h.sends(), 1);
         assert_eq!(h.auth.calls.load(Ordering::SeqCst), 1);
-        assert_eq!(
-            scoped.validation_totals().unwrap().charged_or_held_microusd,
-            before
-        );
     }
 }
 
@@ -1056,7 +960,7 @@ async fn scoped_parse_failure_keeps_generated_diagnostics_after_known_usage_sett
         ]}}]
     });
     let h = Harness::with_approval(vec![request], vec![Ok(FakeResponse::json(response))], false);
-    h.store.initialize_validation_total(2_000_000).unwrap();
+    h.store.initialize_validation_scope().unwrap();
     let scoped = h
         .store
         .with_development_validation(
@@ -1066,8 +970,6 @@ async fn scoped_parse_failure_keeps_generated_diagnostics_after_known_usage_sett
                 model: crate::VOCABULARY_MODEL.into(),
                 max_requests: 1,
                 expires_at_ms: crate::ledger::TEST_NOW_MS + 60_000,
-                max_reservation_microusd: h.quote.estimated_max_microusd,
-                total_limit_microusd: 2_000_000,
             },
         )
         .unwrap();
@@ -1084,7 +986,6 @@ async fn scoped_parse_failure_keeps_generated_diagnostics_after_known_usage_sett
     let attempts = scoped.validation_attempts().unwrap();
     assert_eq!(attempts.len(), 1);
     assert_eq!(attempts[0].state, "settled");
-    assert_eq!(attempts[0].charged_microusd, Some(55));
     let evidence = attempts[0].evidence.as_ref().unwrap();
     assert_eq!(evidence["candidateDiagnostics"][0]["finishReason"], "STOP");
     assert_eq!(
@@ -1094,7 +995,6 @@ async fn scoped_parse_failure_keeps_generated_diagnostics_after_known_usage_sett
     assert!(!evidence.to_string().contains("secret-sentinel"));
     assert_eq!(scoped.quote(&h.quote.id).unwrap().state, "needs_review");
     assert!(scoped.response(&h.quote.id, 0).unwrap().is_none());
-    assert_eq!(scoped.summary().unwrap().daily_held_microusd, 0);
 }
 
 #[tokio::test]
@@ -1131,6 +1031,7 @@ async fn modified_audio_is_rejected_before_oauth_or_paid_transport() {
     let h = Harness::new(vec![]);
     let reservation = ReservedRequest {
         approval_id: None,
+        previous_retry: None,
         attempt_id: "private-preflight-only".into(),
         job_id: h.quote.id.clone(),
         ordinal: 0,
@@ -1140,7 +1041,6 @@ async fn modified_audio_is_rejected_before_oauth_or_paid_transport() {
         },
         project_id: "fixture-project".into(),
         credential_id: "fixture-credential".into(),
-        reserved_microusd: Some(0),
         execution: h.quote.execution.clone(),
         body_snapshot: serde_json::json!({}),
     };
@@ -1151,7 +1051,6 @@ async fn modified_audio_is_rejected_before_oauth_or_paid_transport() {
         prepare_authenticated(&h.auth, &reservation).await,
         Err(AiError::PreparationChanged)
     ));
-    assert_eq!(h.store.summary().unwrap().daily_charged_or_held_microusd, 0);
     assert_eq!(h.sends(), 0);
     assert_eq!(h.auth.calls.load(Ordering::SeqCst), 0);
 }
@@ -1185,20 +1084,24 @@ async fn pacing_after_auth_rechecks_source_without_consuming_another_attempt() {
                 rusqlite::params![plan.project_id,plan.execution.model_id,plan.execution.location,until],
             ).unwrap();
         }));
-        let mut guards = 0;
-        let result = execute_with_io(&h.store, &h.auth, &h.transport, &h.quote.id, || {
-            guards += 1;
-            if guards > 1 {
-                store.set_test_time(until);
-                if source_changed {
-                    return Err(AiError::PreparationChanged);
-                }
+        let result = execute_with_io(&store, &h.auth, &h.transport, &h.quote.id, || Ok(())).await;
+        assert!(matches!(result, Err(AiError::PacingWaiting(at)) if at == until));
+        assert_eq!(h.sends(), 0);
+        let conn = Connection::open(&h.transport.db_path).unwrap();
+        let counts: (i64, i64) = conn.query_row(
+            "SELECT (SELECT COUNT(*) FROM ai_attempts),COALESCE(SUM(attempts_started),0) FROM ai_approval_requests",
+            [], |row| Ok((row.get(0)?, row.get(1)?)),
+        ).unwrap();
+        assert_eq!(counts, (0, 0));
+        store.set_test_time(until);
+        let result = execute_with_io(&store, &h.auth, &h.transport, &h.quote.id, || {
+            if source_changed {
+                Err(AiError::PreparationChanged)
+            } else {
+                Ok(())
             }
-            Ok(())
         })
         .await;
-        assert_eq!(guards, 2);
-        let conn = Connection::open(&h.transport.db_path).unwrap();
         let count: i64 = conn
             .query_row("SELECT COUNT(*) FROM ai_attempts", [], |row| row.get(0))
             .unwrap();
@@ -1233,26 +1136,6 @@ async fn cancellation_during_authentication_prevents_paid_dispatch() {
 }
 
 #[tokio::test]
-async fn budget_reduction_during_authentication_prevents_paid_dispatch() {
-    let h = Harness::new(vec![]);
-    let store = h.store.clone();
-    *h.auth.hook.lock().unwrap() = Some(Box::new(move || {
-        store
-            .set_budget(BudgetLimits {
-                per_job_microusd: 1,
-                daily_microusd: 0,
-                monthly_microusd: 0,
-            })
-            .unwrap();
-    }));
-    assert!(matches!(
-        h.execute().await,
-        Err(AiError::BudgetExceeded("job"))
-    ));
-    h.assert_unsent();
-}
-
-#[tokio::test]
 async fn cancellation_inside_source_guard_is_rechecked_before_send() {
     let h = Harness::new(vec![]);
     let result = execute_with_io(&h.store, &h.auth, &h.transport, &h.quote.id, || {
@@ -1264,18 +1147,13 @@ async fn cancellation_inside_source_guard_is_rechecked_before_send() {
 }
 
 #[tokio::test]
-async fn cancellation_after_send_preserves_charge_without_resurrecting_the_job() {
+async fn cancellation_after_send_preserves_dispatch_history_without_resurrecting_the_job() {
     let h = Harness::new(vec![Ok(FakeResponse::json(valid_response()))]);
     let store = h.store.clone();
     let id = h.quote.id.clone();
     *h.transport.hook.lock().unwrap() = Some(Box::new(move || store.cancel(&id).unwrap()));
-    let result = h.execute().await.unwrap().unwrap();
-    assert_eq!(result.charged_microusd.unwrap(), 575);
+    h.execute().await.unwrap().unwrap();
     assert_eq!(h.store.quote(&h.quote.id).unwrap().state, "cancelled");
-    assert_eq!(
-        h.store.summary().unwrap().daily_actual_charged_microusd,
-        575
-    );
     assert!(h.store.response(&h.quote.id, 0).unwrap().is_some());
     assert!(h.execute().await.is_err());
     assert_eq!(h.sends(), 1);
@@ -1310,7 +1188,6 @@ async fn http_rejections_and_redirects_retain_unknown_without_reading_or_retryin
         assert_sanitized(&error);
         let summary = h.store.summary().unwrap();
         assert!(summary.unknown_attempts.is_empty());
-        assert_eq!(summary.daily_charged_or_held_microusd, 0);
         assert_eq!(h.store.quote(&h.quote.id).unwrap().state, "needs_review");
         assert!(h.store.response(&h.quote.id, 0).unwrap().is_none());
         assert_eq!(reads.load(Ordering::SeqCst), 0);
@@ -1350,12 +1227,16 @@ async fn partial_body_read_failure_keeps_full_reservation() {
 }
 
 #[tokio::test]
-async fn malformed_json_and_missing_usage_keep_full_reservation() {
-    let mut no_usage = valid_response();
-    no_usage.as_object_mut().unwrap().remove("usageMetadata");
+async fn malformed_json_and_incomplete_output_without_usage_remain_unknown() {
+    let mut incomplete = valid_response();
+    incomplete.as_object_mut().unwrap().remove("usageMetadata");
+    incomplete["candidates"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("finishReason");
     for body in [
         format!("{{ invalid JSON {FAKE_PROVIDER_SECRET}").into_bytes(),
-        serde_json::to_vec(&no_usage).unwrap(),
+        serde_json::to_vec(&incomplete).unwrap(),
         br#"{"usageMetadata":null}"#.to_vec(),
     ] {
         let h = Harness::new(vec![Ok(FakeResponse::bytes(200, body))]);
@@ -1367,7 +1248,59 @@ async fn malformed_json_and_missing_usage_keep_full_reservation() {
 }
 
 #[tokio::test]
-async fn malformed_usage_values_are_not_silently_priced_as_zero() {
+async fn completed_text_and_transcription_without_usage_are_saved_once() {
+    let mut response = valid_response();
+    response.as_object_mut().unwrap().remove("usageMetadata");
+    let vertex_stream = FakeResponse::bytes(200, format!("data: {response}\n\n").into_bytes());
+    Harness::with_response_mode(
+        vec![task()],
+        vec![Ok(vertex_stream)],
+        true,
+        ResponseMode::StreamGenerateContent,
+    )
+    .assert_received_without_usage()
+    .await;
+    Harness::new(vec![Ok(FakeResponse::json(response))])
+        .assert_received_without_usage()
+        .await;
+
+    let directory = tempfile::tempdir().unwrap();
+    let audio = transcript_task(directory.path());
+    let vertex_transcript = json!({"usageMetadata":null,"candidates":[{"finishReason":"STOP","content":{"parts":[{"audioTranscription":{"text":"Hello.","finished":true}}]}}]});
+    Harness::with_tasks(
+        vec![audio.clone()],
+        vec![Ok(FakeResponse::json(vertex_transcript))],
+    )
+    .assert_received_without_usage()
+    .await;
+    openai_harness(
+        vec![audio],
+        vec![Ok(FakeResponse::json(json!({"text":"Hello."})))],
+    )
+    .assert_received_without_usage()
+    .await;
+
+    let mut openai = openai_response();
+    openai["usage"] = Value::Null;
+    openai_harness(vec![task()], vec![Ok(FakeResponse::json(openai.clone()))])
+        .assert_received_without_usage()
+        .await;
+    let terminal = json!({"type":"response.completed","response":openai});
+    let reply = FakeResponse::bytes(200, format!("data: {terminal}\n\n").into_bytes());
+    let mut h = openai_harness(vec![task()], vec![Ok(reply)]);
+    let plan = h.store.prepared_job(&h.quote.id).unwrap();
+    let mut execution = plan.execution.clone();
+    execution.response_mode = ResponseMode::StreamResponses;
+    h.quote = h
+        .store
+        .prepare(plan.with_execution(execution).unwrap())
+        .unwrap();
+    h.store.approve(&h.quote.id, &h.quote.digest).unwrap();
+    h.assert_received_without_usage().await;
+}
+
+#[tokio::test]
+async fn malformed_usage_values_are_not_silently_reported_as_zero() {
     for field in [
         "promptTokenCount",
         "candidatesTokenCount",
@@ -1417,7 +1350,7 @@ async fn response_limit_applies_to_the_accumulated_body() {
 }
 
 #[tokio::test]
-async fn invalid_output_with_valid_usage_settles_cost_and_requires_review() {
+async fn invalid_output_with_valid_usage_records_tokens_and_requires_review() {
     let mut response = valid_response();
     response["candidates"][0]["finishReason"] = json!("MAX_TOKENS");
     let h = Harness::new(vec![Ok(FakeResponse::json(response))]);
@@ -1428,8 +1361,6 @@ async fn invalid_output_with_valid_usage_settles_cost_and_requires_review() {
         ))
     ));
     let summary = h.store.summary().unwrap();
-    assert_eq!(summary.daily_actual_charged_microusd, 575);
-    assert_eq!(summary.daily_held_microusd, 0);
     assert!(summary.unknown_attempts.is_empty());
     assert_eq!(h.store.quote(&h.quote.id).unwrap().state, "needs_review");
     assert!(h.store.response(&h.quote.id, 0).unwrap().is_none());
@@ -1446,54 +1377,24 @@ async fn structured_output_errors_do_not_expose_provider_controlled_content() {
     let error = h.execute().await.unwrap_err();
     assert!(matches!(error, AiError::OutputRejected(_)));
     assert_sanitized(&error);
-    assert_eq!(
-        h.store.summary().unwrap().daily_actual_charged_microusd,
-        575
-    );
     assert_eq!(h.store.quote(&h.quote.id).unwrap().state, "needs_review");
     assert!(h.store.response(&h.quote.id, 0).unwrap().is_none());
 }
 
 #[tokio::test]
-async fn usage_above_reservation_records_actual_cost_and_stops_remaining_requests() {
-    let mut response = valid_response();
-    response["usageMetadata"]["candidatesTokenCount"] = json!(100_000);
-    let actual = usage_cost(crate::VOCABULARY_MODEL, &response["usageMetadata"]).unwrap();
-    let h = Harness::with_tasks(vec![task(), task()], vec![Ok(FakeResponse::json(response))]);
-    assert!(h.execute().await.is_err());
-    assert!(actual > h.quote.requests[0].estimated_max_microusd.unwrap());
-    let quote = h.store.quote(&h.quote.id).unwrap();
-    assert_eq!(quote.state, "needs_review");
-    assert_eq!(quote.completed_requests, 1);
-    assert_eq!(quote.remaining_ordinals, [1]);
-    assert_eq!(
-        h.store.summary().unwrap().daily_actual_charged_microusd,
-        actual
-    );
-    assert!(h.execute().await.is_err());
-    assert_eq!(h.sends(), 1);
-}
-
-#[tokio::test]
-async fn rejected_output_above_output_or_cost_limit_is_a_hard_stop() {
+async fn rejected_output_above_output_limit_is_a_hard_stop() {
     for (field, count) in [
         ("candidatesTokenCount", 100_000),
-        ("promptTokenCount", 1_000_000),
+        ("thoughtsTokenCount", 1_000_000),
     ] {
         let mut response = valid_response();
         response["candidates"][0]["finishReason"] = json!("MAX_TOKENS");
         response["usageMetadata"][field] = json!(count);
-        let actual = usage_cost(crate::VOCABULARY_MODEL, &response["usageMetadata"]).unwrap();
         let h = Harness::new(vec![Ok(FakeResponse::json(response))]);
         assert!(matches!(h.execute().await, Err(AiError::Invalid(_))));
         let quote = h.store.quote(&h.quote.id).unwrap();
         assert_eq!(quote.state, "needs_review");
         assert_eq!(quote.request_counts.rejected, 1);
-        assert_eq!(
-            h.store.summary().unwrap().daily_actual_charged_microusd,
-            actual
-        );
-        assert_eq!(h.store.summary().unwrap().daily_held_microusd, 0);
         assert!(h.store.response(&h.quote.id, 0).unwrap().is_none());
         assert!(h.execute().await.is_err());
         assert_eq!(h.sends(), 1);
@@ -1524,7 +1425,7 @@ fn crash_child_after_paid_dispatch() {
     let directory = PathBuf::from(directory);
     let stage = std::env::var("SURTITLE_VERTEX_FAULT_CHILD_STAGE").unwrap();
     assert!(["sent", "partial", "received"].contains(&stage.as_str()));
-    let store = AiStore::open(directory.join("charges.sqlite")).unwrap();
+    let store = AiStore::open(directory.join("ai-usage.sqlite")).unwrap();
     let job_id = std::fs::read_to_string(directory.join("job-id")).unwrap();
     let marker = directory.join("checkpoint");
     let bytes = serde_json::to_vec(&valid_response()).unwrap();
@@ -1550,7 +1451,7 @@ fn crash_child_after_paid_dispatch() {
         hook: Mutex::new(None),
     };
     let transport = FakeTransport {
-        db_path: directory.join("charges.sqlite"),
+        db_path: directory.join("ai-usage.sqlite"),
         requests: Mutex::new(vec![]),
         replies: Mutex::new(VecDeque::from([Ok(response)])),
         events,
@@ -1624,11 +1525,6 @@ async fn killed_worker_after_dispatch_retains_unknown_at_each_response_stage() {
         let reopened = AiStore::open(&h.transport.db_path).unwrap();
         assert_eq!(reopened.recover_interrupted().unwrap(), 1);
         let summary = reopened.summary().unwrap();
-        assert_eq!(summary.daily_actual_charged_microusd, 0);
-        assert_eq!(
-            summary.daily_held_microusd,
-            h.quote.estimated_max_microusd.unwrap()
-        );
         assert_eq!(summary.unknown_attempts.len(), 1);
         assert_eq!(summary.unknown_attempts[0].state, "unknown");
         assert_eq!(reopened.quote(&h.quote.id).unwrap().state, "needs_review");
@@ -1652,16 +1548,6 @@ fn openai_harness(
     replies: Vec<std::result::Result<FakeResponse, SendFailure>>,
 ) -> Harness {
     let mut h = Harness::with_approval(tasks, replies, false);
-    h.store
-        .set_budget_for(
-            crate::AiProvider::Openai,
-            BudgetLimits {
-                per_job_microusd: 1_000_000,
-                daily_microusd: 1_000_000,
-                monthly_microusd: 1_000_000,
-            },
-        )
-        .unwrap();
     let mut plan = h.store.prepared_job(&h.quote.id).unwrap();
     plan.project_id = "openai".into();
     let mut execution = plan.execution.clone();
@@ -1673,9 +1559,6 @@ fn openai_harness(
     } else {
         ResponseMode::Responses
     };
-    if let Some(price) = &mut execution.price {
-        price.audio_microusd_per_minute = Some(6000);
-    }
     h.quote = h
         .store
         .prepare(plan.with_execution(execution).unwrap())
@@ -2020,8 +1903,15 @@ async fn openai_uses_the_same_durable_path_and_frozen_structured_wire_body() {
         .request_body_snapshot(0)
         .unwrap()
         .clone();
-    let result = h.execute().await.unwrap().unwrap();
-    assert_eq!(result.charged_microusd, Some(16));
+    h.execute().await.unwrap().unwrap();
+    assert_eq!(
+        h.store
+            .summary_for(crate::AiProvider::Openai)
+            .unwrap()
+            .totals
+            .token_reports,
+        1
+    );
     let requests = h.transport.requests.lock().unwrap();
     assert_eq!(requests.len(), 1);
     assert_eq!(requests[0].url, "https://api.openai.com/v1/responses");
@@ -2032,17 +1922,9 @@ async fn openai_uses_the_same_durable_path_and_frozen_structured_wire_body() {
         false
     );
     drop(requests);
-    assert_eq!(
-        h.store
-            .budget_summary_for(crate::AiProvider::Openai)
-            .unwrap()
-            .daily_actual_charged_microusd,
-        16
-    );
-    assert_eq!(h.store.summary().unwrap().daily_actual_charged_microusd, 0);
 }
 #[tokio::test]
-async fn openai_credit_exhaustion_keeps_hold_and_never_enters_rate_limit_retry() {
+async fn openai_quota_exhaustion_remains_unknown_and_never_enters_rate_limit_retry() {
     for (status, code) in [
         (429, "insufficient_quota"),
         (402, "credit_balance_exhausted"),
@@ -2058,12 +1940,8 @@ async fn openai_credit_exhaustion_keeps_hold_and_never_enters_rate_limit_retry()
         assert!(matches!(h.execute().await, Err(AiError::CreditExhausted)));
         assert!(h.execute().await.is_err());
         assert_eq!(h.sends(), 1);
-        let summary = h
-            .store
-            .budget_summary_for(crate::AiProvider::Openai)
-            .unwrap();
+        let summary = h.store.summary_for(crate::AiProvider::Openai).unwrap();
         assert_eq!(summary.unknown_attempts.len(), 1);
-        assert!(summary.daily_held_microusd > 0);
         assert!(!serde_json::to_string(&summary)
             .unwrap()
             .contains(FAKE_PROVIDER_SECRET));
@@ -2084,9 +1962,7 @@ async fn openai_duration_settles_fractional_usage_and_retains_only_source_block_
             json!({"text":"Hello, hello.","model":"ft:gpt-4.1-2025-04-14:org:suffix:id","usage":{"type":"duration","seconds":1.2345},"private":FAKE_PROVIDER_SECRET}),
         ))],
     );
-    assert_eq!(h.quote.requests[0].estimated_max_microusd, Some(200));
     let result = h.execute().await.unwrap().unwrap();
-    assert_eq!(result.charged_microusd, Some(124));
     let ParsedOutput::Transcript { cues } = result.output else {
         panic!("expected transcript")
     };
@@ -2109,6 +1985,20 @@ async fn openai_duration_settles_fractional_usage_and_retains_only_source_block_
         )
         .unwrap();
     assert_eq!(recorded_version, "ft:gpt-4.1-2025-04-14:org:suffix:id");
+    let totals = h
+        .store
+        .summary_for(crate::AiProvider::Openai)
+        .unwrap()
+        .totals;
+    assert_eq!(
+        (
+            totals.started_sends,
+            totals.duration_reports,
+            totals.audio_duration_ms,
+            totals.token_reports
+        ),
+        (1, 1, 1235, 0)
+    );
 
     assert!(!serde_json::to_string(&review)
         .unwrap()
@@ -2124,10 +2014,36 @@ async fn openai_duration_settles_fractional_usage_and_retains_only_source_block_
 }
 
 #[tokio::test]
-async fn openai_audio_missing_or_token_only_usage_retains_unknown_hold_without_retry() {
+async fn openai_audio_reports_tokens_when_the_provider_returns_them() {
+    let directory = tempfile::tempdir().unwrap();
+    let h = openai_harness(
+        vec![transcript_task(directory.path())],
+        vec![Ok(FakeResponse::json(
+            json!({"text":"Hello.","usage":{"type":"tokens","input_tokens":20,"output_tokens":5}}),
+        ))],
+    );
+    h.execute().await.unwrap().unwrap();
+    let totals = h
+        .store
+        .summary_for(crate::AiProvider::Openai)
+        .unwrap()
+        .totals;
+    assert_eq!(
+        (
+            totals.started_sends,
+            totals.token_reports,
+            totals.input_tokens,
+            totals.output_tokens,
+            totals.duration_reports
+        ),
+        (1, 1, 20, 5, 0)
+    );
+}
+
+#[tokio::test]
+async fn openai_audio_invalid_usage_remains_unknown_without_retry() {
     for usage in [
-        json!(null),
-        json!({"type":"tokens","input_tokens":20,"output_tokens":5}),
+        json!({"type":"tokens","input_tokens":20}),
         json!({"type":"duration","seconds":-1}),
     ] {
         let directory = tempfile::tempdir().unwrap();
@@ -2138,12 +2054,8 @@ async fn openai_audio_missing_or_token_only_usage_retains_unknown_hold_without_r
             ))],
         );
         assert!(matches!(h.execute().await, Err(AiError::UnknownOutcome)));
-        let summary = h
-            .store
-            .budget_summary_for(crate::AiProvider::Openai)
-            .unwrap();
+        let summary = h.store.summary_for(crate::AiProvider::Openai).unwrap();
         assert_eq!(summary.unknown_attempts.len(), 1);
-        assert!(summary.daily_held_microusd > 0);
         assert!(h.store.response(&h.quote.id, 0).unwrap().is_none());
         assert!(h.execute().await.is_err());
         assert_eq!(h.sends(), 1);
@@ -2175,7 +2087,6 @@ async fn openai_sse_uses_shared_reservation_validation_and_settlement() {
         .unwrap();
     h.store.approve(&h.quote.id, &h.quote.digest).unwrap();
     let result = h.execute().await.unwrap().unwrap();
-    assert_eq!(result.charged_microusd, Some(16));
     assert!(matches!(result.output, ParsedOutput::Vocabulary { .. }));
     assert!(h.store.response(&h.quote.id, 0).unwrap().is_some());
     let requests = h.transport.requests.lock().unwrap();
@@ -2248,7 +2159,6 @@ async fn openai_translation_and_explanation_preserve_validated_results_in_both_r
                 h.store.approve(&h.quote.id, &h.quote.digest).unwrap();
             }
             let result = h.execute().await.unwrap().unwrap();
-            assert_eq!(result.charged_microusd, Some(16));
             match result.output {
                 ParsedOutput::Translation { translations } if translation_task => {
                     assert_eq!(translations.len(), 1);
@@ -2314,12 +2224,7 @@ async fn openai_translation_and_explanation_rejections_settle_once_without_publi
             let error = h.execute().await.unwrap_err();
             assert!(matches!(error, AiError::OutputRejected(observed) if observed == reason));
             assert_sanitized(&error);
-            let summary = h
-                .store
-                .budget_summary_for(crate::AiProvider::Openai)
-                .unwrap();
-            assert_eq!(summary.daily_actual_charged_microusd, 16);
-            assert_eq!(summary.daily_held_microusd, 0);
+            let summary = h.store.summary_for(crate::AiProvider::Openai).unwrap();
             assert!(summary.unknown_attempts.is_empty());
             let quote = h.store.quote(&h.quote.id).unwrap();
             assert_eq!(quote.state, "needs_review");

@@ -264,6 +264,7 @@ fn timing_failure_keeps_full_submitted_block_and_allows_progressive_study() {
                 start_ms: 117_000,
                 end_ms: 240_000,
                 text: "Text survives invalid word timing.".into(),
+                reading: None,
                 timing_precision: "source_block".into(),
                 word_anchors: vec![],
             }],

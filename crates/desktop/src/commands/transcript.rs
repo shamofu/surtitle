@@ -17,6 +17,23 @@ pub fn list_transcription_preparations(
     )
 }
 
+pub fn delete_transcription_preparation(
+    state: &AppState,
+    preparation_id: String,
+) -> std::result::Result<(), String> {
+    let committed_changes = state.changes.clone();
+    let result = crate::application::transcript::preparation::delete_transcription_preparation(
+        state.clone(),
+        preparation_id,
+    );
+    if result.is_ok() {
+        committed_changes.publish(crate::application::changes::ChangeDomain::Jobs, None);
+        committed_changes.publish(crate::application::changes::ChangeDomain::Review, None);
+        committed_changes.publish(crate::application::changes::ChangeDomain::Drafts, None);
+    }
+    result
+}
+
 pub async fn create_transcription_quote(
     state: &AppState,
     preparation_id: String,
@@ -264,7 +281,7 @@ pub async fn apply_transcript_review(
             changed_jobs,
         );
         committed_changes.publish(
-            crate::application::changes::ChangeDomain::Budget,
+            crate::application::changes::ChangeDomain::Usage,
             changed_budget,
         );
         committed_changes.publish(

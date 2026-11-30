@@ -1,5 +1,146 @@
 use super::*;
 
+#[cfg(all(test, feature = "e2e-test"))]
+pub(crate) use mock::configure_mock;
+#[cfg(feature = "e2e-test")]
+pub(crate) use mock::{configure_mock_from_environment, mock_models};
+
+#[cfg(feature = "e2e-test")]
+mod mock {
+    use super::*;
+    use surtitle_core::AiProvider;
+
+    fn model_id(provider: AiProvider, transcription: bool) -> &'static str {
+        match (provider, transcription) {
+            (AiProvider::Vertex, _) => "gemini-offline-fixture",
+            (AiProvider::Openai, true) => "gpt-offline-fixture-transcribe",
+            (AiProvider::Openai, false) => "gpt-offline-fixture",
+        }
+    }
+
+    pub(crate) fn mock_models(provider: AiProvider) -> Vec<DiscoveredModel> {
+        let mut ids = vec![model_id(provider, false)];
+        if provider == AiProvider::Openai {
+            ids.push(model_id(provider, true));
+        }
+        ids.into_iter()
+            .map(|id| DiscoveredModel {
+                id: id.into(),
+                display_name: format!("{id} (offline mock)"),
+                launch_stage: None,
+                version: None,
+            })
+            .collect()
+    }
+
+    pub(crate) fn configure_mock(state: &AppState, scenario: MockScenario) -> Result<()> {
+        state.preferences.update_if(|prefs| {
+            if prefs.mock_profile {
+                return Ok(false);
+            }
+            ensure!(
+                prefs.credential_id.is_none() && prefs.openai_credential_id.is_none(),
+                "Start mock AI with a new isolated fixture profile"
+            );
+            prefs.mock_profile = true;
+            prefs.settings.locale = "en".into();
+            prefs.credential_id = Some("mock-vertex".into());
+            prefs.openai_credential_id = Some("mock-openai".into());
+            prefs.settings.credential_configured = true;
+            prefs.settings.openai.credential_configured = true;
+            prefs.settings.vertex_project = "mock-project".into();
+            for (provider, models) in [
+                (AiProvider::Vertex, &mut prefs.settings.ai_models),
+                (AiProvider::Openai, &mut prefs.settings.openai.ai_models),
+            ] {
+                for purpose in ["transcription", "translation", "vocabulary", "explanation"] {
+                    let transcription = purpose == "transcription";
+                    let mut model = crate::application::models::preference_for(
+                        &crate::application::models::fixture_execution(),
+                        transcription,
+                    );
+                    model.model_id = model_id(provider, transcription).into();
+                    models.insert(purpose.into(), model);
+                }
+            }
+            Ok(true)
+        })?;
+        if let Err(new) = state.ai_session.mock_scenario.set(scenario) {
+            ensure!(
+                state.mock_scenario() == Some(new),
+                "Mock AI scenario already configured"
+            );
+        }
+        Ok(())
+    }
+
+    pub(crate) fn configure_mock_from_environment(state: &AppState) -> Result<()> {
+        let Some(value) = std::env::var_os("SURTITLE_E2E_AI_SCENARIO") else {
+            ensure!(
+                !state.preferences.read()?.mock_profile,
+                "Reopen this mock profile with SURTITLE_E2E_AI_SCENARIO"
+            );
+            return Ok(());
+        };
+        let scenario = value
+            .to_str()
+            .context("Invalid SURTITLE_E2E_AI_SCENARIO")?
+            .parse()?;
+        configure_mock(state, scenario)?;
+        let ffmpeg = match std::env::var_os("SURTITLE_TEST_FFMPEG") {
+            Some(path) => Some(PathBuf::from(path)),
+            None => {
+                if !matches!(
+                    state.preferences.read()?.tools.ffmpeg,
+                    surtitle_tools::ToolSelection::Managed
+                ) || state
+                    .tools
+                    .manager
+                    .installed(surtitle_tools::ToolKind::FfmpegPair)?
+                    .is_some()
+                {
+                    return Ok(());
+                }
+                lock(&state.tools.candidates)?
+                    .iter()
+                    .find(|candidate| candidate.selectable && candidate.tool_id == "ffmpeg")
+                    .map(|candidate| PathBuf::from(&candidate.path))
+            }
+        };
+        if let Some(path) = ffmpeg {
+            state
+                .runtime
+                .block_on(crate::application::tool_runtime::set_tool_provider(
+                    state.clone(),
+                    crate::application::tool_runtime::ProviderRequest {
+                        tool_id: "ffmpeg".into(),
+                        provider: "external".into(),
+                        path: Some(path.to_string_lossy().into_owned()),
+                    },
+                ))
+                .map_err(anyhow::Error::msg)?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn configure_offline_translation(state: &AppState) -> Result<()> {
+    state.preferences.update(|prefs| {
+        prefs.credential_id = Some("offline-fixture".into());
+        prefs.settings.credential_configured = true;
+        prefs.settings.vertex_project = "offline-project".into();
+        prefs.settings.ai_models.insert(
+            "translation".into(),
+            crate::application::models::preference_for(
+                &crate::application::models::fixture_execution(),
+                false,
+            ),
+        );
+        Ok(())
+    })
+}
+
 #[cfg(feature = "e2e-test")]
 /// A single predetermined persisted-response fixture, absent from normal builds.
 /// It provides no alternate transport, credentials, clock, or arbitrary SQL IPC.
@@ -15,6 +156,11 @@ pub(crate) fn seed_ai_recovery_fixture(state: &AppState) -> Result<()> {
         isolated.is_absolute() && isolated.canonicalize()? == state.root.canonicalize()?,
         "AI recovery fixture data directory differs"
     );
+    seed_saved_translation(state)
+}
+
+#[cfg(feature = "e2e-test")]
+pub(crate) fn seed_saved_translation(state: &AppState) -> Result<()> {
     let title = "E2E saved translation recovery";
     if state.ai.list_jobs()?.iter().any(|job| job.title == title) {
         return Ok(());
@@ -37,6 +183,7 @@ pub(crate) fn seed_ai_recovery_fixture(state: &AppState) -> Result<()> {
     let media_id = "e2e-ai-recovery";
     let segments = vec![
         surtitle_core::SubtitleSegment {
+            reading: None,
             timing_precision: "cue".into(),
             id: "e2e-ai-recovery-1".into(),
             media_id: media_id.into(),
@@ -48,6 +195,7 @@ pub(crate) fn seed_ai_recovery_fixture(state: &AppState) -> Result<()> {
             review_issues: vec![],
         },
         surtitle_core::SubtitleSegment {
+            reading: None,
             timing_precision: "cue".into(),
             id: "e2e-ai-recovery-2".into(),
             media_id: media_id.into(),

@@ -16,7 +16,6 @@ pub async fn approve_quote(
     state: AppState,
     quote_id: String,
     digest: String,
-    acknowledge_unpriced: bool,
     acknowledge_unqualified: bool,
     retry_policy_version: Option<u32>,
     ai_configuration_generation: Option<u64>,
@@ -26,7 +25,6 @@ pub async fn approve_quote(
         quote_id,
         &digest,
         false,
-        acknowledge_unpriced,
         acknowledge_unqualified,
         ApprovalReview {
             retry_policy_version,
@@ -41,7 +39,6 @@ fn approve_and_start(
     quote_id: String,
     digest: &str,
     retry: bool,
-    acknowledge_unpriced: bool,
     acknowledge_unqualified: bool,
     review: ApprovalReview,
 ) -> Result<()> {
@@ -50,7 +47,6 @@ fn approve_and_start(
         &quote_id,
         digest,
         retry,
-        acknowledge_unpriced,
         acknowledge_unqualified,
         review,
     )?;
@@ -66,7 +62,6 @@ fn approve_for_execution(
     quote_id: &str,
     digest: &str,
     retry: bool,
-    acknowledge_unpriced: bool,
     acknowledge_unqualified: bool,
 ) -> Result<ApprovedExecution> {
     approve_for_execution_with_retry(
@@ -74,7 +69,6 @@ fn approve_for_execution(
         quote_id,
         digest,
         retry,
-        acknowledge_unpriced,
         acknowledge_unqualified,
         ApprovalReview::default(),
     )
@@ -85,7 +79,6 @@ fn approve_for_execution_with_retry(
     quote_id: &str,
     digest: &str,
     retry: bool,
-    acknowledge_unpriced: bool,
     acknowledge_unqualified: bool,
     review: ApprovalReview,
 ) -> Result<ApprovedExecution> {
@@ -104,7 +97,7 @@ fn approve_for_execution_with_retry(
         ensure!(
             ai_configuration_generation.unwrap_or(0)
                 == preferences.settings.ai_configuration_generation,
-            "AI settings changed. Review a new estimate."
+            "AI settings changed. Prepare and review the request again."
         );
     }
     ensure!(
@@ -121,7 +114,7 @@ fn approve_for_execution_with_retry(
     ensure!(
         quote_for_ui_with_policy(state, quote.clone(), retry, retry_policy_version.is_some())?
             .can_approve,
-        "Review the current quote and budget before approval"
+        "Review the current request before approval"
     );
     if plan.apply_policy == TranscriptApplyPolicy::Auto {
         crate::application::transcript::automatic::verify_publication_binding(
@@ -132,7 +125,6 @@ fn approve_for_execution_with_retry(
         state.ai.reapprove_scope_with_retry(
             quote_id,
             digest,
-            acknowledge_unpriced,
             acknowledge_unqualified,
             retry_policy_version,
         )?
@@ -144,7 +136,6 @@ fn approve_for_execution_with_retry(
         state.ai.approve_scope_with_retry(
             quote_id,
             digest,
-            acknowledge_unpriced,
             acknowledge_unqualified,
             retry_policy_version,
         )?
@@ -185,11 +176,35 @@ impl JobExecutor for ProviderService {
     }
 }
 
+#[cfg(feature = "e2e-test")]
+impl JobExecutor for surtitle_ai::MockProvider {
+    async fn execute_next_with_guard(
+        &self,
+        job_id: &str,
+        approval_id: &str,
+        before_send: impl FnMut() -> surtitle_ai::Result<()> + Send,
+    ) -> surtitle_ai::Result<Option<ExecutionResult>> {
+        self.execute_next_scoped_with_guard(job_id, approval_id, before_send)
+            .await
+    }
+}
+
 pub(super) async fn run_approved(
     state: AppState,
     quote_id: String,
     approved: ApprovedExecution,
 ) -> Result<()> {
+    #[cfg(feature = "e2e-test")]
+    if let Some(scenario) = state.mock_scenario() {
+        return run_approved_with(state, quote_id, approved, |state| {
+            Ok(surtitle_ai::MockProvider::new(
+                state.ai.clone(),
+                scenario,
+                super::runtime::observer(state.clone()),
+            ))
+        })
+        .await;
+    }
     run_approved_with(state, quote_id, approved, |state| {
         Ok(ProviderService::new(
             state.ai.clone(),
@@ -270,29 +285,35 @@ async fn run_approved_with<E: JobExecutor>(
                 return Err(error);
             }
             phase = "execute";
-            let ticket = state.ai_session.dispatch.enqueue(&quote_id, interactive);
+            let mut ready = state.ai.pacing_status(&quote_id)?.is_none();
+            let ticket = state
+                .ai_session
+                .dispatch
+                .enqueue(&quote_id, interactive, ready);
             state.changes.publish(
                 crate::application::changes::ChangeDomain::Jobs,
                 Some(quote_id.clone()),
             );
-            let mut waited = false;
+            let mut waiting_phase = None;
             let permit = loop {
                 if !state.ai.approval_is_current(&quote_id, &approval_id)?
                     || state.ai.quote(&quote_id)?.state != "approved"
                 {
                     return Ok(());
                 }
-                if let Some(permit) = ticket.try_acquire() {
+                if let Some(permit) = ticket.try_acquire(ready) {
                     break permit;
                 }
-                if !waited {
-                    let _ = super::runtime::record_phase(&state, &quote_id, &approval_id, "queued");
+                let waiting = if ready { "queued" } else { "waiting" };
+                if waiting_phase != Some(waiting) {
+                    let _ = super::runtime::record_phase(&state, &quote_id, &approval_id, waiting);
+                    waiting_phase = Some(waiting);
                 }
-                waited = true;
                 ticket.changed().await;
+                ready = state.ai.pacing_status(&quote_id)?.is_none();
             };
             drop(ticket);
-            if waited && has_audio {
+            if waiting_phase.is_some() && has_audio {
                 // The source may have been replaced at the same path while this
                 // request waited behind another job. Prepared attachments stay
                 // immutable, but their original media must still match too.
@@ -333,7 +354,7 @@ async fn run_approved_with<E: JobExecutor>(
             );
             state
                 .changes
-                .publish(crate::application::changes::ChangeDomain::Budget, None);
+                .publish(crate::application::changes::ChangeDomain::Usage, None);
             let result = match result {
                 Ok(Some(result)) => result,
                 Ok(None) => break,
@@ -366,26 +387,9 @@ async fn run_approved_with<E: JobExecutor>(
                     }
                     return Err(AiError::OutputRejected(reason).into());
                 }
-                Err(AiError::RetryWaiting(at) | AiError::PacingWaiting(at)) => {
-                    let _ = super::runtime::record_phase(&state, &quote_id, &approval_id, "waiting");
-                    if !wait_for_dispatch(&state, &quote_id, &approval_id, at).await? {
-                        return Ok(());
-                    }
-                    if has_audio {
-                        phase = "source";
-                        let verify_state = state.clone();
-                        let verify_plan = plan.clone();
-                        state
-                            .runtime
-                            .clone()
-                            .spawn_blocking(move || {
-                                crate::application::transcript::storage::verify_audio_source_content(
-                                    &verify_state,
-                                    &verify_plan,
-                                )
-                            })
-                            .await??;
-                    }
+                Err(AiError::RetryWaiting(_) | AiError::PacingWaiting(_)) => {
+                    // Re-enter the queue without a permit. Its readiness check observes
+                    // both a new server deadline and a user lowering the pacing preference.
                     continue;
                 }
                 Err(AiError::InFlight) => {
@@ -489,7 +493,7 @@ async fn run_approved_with<E: JobExecutor>(
     );
     state
         .changes
-        .publish(crate::application::changes::ChangeDomain::Budget, None);
+        .publish(crate::application::changes::ChangeDomain::Usage, None);
     execution
 }
 
@@ -533,7 +537,6 @@ fn failure_issue(phase: &str, error: &anyhow::Error) -> (&'static str, Option<u1
     match error.downcast_ref::<AiError>() {
         Some(AiError::Credentials) => ("credentials", None, "settings"),
         Some(AiError::CreditExhausted) => ("credit_exhausted", Some(429), "review_unknown"),
-        Some(AiError::BudgetDisabled | AiError::BudgetExceeded(_)) => ("budget", None, "settings"),
         Some(AiError::Provider(429)) => ("provider", Some(429), "resume"),
         Some(AiError::Provider(status)) => ("provider", Some(*status), "settings"),
         Some(AiError::UnknownOutcome) => ("unknown_outcome", None, "review_unknown"),
@@ -551,7 +554,6 @@ pub async fn reapprove_quote(
     state: AppState,
     quote_id: String,
     digest: String,
-    acknowledge_unpriced: bool,
     acknowledge_unqualified: bool,
     retry_policy_version: Option<u32>,
     ai_configuration_generation: Option<u64>,
@@ -561,7 +563,6 @@ pub async fn reapprove_quote(
         quote_id,
         &digest,
         true,
-        acknowledge_unpriced,
         acknowledge_unqualified,
         ApprovalReview {
             retry_policy_version,
@@ -606,6 +607,10 @@ pub fn retry_ai_application(state: AppState, job_id: String) -> std::result::Res
 
 pub fn cancel_ai_job(state: AppState, job_id: String) -> std::result::Result<(), String> {
     state.ai.cancel(&job_id).map_err(|e| e.to_string())
+}
+
+pub fn delete_ai_job(state: AppState, job_id: String) -> std::result::Result<(), String> {
+    crate::application::transcript::deletion::delete_job(&state, &job_id).map_err(err)
 }
 
 pub fn resolve_unknown_attempt(

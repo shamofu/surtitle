@@ -307,133 +307,6 @@ impl SettingsView {
             )
             .into_any_element()
     }
-    pub(super) fn budget_panel(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let fields = self.fields(cx);
-        let provider = self.budget_provider.clone().unwrap_or_else(|| {
-            fields
-                .get("activeProvider")
-                .cloned()
-                .unwrap_or_else(|| "vertex".into())
-        });
-        let frozen = self.frozen(cx);
-        let snapshot = self.session.read(cx).snapshot.clone();
-        let mut section =
-            models::section(self.t("AIの利用額と予算", "AI usage and budgets", cx), cx);
-        if let Some(snapshot) = snapshot {
-            for (service, summary) in &snapshot.budgets {
-                let label = if *service == surtitle_core::AiProvider::Openai {
-                    "OpenAI"
-                } else {
-                    "Vertex AI"
-                };
-                let amounts = [
-                    (
-                        self.t("今月の算定済み利用額", "Calculated spending this month", cx),
-                        format!("${:.6}", summary.spent_usd),
-                    ),
-                    (
-                        self.t("現在の予約額", "Current reservations", cx),
-                        format!("${:.6}", summary.reserved_usd),
-                    ),
-                    (
-                        self.t("保存済みの月額上限", "Saved monthly limit", cx),
-                        if summary.limit_usd == 0. {
-                            self.t("上限なし", "Unlimited", cx)
-                        } else {
-                            format!("${:.2}", summary.limit_usd)
-                        },
-                    ),
-                ];
-                section=section.child(column().gap_2().child(div().text_size(px(TEXT_LABEL)).font_weight(gpui_kit::FontWeight::SEMIBOLD).child(label))
-                    .child(row().gap_0().items_stretch().rounded(px(RADIUS_MD)).bg(cx.theme().secondary)
-                        .children(amounts.into_iter().enumerate().map(|(index,(label,amount))|column().flex_1().min_w(px(0.)).px_4().py_3().gap_1()
-                            .when(index>0,|cell|cell.border_l_1().border_color(cx.theme().border)).child(muted(label)).child(div().text_size(px(TEXT_HEADING)).font_weight(gpui_kit::FontWeight::SEMIBOLD).font_features(tabular_numbers()).child(amount)))))
-                    .when(!summary.monetary_totals_complete,|view|view.child(muted(self.t(&format!("料金未算定の{}件は上記に含みません。請求総額ではありません。",summary.unpriced_attempts),&format!("{} unpriced requests are excluded. These amounts are not your total bill.",summary.unpriced_attempts),cx)))));
-            }
-        }
-        let budget_owner = cx.entity().downgrade();
-        let budget_label = self.t("予算を編集するサービス", "Budget provider", cx);
-        section=section.child(div().text_size(px(14.)).font_weight(gpui_kit::FontWeight::MEDIUM).child(budget_label.clone()))
-            .child(
-                SegmentedControl::new("settings-budget-provider")
-                    .self_start()
-                    .options([
-                        SegmentedOption::new("budget-provider-vertex", "Vertex AI"),
-                        SegmentedOption::new("budget-provider-openai", "OpenAI"),
-                    ])
-                    .selected_index(Some(usize::from(provider == "openai")))
-                    .disabled(frozen)
-                    .accessibility_label(budget_label)
-                    .on_select(move |ix, _, cx| {
-                        let id = if ix == 1 { "openai" } else { "vertex" };
-                        let _ = budget_owner.update(cx, |this, cx| {
-                            this.budget_provider = Some(id.into());
-                            cx.notify();
-                        });
-                    }),
-            )
-            .child(muted(self.t("ここで予算の編集先を選んでも、新しい依頼のサービスは変わりません。0はその期間・処理の上限なしです。","Choosing a budget provider does not change the provider for new requests. Zero removes that period or job limit.",cx)));
-        for (key, ja, en) in [
-            (
-                "monthlyBudgetUsd",
-                "1か月のAI予算（USD）",
-                "Monthly AI budget (USD)",
-            ),
-            ("dailyBudgetUsd", "1日の上限（USD）", "Daily limit (USD)"),
-            (
-                "perJobBudgetUsd",
-                "1処理の上限（USD）",
-                "Per-job limit (USD)",
-            ),
-        ] {
-            let field = forms::budget_key(&provider, key);
-            section = section.child(self.raw_input(
-                &field,
-                self.t(ja, en, cx),
-                Some(self.t(
-                    if key == "perJobBudgetUsd" {
-                        "1処理に複数のリクエストが含まれる場合があります。"
-                    } else {
-                        "UTC基準の暦月・暦日で集計します。"
-                    },
-                    if key == "perJobBudgetUsd" {
-                        "One job may contain multiple requests."
-                    } else {
-                        "Usage follows UTC calendar months and days."
-                    },
-                    cx,
-                )),
-                window,
-                cx,
-            ));
-            if key != "monthlyBudgetUsd" {
-                let monthly = fields
-                    .get(&forms::budget_key(&provider, "monthlyBudgetUsd"))
-                    .cloned()
-                    .unwrap_or_default();
-                let field_key = field.clone();
-                section = section.child(
-                    button(gpui_kit::SharedString::from(format!("match-monthly-{key}")))
-                        .self_start()
-                        .label(self.t("月額と同じに戻す", "Match monthly budget", cx))
-                        .disabled(
-                            frozen
-                                || forms::number(&monthly).is_none()
-                                || fields.get(&field) == Some(&monthly),
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.input_changed(&field_key, &monthly, cx)
-                        })),
-                );
-            }
-        }
-        section.child(muted(self.t("月額と同じ日額・処理上限は月額変更に追従し、独立した上限は維持します。料金未設定の処理は金額上限の対象外で、送信範囲を別途承認します。","Daily and per-job caps matching the monthly cap follow its changes; independent caps stay unchanged. Unpriced requests require separate approval of their scope.",cx)))
-            .child(muted(self.t("結果不明の依頼は自動再試行せず、日・月が変わっても予約額を維持します。復元でも利用額は巻き戻りません。","Unknown requests are not retried automatically and retain reservations across days and months. Restoring a backup does not roll back spending.",cx))).into_any_element()
-    }
     fn data_panel(&self, cx: &mut Context<Self>) -> AnyElement {
         column()
             .gap_4()
@@ -475,7 +348,23 @@ impl SettingsView {
 }
 
 impl Render for SettingsView {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let view = cx.entity();
+        gpui_kit::container_query(move |bounds, window, cx| {
+            view.update(cx, |view, cx| {
+                view.settings_page(bounds.width < px(820.), window, cx)
+            })
+        })
+    }
+}
+
+impl SettingsView {
+    fn settings_page(
+        &mut self,
+        compact: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let editing = self.editing(cx);
         let frozen = self.editors.read(cx).frozen();
         let content = match self.category {
@@ -501,31 +390,34 @@ impl Render for SettingsView {
                 .into_any_element(),
             _ => self.learning_panel(window, cx),
         };
-        let status = if frozen {
+        let statuses = [
             self.t(
-                "処理を完了するまで入力を一時停止しています。",
-                "Editing is paused while the current operation finishes.",
+                "処理中は編集を一時停止します",
+                "Editing paused during this operation",
                 cx,
-            )
+            ),
+            self.t("設定を読み込み中…", "Loading settings…", cx),
+            self.t("保存中…", "Saving…", cx),
+            self.t(
+                "入力途中の内容を保持しています",
+                "Unfinished input is kept",
+                cx,
+            ),
+            self.t("自動保存", "Changes save automatically", cx),
+        ];
+        let status = &statuses[if frozen {
+            0
         } else if !editing.ready {
-            self.t("設定を読み込み中…", "Loading settings…", cx)
+            1
         } else if editing.saving {
-            self.t("保存中…", "Saving…", cx)
+            2
         } else if editing.dirty {
-            self.t(
-                "入力途中の内容を保持しています。有効な変更は自動保存します。",
-                "Unfinished input is kept. Valid changes save automatically.",
-                cx,
-            )
+            3
         } else {
-            self.t(
-                "変更は自動保存されます。",
-                "Changes save automatically.",
-                cx,
-            )
-        };
+            4
+        }];
+        let alternatives = statuses.iter().map(String::as_str).collect::<Vec<_>>();
         let error = editing.error.clone().or_else(|| self.error.clone());
-        let compact = window.viewport_size().width < px(980.);
         let categories = [
             ("learning", "学習", "Learning", IconName::Globe),
             (
@@ -572,6 +464,7 @@ impl Render for SettingsView {
             .children(categories.into_iter().map(|(id, ja, en, icon)| {
                 let selected = self.category == id;
                 button(gpui_kit::SharedString::from(format!("settings-tab-{id}")))
+                    .accessibility_id(format!("settings-tab-{id}"))
                     .ghost()
                     .icon(icon)
                     .label(self.t(ja, en, cx))
@@ -596,15 +489,13 @@ impl Render for SettingsView {
                 column().flex_shrink_0().px_6().pt_5().pb_4().gap_1()
                     .child(
                         row().justify_between().items_center().gap_4()
-                            .child(title(self.t("設定","Settings",cx)))
+                            .child(title("settings-title", self.t("設定","Settings",cx)))
                             .child(
                                 div()
                                     .id("settings-status")
                                     .test_support()
-                                    .max_w(px(360.))
-                                    .h(px(20.))
-                                    .overflow_hidden()
-                                    .child(muted(status).truncate()),
+                                    .flex_1().max_w(px(360.)).min_w_0()
+                                    .child(state_message(status.clone(), &alternatives).text_size(px(TEXT_CAPTION)).text_color(cx.theme().muted_foreground)),
                             ),
                     )
                     .child(muted(self.t("学習・AI・外部ツールの設定を調整します。","Configure learning, AI, and external tools.",cx))),
@@ -690,7 +581,7 @@ impl Render for SettingsView {
                                 }),
                         ),
                 )
-            })
+            }).into_any_element()
     }
 }
 
@@ -723,15 +614,9 @@ fn recovery_fields_summary(recovery: &EditFields, t: impl Fn(&str, &str) -> Stri
             "replayContextMs" => t("区間再生の前後の余白", "Playback context"),
             "proficiency" => t("学習レベルの目安", "Learning level"),
             "vertexLocation" => t("Vertex AI ロケーション", "Vertex AI location"),
-            "dailyBudgetUsd" => t("Vertex AI 1日の上限", "Vertex AI daily limit"),
-            "monthlyBudgetUsd" => t("Vertex AI 1か月の予算", "Vertex AI monthly budget"),
-            "perJobBudgetUsd" => t("Vertex AI 1処理の上限", "Vertex AI per-job limit"),
             "aiModels" => t("Vertex AI モデル設定", "Vertex AI models"),
             "activeProvider" => t("AIサービス", "AI provider"),
             "openaiModels" => t("OpenAI モデル設定", "OpenAI models"),
-            "openaiDailyBudgetUsd" => t("OpenAI 1日の上限", "OpenAI daily limit"),
-            "openaiMonthlyBudgetUsd" => t("OpenAI 1か月の予算", "OpenAI monthly budget"),
-            "openaiPerJobBudgetUsd" => t("OpenAI 1処理の上限", "OpenAI per-job limit"),
             "modelInputs" => t("モデル設定の入力値", "Model form inputs"),
             other => other.to_owned(),
         };

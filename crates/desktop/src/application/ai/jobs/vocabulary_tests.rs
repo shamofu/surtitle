@@ -13,6 +13,8 @@ impl Fixture {
     async fn new() -> Self {
         let directory = tempfile::tempdir().unwrap();
         let state = Services::open(directory.path().to_path_buf()).unwrap();
+        // This suite checks independent output handling; dispatch intervals use a virtual clock in the pacing tests.
+        state.ai.set_pacing_interval_ms(0).unwrap();
         let execution = crate::application::models::fixture_execution();
         state
             .preferences
@@ -37,6 +39,7 @@ impl Fixture {
                 text: format!("Sentence {index}."),
                 translation: None,
                 status: "confirmed".into(),
+                reading: None,
                 timing_precision: "cue".into(),
                 review_issues: vec![],
             })
@@ -70,6 +73,7 @@ impl Fixture {
         let quote = create_quote(
             state.clone(),
             QuoteRequest {
+                source_cue_ids: vec![],
                 provider: None,
                 ai_configuration_generation: None,
                 media_id: "vocabulary".into(),
@@ -91,15 +95,9 @@ impl Fixture {
     }
 
     async fn run(&self, rejected: Vec<u32>, stop: Option<&'static str>) -> (Result<()>, Vec<u32>) {
-        let approved = approve_for_execution(
-            &self.state,
-            &self.quote.id,
-            &self.quote.digest,
-            false,
-            false,
-            true,
-        )
-        .unwrap();
+        let approved =
+            approve_for_execution(&self.state, &self.quote.id, &self.quote.digest, false, true)
+                .unwrap();
         let sent = Arc::new(Mutex::new(Vec::new()));
         let executor = Executor {
             state: self.state.clone(),
@@ -143,40 +141,25 @@ impl JobExecutor for Executor {
         let usage = serde_json::json!({"promptTokenCount":10,"candidatesTokenCount":
             if self.stop == Some("output_cap") { request.execution.max_output_tokens + 1 } else { 10 }});
         if self.rejected.contains(&request.ordinal) {
-            self.state.ai.settle_rejected(
-                &request,
-                Some(if self.stop == Some("reserve_overrun") {
-                    request.reserved_microusd.unwrap() + 1
-                } else {
-                    42
-                }),
-                &usage,
-                OutputFailureReason::InvalidSource,
-            )?;
+            self.state
+                .ai
+                .settle_rejected(&request, &usage, OutputFailureReason::InvalidSource)?;
             if self.stop == Some("source") {
                 let db = self.state.db.lock().unwrap();
                 let mut cue = db.segment("cue-0").unwrap();
                 cue.text = "Edited after the first response.".into();
                 db.edit_segment(&cue).unwrap();
             }
-            if self.stop == Some("budget") {
-                self.state.ai.set_budget(BudgetLimits {
-                    per_job_microusd: 1,
-                    daily_microusd: 1,
-                    monthly_microusd: 1,
-                })?;
-            }
             return Err(AiError::OutputRejected(OutputFailureReason::InvalidSource));
         }
         let output = ParsedOutput::Vocabulary { items: vec![] };
         self.state
             .ai
-            .settle(&request.attempt_id, 42, &usage, Some(&output), None)?;
+            .settle(&request.attempt_id, &usage, Some(&output), None)?;
         Ok(Some(ExecutionResult {
             job_id: job_id.into(),
             ordinal: request.ordinal,
             attempt_id: request.attempt_id,
-            charged_microusd: Some(42),
             output,
         }))
     }
@@ -193,15 +176,6 @@ async fn vocabulary_worker_finishes_every_independent_batch_once() {
         assert_eq!(quote.request_counts.rejected, rejected.len() as u32);
         assert_eq!(quote.request_counts.succeeded, 3 - rejected.len() as u32);
         assert_eq!(quote.request_counts.pending, 0);
-        assert_eq!(
-            fixture
-                .state
-                .ai
-                .summary()
-                .unwrap()
-                .monthly_actual_charged_microusd,
-            126
-        );
         let snapshot = super::super::snapshot::get_app_snapshot(fixture.state.clone()).unwrap();
         let job = snapshot.jobs.iter().find(|job| job.id == quote.id).unwrap();
         assert_eq!(job.progress, 1.0);
@@ -227,14 +201,8 @@ async fn vocabulary_worker_finishes_every_independent_batch_once() {
 }
 
 #[tokio::test]
-async fn vocabulary_worker_stops_for_source_budget_and_unknown_outcome() {
-    for stop in [
-        "source",
-        "budget",
-        "unknown",
-        "output_cap",
-        "reserve_overrun",
-    ] {
+async fn vocabulary_worker_stops_for_source_changes_output_limit_and_unknown_outcome() {
+    for stop in ["source", "unknown", "output_cap"] {
         let fixture = Fixture::new().await;
         let (result, sent) = fixture.run(vec![0], Some(stop)).await;
         assert!(result.is_err(), "{stop}");
@@ -279,6 +247,7 @@ async fn translation_quote_ignores_focus_term_skips_unusable_and_unblocks_via_re
             text: "unusable draft".into(),
             translation: None,
             status: "draft".into(),
+            reading: None,
             timing_precision: "cue".into(),
             review_issues: vec![],
         });
@@ -287,6 +256,7 @@ async fn translation_quote_ignores_focus_term_skips_unusable_and_unblocks_via_re
     let translation_quote = create_quote(
         fixture.state.clone(),
         QuoteRequest {
+            source_cue_ids: vec![],
             provider: None,
             ai_configuration_generation: None,
             media_id: "vocabulary".into(),
@@ -310,7 +280,6 @@ async fn translation_quote_ignores_focus_term_skips_unusable_and_unblocks_via_re
         &translation_quote.id,
         &translation_quote.digest,
         false,
-        false,
         true,
     )
     .unwrap();
@@ -328,4 +297,41 @@ async fn translation_quote_ignores_focus_term_skips_unusable_and_unblocks_via_re
     assert_eq!(resolved, 1);
     let unblocked = review_ai_job(fixture.state.clone(), translation_quote.id).unwrap();
     assert!(unblocked.can_approve, "{:?}", unblocked.blocked_reason);
+}
+
+#[tokio::test]
+async fn selecting_one_untimed_passage_targets_only_its_row() {
+    let fixture = Fixture::new().await;
+    {
+        let mut db = lock(&fixture.state.db).unwrap();
+        let mut passages = db.list_segments("vocabulary").unwrap();
+        for row in passages.iter_mut().take(2) {
+            row.start_ms = 0;
+            row.end_ms = 2000;
+            row.timing_precision = "source_block".into();
+        }
+        db.set_segments("vocabulary", &passages).unwrap();
+    }
+    let quote = create_quote(
+        fixture.state.clone(),
+        QuoteRequest {
+            source_cue_ids: vec!["cue-1".into()],
+            provider: None,
+            ai_configuration_generation: None,
+            media_id: "vocabulary".into(),
+            kind: "vocabulary".into(),
+            start_ms: 0,
+            end_ms: 2000,
+            focus_term: None,
+            model: None,
+        },
+    )
+    .await
+    .unwrap();
+    let plan = fixture.state.ai.prepared_job(&quote.id).unwrap();
+    let [RequestTask::Vocabulary { cues, .. }] = plan.requests.as_slice() else {
+        panic!("expected one vocabulary block")
+    };
+    assert_eq!(cues.len(), 1);
+    assert_eq!(cues[0].id, "cue-1");
 }

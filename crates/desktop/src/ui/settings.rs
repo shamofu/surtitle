@@ -19,6 +19,7 @@ use gpui_kit::component::{
     button::ButtonVariants,
     input::{Input, InputEditsEvent, InputEvent, InputState},
     menu::{DropdownMenu, PopupMenuItem},
+    slider::{SliderEvent, SliderState, SliderValue},
 };
 use gpui_kit::{
     AnyElement, AppContext, Context, Entity, Subscription, Window, div, prelude::*, px,
@@ -54,16 +55,14 @@ pub(crate) struct SettingsView {
     category: &'static str,
     scroll: gpui_kit::ScrollHandle,
     inputs: BTreeMap<String, InputBinding>,
-    monthly_anchor: BTreeMap<String, f64>,
-    budget_provider: Option<String>,
     retention_details: bool,
+    pacing_slider: Entity<SliderState>,
     model_purpose: &'static str,
     pending: BTreeSet<String>,
     error: Option<String>,
     notice: Option<String>,
     catalogue: Vec<surtitle_ai::DiscoveredModel>,
     catalogue_identity: String,
-    model_notices: BTreeMap<String, String>,
     candidates: Vec<ExternalCandidate>,
     choose_external: BTreeSet<String>,
     operations: Vec<OperationProgress>,
@@ -104,6 +103,22 @@ impl SettingsView {
                 this.load_operations(cx);
             }
         });
+        let pacing_slider = cx.new(|_| {
+            SliderState::new()
+                .min(0.)
+                .max(60.)
+                .step(1.)
+                .default_value((surtitle_core::DEFAULT_AI_PACING_INTERVAL_MS / 1000) as f32)
+        });
+        let pacing_events = cx.subscribe(&pacing_slider, |this, _, event: &SliderEvent, cx| {
+            if let SliderEvent::Change(SliderValue::Single(value)) = event {
+                this.input_changed(
+                    "aiPacingIntervalMs",
+                    &((*value as u32 * 1000).to_string()),
+                    cx,
+                );
+            }
+        });
         let mut this = Self {
             session,
             editors,
@@ -111,22 +126,20 @@ impl SettingsView {
             category: "learning",
             scroll: gpui_kit::ScrollHandle::new(),
             inputs: BTreeMap::new(),
-            monthly_anchor: BTreeMap::new(),
-            budget_provider: None,
             retention_details: false,
+            pacing_slider,
             model_purpose: "transcription",
             pending: BTreeSet::new(),
             error: None,
             notice: None,
             catalogue: vec![],
             catalogue_identity: String::new(),
-            model_notices: BTreeMap::new(),
             candidates: vec![],
             choose_external: BTreeSet::new(),
             operations: vec![],
             operations_dirty: false,
             generation,
-            subscriptions: vec![observed, snapshots],
+            subscriptions: vec![observed, snapshots, pacing_events],
         };
         this.ensure_input("apiKey", "", true, window, cx);
         this.scan_tools(false, cx);
@@ -143,9 +156,7 @@ impl SettingsView {
         if generation != self.generation {
             self.generation = generation;
             self.pending.clear();
-            self.model_notices.clear();
             self.catalogue.clear();
-            self.monthly_anchor.clear();
         }
         if self
             .key
@@ -292,38 +303,7 @@ impl SettingsView {
                     return;
                 }
             }
-        } else if let Some((provider, key)) = forms::budget_identity(name) {
-            let fallback = self
-                .session
-                .read(cx)
-                .snapshot
-                .as_ref()
-                .map(|snapshot| {
-                    if provider == "openai" {
-                        snapshot.settings.openai.monthly_budget_usd
-                    } else {
-                        snapshot
-                            .settings
-                            .monthly_budget_usd
-                            .unwrap_or(snapshot.settings.daily_budget_usd)
-                    }
-                })
-                .unwrap_or(0.);
-            let anchor = *self
-                .monthly_anchor
-                .entry(provider.into())
-                .or_insert(fallback);
-            let patch = forms::budget_patch(&fields, provider, key, raw, anchor);
-            if key == "monthlyBudgetUsd"
-                && let Some(value) = forms::number(raw)
-            {
-                self.monthly_anchor.insert(provider.into(), value);
-            }
-            patch
         } else {
-            if name == "activeProvider" {
-                self.budget_provider = Some(raw.into());
-            }
             EditFields::from([(name.into(), raw.into())])
         };
         self.change(patch, cx);
@@ -478,14 +458,13 @@ impl SettingsView {
         {
             return;
         }
-        if key == "activeProvider" {
-            self.budget_provider = Some(value.into());
-            if let Some(binding) = self.inputs.get_mut("apiKey") {
-                binding
-                    .state
-                    .update(cx, |input, cx| input.set_value("", window, cx));
-                binding.delivered.clear();
-            }
+        if key == "activeProvider"
+            && let Some(binding) = self.inputs.get_mut("apiKey")
+        {
+            binding
+                .state
+                .update(cx, |input, cx| input.set_value("", window, cx));
+            binding.delivered.clear();
         }
         if key == "retentionInput" && value == "custom" {
             self.retention_details = true;

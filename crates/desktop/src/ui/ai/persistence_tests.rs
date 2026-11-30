@@ -250,7 +250,7 @@ fn accepted_continuation_input_invalidates_an_already_read_list_before_delivery(
         "segmentCount":0, "cardCount":0, "status":"ready", "error":null
     }))
     .unwrap();
-    surtitle_core::Store::open(dir.path().join("learning.sqlite"))
+    surtitle_core::Store::open(dir.path().join("data-v1/learning.sqlite"))
         .unwrap()
         .put_media(&media)
         .unwrap();
@@ -297,14 +297,14 @@ fn continuation_discard_drains_latest_raw_and_retires_only_its_original_writer()
         "learningLanguage":"en","explanationLanguage":"ja","createdAt":"","lastPositionMs":0,
         "audioStreamIndex":null,"subtitleStreamIndex":null,"segmentCount":0,"cardCount":0,"status":"ready","error":null
     })).unwrap();
-    surtitle_core::Store::open(_dir.path().join("learning.sqlite"))
+    surtitle_core::Store::open(_dir.path().join("data-v1/learning.sqlite"))
         .unwrap()
         .put_media(&media)
         .unwrap();
     let value:AiContinuation=serde_json::from_value(serde_json::json!({
         "id":"request","mediaId":"media","kind":"vocabulary","start":"00:","end":"1.","wholeMedia":false,
         "focusTerm":"unfinished focus","preparationId":null,"quoteId":null,
-        "modelInputs":{"vertex:vocabulary":{"enabled":"true","inputPrice":"1.","thinkingBudget":"-"}}
+        "modelInputs":{"vertex:vocabulary":{"enabled":"true","maxOutputTokens":"1.","thinkingBudget":"-"}}
     })).unwrap();
     let lease = store.continuation_epoch(&value.id);
     store.continuation(value.clone(), lease).unwrap();
@@ -317,7 +317,7 @@ fn continuation_discard_drains_latest_raw_and_retires_only_its_original_writer()
     let delayed_read_epoch = store.continuation_read_epoch();
     let delayed_read = saved.clone();
     assert_eq!(
-        saved[0].model_inputs["vertex:vocabulary"]["inputPrice"],
+        saved[0].model_inputs["vertex:vocabulary"]["maxOutputTokens"],
         "1."
     );
     commands::continuations::discard_ai_continuation(&store.backend.state, value.id.clone())

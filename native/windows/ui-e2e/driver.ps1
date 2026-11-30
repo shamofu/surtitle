@@ -1,0 +1,361 @@
+# Drive the external Windows process through the same UI Automation providers used
+# by assistive technology. All searches and input are restricted to this process.
+Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, System.Windows.Forms, System.Drawing
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class SurtitleUiDesktop {
+    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr window);
+    [DllImport("user32.dll")] static extern bool AttachThreadInput(uint first, uint second, bool attach);
+    [DllImport("kernel32.dll")] static extern uint GetCurrentThreadId();
+    [DllImport("user32.dll")] static extern bool BringWindowToTop(IntPtr window);
+    [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr window, out int pid);
+    [DllImport("user32.dll")] public static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
+    [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr window, IntPtr dc, uint flags);
+    [DllImport("user32.dll")] public static extern IntPtr GetDlgItem(IntPtr dialog, int id);
+    [DllImport("user32.dll")] public static extern bool IsWindowEnabled(IntPtr window);
+    [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr window);
+    [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr window, uint message, UIntPtr wParam, IntPtr lParam);
+    [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
+    [DllImport("user32.dll")] public static extern void mouse_event(uint flags, uint dx, uint dy, int data, UIntPtr extra);
+    [StructLayout(LayoutKind.Sequential)]
+    struct Keyboard { public ushort key, scan; public uint flags, time; public UIntPtr extra; }
+    [StructLayout(LayoutKind.Sequential)]
+    struct Mouse { public int x, y; public uint data, flags, time; public UIntPtr extra; }
+    [StructLayout(LayoutKind.Explicit)]
+    struct Payload { [FieldOffset(0)] public Keyboard keyboard; [FieldOffset(0)] public Mouse mouse; }
+    [StructLayout(LayoutKind.Sequential)]
+    struct Input { public uint type; public Payload value; }
+    [DllImport("user32.dll", SetLastError=true)]
+    static extern uint SendInput(uint count, Input[] items, int size);
+    public static void TypeUnicode(string text) {
+        var keys = new Input[text.Length * 2];
+        for (int i = 0; i < text.Length; i++) {
+            keys[2*i].type = keys[2*i+1].type = 1;
+            keys[2*i].value.keyboard.scan = keys[2*i+1].value.keyboard.scan = text[i];
+            keys[2*i].value.keyboard.flags = 4;
+            keys[2*i+1].value.keyboard.flags = 6;
+        }
+        if (SendInput((uint)keys.Length, keys, Marshal.SizeOf(typeof(Input))) != keys.Length)
+            throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+    }
+    public static int ForegroundPid() {
+        int pid; GetWindowThreadProcessId(GetForegroundWindow(), out pid); return pid;
+    }
+    public static bool Activate(IntPtr window) {
+        if (GetForegroundWindow() == window || SetForegroundWindow(window)) return true;
+        int pid;
+        uint current = GetCurrentThreadId(), active = GetWindowThreadProcessId(GetForegroundWindow(), out pid);
+        if (active == 0 || current == active || !AttachThreadInput(current, active, true)) return false;
+        try {
+            BringWindowToTop(window);
+            return SetForegroundWindow(window);
+        } finally { AttachThreadInput(current, active, false); }
+    }
+}
+'@
+$null = [SurtitleUiDesktop]::SetThreadDpiAwarenessContext([IntPtr](-4))
+
+function Get-AppWindows {
+    if (!$script:UiApp -or $script:UiApp.HasExited) { throw "The Surtitle test process is not running." }
+    $condition = [Windows.Automation.PropertyCondition]::new(
+        [Windows.Automation.AutomationElement]::ProcessIdProperty, [int]$script:UiApp.Id)
+    [Windows.Automation.AutomationElement]::RootElement.FindAll(
+        [Windows.Automation.TreeScope]::Children, $condition)
+}
+
+function Get-AppWindow {
+    Get-AppWindows | Where-Object { $_.Current.Name -eq 'Surtitle' } | Select-Object -First 1
+}
+
+function Find-Ui {
+    param([string]$Id, [string]$Name, [string]$Type, $Root, [switch]$Enabled, [switch]$LikeName)
+    if (!$Id -and !$Name -and !$Type) { throw 'Specify a UI selector.' }
+    $conditions = [Collections.Generic.List[Windows.Automation.Condition]]::new()
+    $wildId = $Id -and [Management.Automation.WildcardPattern]::ContainsWildcardCharacters($Id)
+    if ($Id -and !$wildId) {
+        $conditions.Add([Windows.Automation.PropertyCondition]::new(
+            [Windows.Automation.AutomationElement]::AutomationIdProperty, $Id))
+    }
+    if ($Name -and !$LikeName) {
+        $conditions.Add([Windows.Automation.PropertyCondition]::new(
+            [Windows.Automation.AutomationElement]::NameProperty, $Name))
+    }
+    if ($Type) {
+        $conditions.Add([Windows.Automation.PropertyCondition]::new(
+            [Windows.Automation.AutomationElement]::ControlTypeProperty, [Windows.Automation.ControlType]::$Type))
+    }
+    if ($Enabled) {
+        $conditions.Add([Windows.Automation.PropertyCondition]::new(
+            [Windows.Automation.AutomationElement]::IsEnabledProperty, $true))
+    }
+    $condition = switch ($conditions.Count) {
+        0 { [Windows.Automation.Condition]::TrueCondition }
+        1 { $conditions[0] }
+        default { [Windows.Automation.AndCondition]::new($conditions.ToArray()) }
+    }
+    $roots = if ($Root) { $Root } else { Get-AppWindows }
+    foreach ($window in $roots) {
+        foreach ($element in $window.FindAll([Windows.Automation.TreeScope]::Subtree, $condition)) {
+            if ($wildId -and $element.Current.AutomationId -notlike $Id) { continue }
+            if ($LikeName -and $element.Current.Name -notlike $Name) { continue }
+            return $element
+        }
+    }
+}
+
+function Wait-UiState {
+    param([scriptblock]$Check, [string]$Description, [int]$Seconds = 25)
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    do {
+        if ($script:UiApp.HasExited) { throw "Surtitle exited ($($script:UiApp.ExitCode)) waiting for $Description" }
+        try {
+            $value = & $Check
+            if ($value) { return $value }
+        } catch [Windows.Automation.ElementNotAvailableException] {
+            # GPUI can replace a control between the query and reading its properties.
+        } catch [System.Runtime.InteropServices.COMException] {
+            # An owned dialog can disappear while Windows is enumerating it.
+        }
+        Start-Sleep -Milliseconds 120
+    } while ($clock.Elapsed.TotalSeconds -lt $Seconds)
+    throw "Timed out ($Seconds seconds) waiting for $Description"
+}
+
+function Wait-Ui {
+    param([string]$Id, [string]$Name, [string]$Type, $Root, [int]$Seconds = 25, [switch]$Enabled, [switch]$LikeName)
+    $query = @{} + $PSBoundParameters
+    $query.Remove('Seconds')
+    Wait-UiState { Find-Ui @query } "UI id='$Id' name='$Name' type='$Type'" $Seconds
+}
+
+function Wait-UiGone {
+    param([string]$Id, [string]$Name, [string]$Type, $Root, [int]$Seconds = 25, [switch]$LikeName)
+    $query = @{} + $PSBoundParameters
+    $query.Remove('Seconds')
+    $null = Wait-UiState { !(Find-Ui @query) } "UI to close: id='$Id' name='$Name'" $Seconds
+}
+
+function Set-UiForeground {
+    param($Window)
+    if (!$Window -or $Window.Current.ProcessId -ne $script:UiApp.Id) { throw 'Unexpected input target.' }
+    if ([SurtitleUiDesktop]::ForegroundPid() -eq $script:UiApp.Id) { return }
+    try { $Window.SetFocus() } catch [System.InvalidOperationException] { }
+    $null = [SurtitleUiDesktop]::Activate([IntPtr]$Window.Current.NativeWindowHandle)
+    if ([SurtitleUiDesktop]::ForegroundPid() -ne $script:UiApp.Id) {
+        $bar = Find-Ui -Type TitleBar -Root $Window
+        if ($bar) {
+            $bounds = $bar.Current.BoundingRectangle
+            if (!$bounds.IsEmpty -and $bounds.Width -gt 200 -and $bounds.Height -gt 0) {
+                $point = [Windows.Point]::new($bounds.Left + $bounds.Width * .4, $bounds.Top + $bounds.Height / 2)
+                $hit = [Windows.Automation.AutomationElement]::FromPoint($point)
+                if ($hit -and $hit.Current.ProcessId -eq $script:UiApp.Id -and
+                    [Windows.Automation.Automation]::Compare($hit, $bar) -and
+                    [SurtitleUiDesktop]::SetCursorPos([int]$point.X, [int]$point.Y)) {
+                    [SurtitleUiDesktop]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero)
+                    [SurtitleUiDesktop]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero)
+                }
+            }
+        }
+    }
+    $null = Wait-UiState {
+        $null = [SurtitleUiDesktop]::Activate([IntPtr]$Window.Current.NativeWindowHandle)
+        [SurtitleUiDesktop]::ForegroundPid() -eq $script:UiApp.Id
+    } 'Surtitle to own the foreground' 8
+}
+
+function Show-UiTarget {
+    param($Element)
+    $walker = [Windows.Automation.TreeWalker]::RawViewWalker
+    $window = $Element
+    while ($window -and $window.Current.ControlType -ne [Windows.Automation.ControlType]::Window) {
+        $window = $walker.GetParent($window)
+    }
+    if (!$window -or $window.Current.Name -notmatch '^Surtitle(?:$| · )') { return }
+    $frame = $window.Current.BoundingRectangle
+    $name = $Element.Current.Name
+    for ($step = 0; $step -le 14; $step++) {
+        $bounds = $Element.Current.BoundingRectangle
+        if ($bounds.IsEmpty) { return }
+        $center = [Windows.Point]::new($bounds.Left + $bounds.Width / 2, $bounds.Top + $bounds.Height / 2)
+        $inside = $center.Y -gt $frame.Top + 32 -and $center.Y -lt $frame.Bottom - 8
+        if ($inside) {
+            $hit = [Windows.Automation.AutomationElement]::FromPoint($center)
+            # UIA can invoke a background control. Its screen point may be
+            # covered by another process even though it is within its panel.
+            if (!$hit -or $hit.Current.ProcessId -ne $script:UiApp.Id) { return }
+            while ($hit -and $hit.Current.ProcessId -eq $script:UiApp.Id) {
+                if ([Windows.Automation.Automation]::Compare($hit, $Element)) { return }
+                $hit = $walker.GetParent($hit)
+            }
+        }
+        if ($step -eq 14) { throw "Could not scroll '$name' into its window." }
+        # GPUI's Invoke simulates a click at the center of the node, even
+        # outside a scroll viewport. Scroll the real panel under the target's
+        # X coordinate, in either direction; re-read its bounds after layout.
+        $anchor = [Windows.Point]::new(
+            [Math]::Clamp($center.X, $frame.Left + 16, $frame.Right - 16),
+            $frame.Top + $frame.Height * 0.57)
+        $under = [Windows.Automation.AutomationElement]::FromPoint($anchor)
+        if (!$under -or $under.Current.ProcessId -ne $script:UiApp.Id) {
+            Set-UiForeground $window
+            $under = [Windows.Automation.AutomationElement]::FromPoint($anchor)
+        }
+        while ($under -and ![Windows.Automation.Automation]::Compare($window, $under)) {
+            $under = $walker.GetParent($under)
+        }
+        if (!$under) { throw "Cannot scroll '$name': the panel is covered." }
+        if (![SurtitleUiDesktop]::SetCursorPos([int]$anchor.X, [int]$anchor.Y)) { throw 'Cannot position scroll pointer.' }
+        $delta = if ($center.Y -gt $anchor.Y) { -240 } else { 240 }
+        [SurtitleUiDesktop]::mouse_event(0x0800, 0, 0, $delta, [UIntPtr]::Zero)
+        Start-Sleep -Milliseconds 150
+    }
+}
+
+function Click-Ui {
+    param([string]$Id, [string]$Name, [string]$Type, $Root, $Element, [int]$Seconds = 25, [switch]$LikeName, [switch]$Physical, [switch]$Enabled)
+    if (!$Element) {
+        $query = @{} + $PSBoundParameters
+        $query.Remove('Physical')
+        $query['Enabled'] = $true
+        $Element = Wait-Ui @query
+    }
+    if ($Element.Current.ProcessId -ne $script:UiApp.Id -or !$Element.Current.IsEnabled) {
+        throw 'Target is not an enabled Surtitle control.'
+    }
+    $pattern = $null
+    if ($Element.TryGetCurrentPattern([Windows.Automation.ScrollItemPattern]::Pattern, [ref]$pattern)) {
+        $pattern.ScrollIntoView()
+    }
+    Show-UiTarget $Element
+    if (!$Physical -and $Element.TryGetCurrentPattern([Windows.Automation.InvokePattern]::Pattern, [ref]$pattern)) {
+        $pattern.Invoke()
+        return
+    }
+    if (!$Physical -and $Element.TryGetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern, [ref]$pattern)) {
+        $pattern.Select()
+        return
+    }
+    if (!$Physical -and $Element.TryGetCurrentPattern([Windows.Automation.TogglePattern]::Pattern, [ref]$pattern)) {
+        $pattern.Toggle()
+        return
+    }
+    $point = [Windows.Point]::new(0.0, 0.0)
+    if (!$Element.TryGetClickablePoint([ref]$point)) {
+        # For an AccessKit group, a visible child (e.g. selectable subtitle
+        # text) can cover the entire parent. Hit-test the reported bounds and
+        # accept the point only when the target owns the hit child.
+        $bounds = $Element.Current.BoundingRectangle
+        if ($bounds.IsEmpty) { throw "Control has no bounds: $($Element.Current.AutomationId)" }
+        $point = [Windows.Point]::new($bounds.Left + $bounds.Width / 2, $bounds.Top + $bounds.Height / 2)
+        $hit = [Windows.Automation.AutomationElement]::FromPoint($point)
+        $owned = $false
+        while ($hit -and $hit.Current.ProcessId -eq $script:UiApp.Id) {
+            if ([Windows.Automation.Automation]::Compare($hit, $Element)) { $owned = $true; break }
+            $hit = [Windows.Automation.TreeWalker]::RawViewWalker.GetParent($hit)
+        }
+        if (!$owned) { throw "Control is obscured: $($Element.Current.AutomationId) '$($Element.Current.Name)'" }
+    }
+    $at = [Windows.Automation.AutomationElement]::FromPoint($point)
+    if (!$at -or $at.Current.ProcessId -ne $script:UiApp.Id) { throw 'Clickable point is outside Surtitle.' }
+    if (![SurtitleUiDesktop]::SetCursorPos([int]$point.X, [int]$point.Y)) { throw 'Cannot position pointer.' }
+    [SurtitleUiDesktop]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero)
+    [SurtitleUiDesktop]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero)
+}
+
+function Send-UiKeys {
+    param([Parameter(Mandatory)][string]$Keys)
+    if ([SurtitleUiDesktop]::ForegroundPid() -ne $script:UiApp.Id) {
+        throw 'Refusing to send keys outside the Surtitle test process.'
+    }
+    [System.Windows.Forms.SendKeys]::SendWait($Keys)
+}
+
+function Get-FileDialog {
+    $condition = [Windows.Automation.PropertyCondition]::new(
+        [Windows.Automation.AutomationElement]::ClassNameProperty, '#32770')
+    $foreground = [SurtitleUiDesktop]::GetForegroundWindow()
+    $candidate = $null
+    foreach ($root in Get-AppWindows) {
+        foreach ($dialog in $root.FindAll([Windows.Automation.TreeScope]::Subtree, $condition)) {
+            $handle = [IntPtr]$dialog.Current.NativeWindowHandle
+            if ($dialog.Current.ProcessId -ne $script:UiApp.Id -or ![SurtitleUiDesktop]::IsWindowVisible($handle)) { continue }
+            if ($handle -eq $foreground) { return $dialog }
+            if (!$candidate -and [SurtitleUiDesktop]::IsWindowEnabled($handle)) { $candidate = $dialog }
+        }
+    }
+    $candidate
+}
+
+function Complete-FileDialog {
+    param([string[]]$Paths, [switch]$Cancel, [switch]$Save)
+    $dialog = Wait-UiState { Get-FileDialog } 'the native Windows file dialog'
+    if ($Cancel) {
+        Click-Ui -Id 2 -Type Button -Root $dialog
+    } else {
+        if (!$Paths -or ($Save -and $Paths.Count -ne 1)) { throw 'Invalid file selection.' }
+        foreach ($path in $Paths) {
+            if (![IO.Path]::IsPathFullyQualified($path)) { throw "A file dialog needs an absolute path: $path" }
+            if (!$Save -and !(Test-Path -LiteralPath $path -PathType Leaf)) { throw "Missing fixture: $path" }
+        }
+        $edit = Wait-UiState {
+            # The Open dialog's Win32 control number is cmb13 (1148).
+            # The Save dialog can instead host edit 1001 inside the shell's
+            # FileNameControlHost. Never type into the address or search bar.
+            foreach ($hostId in 'FileNameControlHost', '1148') {
+                $fileHost = Find-Ui -Id $hostId -Root $dialog
+                if (!$fileHost) { continue }
+                if ($fileHost.Current.ControlType -eq [Windows.Automation.ControlType]::Edit) { return $fileHost }
+                $field = Find-Ui -Root $fileHost -Type Edit
+                if ($field) { return $field }
+            }
+            $edits = [Windows.Automation.PropertyCondition]::new(
+                [Windows.Automation.AutomationElement]::ControlTypeProperty, [Windows.Automation.ControlType]::Edit)
+            foreach ($field in $dialog.FindAll([Windows.Automation.TreeScope]::Descendants, $edits)) {
+                if ($field.Current.AutomationId -eq '1001' -and $field.Current.Name -match '^(File name|ファイル名)') {
+                    return $field
+                }
+            }
+        } 'the native filename field'
+        $text = if ($Paths.Count -eq 1) { $Paths[0] } else { ($Paths | ForEach-Object { '"' + $_ + '"' }) -join ' ' }
+        # A common dialog opened from another owned window need not receive
+        # foreground activation on the runner. Target its UIA edit directly in
+        # that case, never forwarding global keystrokes to a different window.
+        try { $edit.SetFocus() } catch [System.InvalidOperationException] { }
+        $focused = [Windows.Automation.AutomationElement]::FocusedElement
+        $physical = [SurtitleUiDesktop]::ForegroundPid() -eq $script:UiApp.Id -and
+            $focused -and [Windows.Automation.Automation]::Compare($focused, $edit)
+        if ($physical) {
+            Send-UiKeys '^a'
+            [SurtitleUiDesktop]::TypeUnicode($text)
+        } else {
+            $edit.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern).SetValue($text)
+        }
+        $null = Wait-UiState {
+            $edit.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern).Current.Value -ceq $text
+        } 'selected paths in the native file name field'
+        $focused = [Windows.Automation.AutomationElement]::FocusedElement
+        if ([SurtitleUiDesktop]::ForegroundPid() -eq $script:UiApp.Id -and
+            $focused -and [Windows.Automation.Automation]::Compare($focused, $edit)) {
+            Send-UiKeys '{ENTER}'
+        } else {
+            # Depending on the shell version IDOK is a Button or SplitButton.
+            # Resolve the actual HWND for this specific dialog and dispatch
+            # BM_CLICK to that button if its UIA provider omits InvokePattern.
+            $ok = [SurtitleUiDesktop]::GetDlgItem([IntPtr]$dialog.Current.NativeWindowHandle, 1)
+            if ($ok -eq [IntPtr]::Zero) { throw 'The native file dialog has no default action.' }
+            $button = [Windows.Automation.AutomationElement]::FromHandle($ok)
+            if ($button.Current.ProcessId -ne $script:UiApp.Id -or ![SurtitleUiDesktop]::IsWindowEnabled($ok)) {
+                throw 'The native file chooser cannot confirm the supplied filename.'
+            }
+            $invoke = $null
+            if ($button.TryGetCurrentPattern([Windows.Automation.InvokePattern]::Pattern, [ref]$invoke)) {
+                $invoke.Invoke()
+            } elseif (![SurtitleUiDesktop]::PostMessage($ok, 0x00F5, [UIntPtr]::Zero, [IntPtr]::Zero)) {
+                throw 'Windows could not click the native default action.'
+            }
+        }
+    }
+    $null = Wait-UiState { !(Get-FileDialog) } 'Windows file dialog to close'
+}

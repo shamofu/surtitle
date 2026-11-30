@@ -11,9 +11,29 @@ pub fn draft_card_revision(state: AppState, selection_id: String) -> Result<Stri
 }
 
 pub fn archive_ui_draft(state: AppState, request: ArchiveUiDraft) -> Result<UiDraft, String> {
-    lock(&state.workspace)
-        .and_then(|mut store| store.archive(&request))
-        .map_err(err)
+    (|| {
+        let _review = guard_review_write(&state, &request.kind, &request.fields)?;
+        lock(&state.workspace)?.archive(&request)
+    })()
+    .map_err(err)
+}
+
+fn guard_review_write<'s>(
+    state: &'s AppState,
+    kind: &str,
+    fields: &std::collections::BTreeMap<String, String>,
+) -> anyhow::Result<Option<std::sync::MutexGuard<'s, ()>>> {
+    if kind != "transcript_review" {
+        return Ok(None);
+    }
+    let guard = lock(&state.ai_session.transcript_review)?;
+    if let Some(job) = fields.get("jobId") {
+        anyhow::ensure!(
+            !state.ai.job_was_deleted(job)?,
+            "この結果は削除されています / This result was deleted"
+        );
+    }
+    Ok(Some(guard))
 }
 
 pub fn list_ui_drafts(state: AppState) -> Result<Vec<UiDraft>, String> {
@@ -47,6 +67,7 @@ pub fn get_ui_draft(
 
 pub fn save_ui_draft(state: AppState, request: SaveUiDraft) -> Result<UiDraft, String> {
     (|| {
+        let _review = guard_review_write(&state, &request.kind, &request.fields)?;
         // Keep this lock through the draft write, so restore cannot change the
         // source generation between its read and binding the unfinished input.
         let db = lock(&state.db)?;

@@ -145,13 +145,8 @@ fn validate_fields(kind: &str, fields: &BTreeMap<String, String>) -> Result<()> 
             "vertexLocation",
             "activeProvider",
             "openaiModels",
-            "openaiDailyBudgetUsd",
-            "openaiMonthlyBudgetUsd",
-            "openaiPerJobBudgetUsd",
-            "dailyBudgetUsd",
-            "monthlyBudgetUsd",
-            "perJobBudgetUsd",
             "aiModels",
+            "aiPacingIntervalMs",
             "modelInputs",
             "baseRevision",
             "recovery",
@@ -240,48 +235,34 @@ fn validate_model_fields(value: &serde_json::Value, purposes: bool) -> Result<()
                     "modelId",
                     "transcriptionMode",
                     "maxOutputTokens",
+                    "recommendedOutputTokens",
                     "thinkingLevel",
                     "thinkingBudget",
-                    "price",
-                    "manual",
-                    "input",
-                    "output",
-                    "inputRate",
-                    "outputRate",
-                    "audio"
                 ]
                 .contains(&key.as_str()),
                 "Unknown or private model draft field"
             );
-            if key == "price" && !value.is_null() {
-                let price = value.as_object().context("Invalid price draft")?;
-                ensure!(
-                    price.keys().all(|key| [
-                        "id",
-                        "source",
-                        "observedAtMs",
-                        "inputMicrousdPerMillion",
-                        "outputMicrousdPerMillion",
-                        "audioMicrousdPerMinute"
-                    ]
-                    .contains(&key.as_str()))
-                        && price
-                            .values()
-                            .all(|value| !value.is_object() && !value.is_array()),
-                    "Invalid price draft field"
-                );
-            } else {
-                ensure!(
-                    !value.is_object() && !value.is_array(),
-                    "Invalid model draft value"
-                );
-            }
+            ensure!(
+                !value.is_object() && !value.is_array(),
+                "Invalid model draft value"
+            );
         }
     }
     Ok(())
 }
 
 impl WorkspaceStore {
+    pub fn remove_retired_review_inputs(&mut self, job_id: &str) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        for sql in [
+            "DELETE FROM ui_drafts WHERE kind='transcript_review' AND json_extract(fields,'$.jobId')=?",
+            "DELETE FROM ui_draft_recovery WHERE kind='transcript_review' AND json_extract(fields,'$.jobId')=?",
+        ] {
+            tx.execute(sql, [job_id])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let conn = Connection::open(path)?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
@@ -297,12 +278,38 @@ impl WorkspaceStore {
                 updated_at TEXT NOT NULL, learning_generation TEXT,
                 PRIMARY KEY(kind,entity_id));
             CREATE TABLE IF NOT EXISTS workspace_metadata (key TEXT PRIMARY KEY,value INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS watched_media (
+                sequence INTEGER PRIMARY KEY, media_id TEXT UNIQUE NOT NULL,
+                learning_generation TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS ui_draft_recovery (
                 id TEXT PRIMARY KEY, kind TEXT NOT NULL, entity_id TEXT NOT NULL,
                 revision INTEGER NOT NULL, fields TEXT NOT NULL, updated_at TEXT NOT NULL);
             INSERT OR IGNORE INTO workspace_metadata VALUES('revision',0);
             PRAGMA user_version=1;")?;
         Ok(Self { conn })
+    }
+
+    pub fn record_watch(&mut self, media_id: &str, generation: &str) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "DELETE FROM watched_media WHERE learning_generation != ?",
+            [generation],
+        )?;
+        tx.execute(
+            "INSERT OR REPLACE INTO watched_media(media_id, learning_generation) VALUES(?, ?)",
+            params![media_id, generation],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn recent_watches(&self, generation: &str) -> Result<Vec<String>> {
+        let mut query = self.conn.prepare(
+            "SELECT media_id FROM watched_media WHERE learning_generation=? ORDER BY sequence DESC",
+        )?;
+        Ok(query
+            .query_map([generation], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?)
     }
 
     pub fn get(&self, kind: &str, entity_id: &str, generation: &str) -> Result<Option<UiDraft>> {
@@ -468,6 +475,22 @@ impl WorkspaceStore {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn recent_watches_remember_play_order_across_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workspace.sqlite");
+        let mut workspace = WorkspaceStore::open(&path).unwrap();
+        for media in ["older-import", "newer-import", "older-import"] {
+            workspace.record_watch(media, "original").unwrap();
+        }
+        drop(workspace);
+        let reopened = WorkspaceStore::open(path).unwrap();
+        assert_eq!(
+            reopened.recent_watches("original").unwrap(),
+            ["older-import", "newer-import"]
+        );
+        assert!(reopened.recent_watches("restored").unwrap().is_empty());
+    }
     use super::*;
     fn request(kind: &str, key: &str, value: &str) -> SaveUiDraft {
         SaveUiDraft {
@@ -662,7 +685,7 @@ mod tests {
                 &request(
                     "settings",
                     "modelInputs",
-                    r#"{"translation":{"maxOutputTokens":"-","thinkingBudget":"8192."}}"#,
+                    r#"{"translation":{"maxOutputTokens":"-","recommendedOutputTokens":true,"thinkingBudget":"8192."}}"#,
                 ),
                 "a",
             )

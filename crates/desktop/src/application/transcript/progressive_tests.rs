@@ -73,7 +73,7 @@ impl Fixture {
     }
 
     fn charges(&self) -> rusqlite::Connection {
-        rusqlite::Connection::open(self.directory.path().join("charges.sqlite")).unwrap()
+        rusqlite::Connection::open(self.directory.path().join("data-v1/ai-usage.sqlite")).unwrap()
     }
 
     fn rows(&self) -> Vec<surtitle_core::SubtitleSegment> {
@@ -117,7 +117,7 @@ impl Fixture {
 /// costs, evidence, and paid approval must remain byte-for-byte unchanged.
 fn ledger_snapshot(connection: &rusqlite::Connection) -> Vec<String> {
     [
-        "SELECT json_group_array(json_array(id,job_id,ordinal,state,reserve_microusd,charged_microusd,created_at_ms,dispatched_at_ms,settled_at_ms,usage_json,model_version)) FROM (SELECT * FROM ai_attempts ORDER BY id)",
+        "SELECT json_group_array(json_array(id,job_id,ordinal,state,created_at_ms,dispatched_at_ms,settled_at_ms,usage_json,model_version)) FROM (SELECT * FROM ai_attempts ORDER BY id)",
         "SELECT json_group_array(json_array(job_id,ordinal,state,response_json,error_code)) FROM (SELECT * FROM ai_requests ORDER BY job_id,ordinal)",
         "SELECT json_group_array(json_array(id,digest,approved_at_ms,approval_json)) FROM (SELECT * FROM ai_jobs ORDER BY id)",
         "SELECT json_group_array(json_array(attempt_id,evidence_json,evidence_sha256)) FROM (SELECT * FROM ai_transcript_evidence ORDER BY attempt_id)",
@@ -253,7 +253,7 @@ fn restarting_a_partial_job_preserves_rows_ids_and_one_previous_version() {
     assert_eq!(
         before,
         ledger_snapshot(
-            &rusqlite::Connection::open(directory.path().join("charges.sqlite")).unwrap()
+            &rusqlite::Connection::open(directory.path().join("data-v1/ai-usage.sqlite")).unwrap()
         )
     );
 }
@@ -304,7 +304,7 @@ fn restoring_subtitles_detaches_a_running_publication_and_restart_does_not_repub
     assert_eq!(
         before,
         ledger_snapshot(
-            &rusqlite::Connection::open(directory.path().join("charges.sqlite")).unwrap()
+            &rusqlite::Connection::open(directory.path().join("data-v1/ai-usage.sqlite")).unwrap()
         )
     );
 }
@@ -317,6 +317,7 @@ fn coarse_text_preserves_the_actual_submitted_range_including_context() {
             start_ms: 0,
             end_ms: 7000,
             text: "All received words survive uncertain timing.".into(),
+            reading: None,
             timing_precision: "source_block".into(),
             word_anchors: vec![],
         }],
@@ -449,8 +450,8 @@ fn seed_old_timing_failure(fixture: &Fixture, attempt_state: &str, job_state: &s
     assert_eq!((range.request_start_ms, range.request_end_ms), (1000, 8000));
     let settled = attempt_state == "settled";
     fixture.charges().execute(
-        "INSERT INTO ai_attempts(id,job_id,ordinal,state,reserve_microusd,charged_microusd,created_at_ms,dispatched_at_ms,settled_at_ms,usage_json,model_version) VALUES(?,?,1,?,12345,?,1,2,?,?,?)",
-        rusqlite::params![attempt, fixture.quote.id, attempt_state, settled.then_some(440), settled.then_some(3),
+        "INSERT INTO ai_attempts(id,job_id,ordinal,state,created_at_ms,dispatched_at_ms,settled_at_ms,usage_json,model_version) VALUES(?,?,1,?,1,2,?,?,?)",
+        rusqlite::params![attempt, fixture.quote.id, attempt_state, settled.then_some(3),
             settled.then_some(r#"{"promptTokenCount":100,"candidatesTokenCount":20}"#), "historical-fixture-v1"],
     ).unwrap();
     fixture.charges().execute(
@@ -550,7 +551,7 @@ async fn legacy_auto_jobs_require_explicit_adoption_after_startup_without_rewrit
 }
 
 #[tokio::test]
-async fn opening_settled_old_timing_failure_recovers_text_locally_and_excludes_paid_retry() {
+async fn explicitly_reparsing_settled_timing_failure_recovers_text_and_excludes_paid_retry() {
     let fixture = legacy_fixture(true);
     seed_old_timing_failure(&fixture, "settled", "needs_review");
     let before = immutable_history_snapshot(&fixture);
@@ -568,6 +569,30 @@ async fn opening_settled_old_timing_failure_recovers_text_locally_and_excludes_p
     let review = get_transcript_review(fixture.state.clone(), fixture.quote.id.clone())
         .await
         .unwrap();
+    assert!(!review.can_apply);
+    let result = &review.results[1];
+    assert!(result.reparses.is_empty());
+    assert_eq!(before, immutable_history_snapshot(&fixture));
+    let compared = reparse_transcript_evidence(
+        fixture.state.clone(),
+        fixture.quote.id.clone(),
+        1,
+        result.evidence_sha256.clone().unwrap(),
+    )
+    .await
+    .unwrap();
+    let candidate = compared.results[1].reparses[0].id.clone();
+    assert!(!compared.results[1].reparses[0].selected);
+    assert_eq!(serde_json::to_value(fixture.rows()).unwrap(), original);
+    let review = select_transcript_reparse(
+        fixture.state.clone(),
+        fixture.quote.id.clone(),
+        1,
+        candidate,
+        compared.draft.digest,
+    )
+    .await
+    .unwrap();
     assert!(review.can_apply, "{:?}", review.blocked_reason);
     let block = review
         .draft
@@ -577,9 +602,16 @@ async fn opening_settled_old_timing_failure_recovers_text_locally_and_excludes_p
         .unwrap();
     assert_eq!(
         (block.start_ms, block.end_ms, block.text.as_str()),
-        (1000, 8000, "No. Goodbye.")
+        (1000, 8000, "No.")
     );
     assert!(block.word_anchors.is_empty());
+    assert!(
+        review
+            .draft
+            .segments
+            .iter()
+            .any(|cue| cue.text == "Goodbye." && cue.timing_precision == "cue")
+    );
     assert_eq!(
         serde_json::to_value(fixture.rows()).unwrap(),
         original,
@@ -687,8 +719,121 @@ async fn opening_unknown_or_running_history_keeps_evidence_readable_without_sele
                 .find(|row| row.id == attempt)
                 .unwrap();
             assert_eq!(held.state, "unknown");
-            assert_eq!(held.held_or_charged_microusd, Some(12345));
+            assert_eq!(held.state, "unknown");
         }
         assert_eq!(before, ledger_snapshot(&fixture.charges()));
     }
+}
+
+#[tokio::test]
+async fn valid_historical_results_are_compared_then_explicitly_refined_after_publication() {
+    for automatic in [false, true] {
+        let fixture = if automatic {
+            Fixture::new(true, false)
+        } else {
+            legacy_fixture(true)
+        };
+        seed_old_timing_failure(&fixture, "settled", "completed");
+        let historical = ParsedOutput::Transcript {
+            cues: vec![surtitle_ai::GeneratedCue {
+                start_ms: 1000,
+                end_ms: 8000,
+                text: "No. Goodbye.".into(),
+                timing_precision: "source_block".into(),
+                ..Default::default()
+            }],
+        };
+        fixture.charges().execute("UPDATE ai_requests SET response_json=?,state='completed',error_code=NULL WHERE job_id=? AND ordinal=1",
+            rusqlite::params![serde_json::to_string(&historical).unwrap(),fixture.quote.id]).unwrap();
+        if automatic {
+            super::automatic::apply_completed(&fixture.state, &fixture.quote.id).unwrap();
+        } else {
+            let review = review::view(&fixture.state, &fixture.quote.id).unwrap();
+            apply_review(&fixture.state, &fixture.quote.id, &review.draft.digest).unwrap();
+        }
+        let before = immutable_history_snapshot(&fixture);
+        let rows = serde_json::to_value(fixture.rows()).unwrap();
+        let review = get_transcript_review(fixture.state.clone(), fixture.quote.id.clone())
+            .await
+            .unwrap();
+        assert!(review.applied);
+        let detail =
+            get_transcript_result_detail(fixture.state.clone(), fixture.quote.id.clone(), 1)
+                .await
+                .unwrap();
+        assert_eq!(detail.original_rows.unwrap()[0].text, "No. Goodbye.");
+        assert_eq!(detail.timing_diagnostics.unwrap().valid_anchors, 1);
+        let compare = reparse_transcript_evidence(
+            fixture.state.clone(),
+            fixture.quote.id.clone(),
+            1,
+            detail.evidence_sha256.unwrap(),
+        )
+        .await
+        .unwrap();
+        let selected = select_transcript_reparse(
+            fixture.state.clone(),
+            fixture.quote.id.clone(),
+            1,
+            compare.results[1].reparses[0].id.clone(),
+            compare.draft.digest,
+        )
+        .await
+        .unwrap();
+        assert!(selected.applied && selected.can_apply);
+        assert_eq!(rows, serde_json::to_value(fixture.rows()).unwrap());
+        assert!(apply_review(&fixture.state, &fixture.quote.id, &review.draft.digest).is_err());
+        let applied =
+            apply_review(&fixture.state, &fixture.quote.id, &selected.draft.digest).unwrap();
+        assert!(applied.applied && !applied.can_apply);
+        assert!(
+            fixture
+                .rows()
+                .iter()
+                .any(|r| r.text == "Goodbye." && r.timing_precision == "cue")
+        );
+        assert!(!fixture.rows().iter().any(|r| r.text == "No. Goodbye."));
+        assert_eq!(before, immutable_history_snapshot(&fixture));
+    }
+}
+
+#[tokio::test]
+async fn restarting_between_recovery_selection_and_apply_keeps_the_previous_subtitles() {
+    let fixture = Fixture::new(true, false);
+    automatic::apply_progress(&fixture.state, &fixture.quote.id).unwrap();
+    seed_old_timing_failure(&fixture, "settled", "needs_review");
+    let before = serde_json::to_value(fixture.rows()).unwrap();
+    let review = review::view(&fixture.state, &fixture.quote.id).unwrap();
+    let hash = review.results[1].evidence_sha256.clone().unwrap();
+    let compared =
+        reparse_transcript_evidence(fixture.state.clone(), fixture.quote.id.clone(), 1, hash)
+            .await
+            .unwrap();
+    let selected = select_transcript_reparse(
+        fixture.state.clone(),
+        fixture.quote.id.clone(),
+        1,
+        compared.results[1].reparses[0].id.clone(),
+        compared.draft.digest,
+    )
+    .await
+    .unwrap();
+    let fixture = reopen(fixture);
+    assert_eq!(serde_json::to_value(fixture.rows()).unwrap(), before);
+    assert!(
+        !review::view(&fixture.state, &fixture.quote.id)
+            .unwrap()
+            .applied
+    );
+    assert!(
+        apply_review(&fixture.state, &fixture.quote.id, &selected.draft.digest)
+            .unwrap()
+            .applied
+    );
+    assert!(
+        fixture
+            .rows()
+            .iter()
+            .any(|r| r.text == "Goodbye." && r.timing_precision == "cue")
+    );
 }

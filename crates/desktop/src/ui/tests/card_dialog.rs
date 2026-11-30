@@ -245,7 +245,8 @@ fn card_dialog_keeps_unfinished_input_and_editor_owner_across_close_and_reopen(
             .key_for("card", "ui-card")
             .unwrap()
     });
-    let lock = rusqlite::Connection::open(harness.root.path().join("workspace.sqlite")).unwrap();
+    let lock =
+        rusqlite::Connection::open(harness.root.path().join("data-v1/workspace.sqlite")).unwrap();
     lock.execute_batch("BEGIN IMMEDIATE").unwrap();
     let raw = "   "; // Invalid canonical term, but meaningful unfinished input.
     cx.update_window(dialog, |_, window, app| {

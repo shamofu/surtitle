@@ -20,7 +20,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::{AppContext, Context, Entity, EventEmitter, Subscription, Window, prelude::*};
 use std::collections::{BTreeMap, HashMap};
-use surtitle_core::{AiModelPreference, AiPricePreference, AiProvider};
+use surtitle_core::{AiModelPreference, AiProvider};
 pub(super) type RawModels = HashMap<String, BTreeMap<String, String>>;
 #[derive(Clone)]
 pub(super) struct ModelValues {
@@ -44,7 +44,6 @@ pub(super) struct ModelForm {
     revision: u64,
     error: Option<String>,
     discovered: Vec<surtitle_ai::DiscoveredModel>,
-    price_details: Vec<String>,
 }
 impl EventEmitter<ModelValues> for ModelForm {}
 impl ModelForm {
@@ -115,7 +114,6 @@ impl ModelForm {
             revision: 0,
             error: None,
             discovered: vec![],
-            price_details: vec![],
         }
     }
     pub fn set_purpose(&mut self, purpose: &str, cx: &mut Context<Self>) {
@@ -124,7 +122,6 @@ impl ModelForm {
             self.inputs.clear();
             self.input_subscriptions.clear();
             self.discovered.clear();
-            self.price_details.clear();
             self.revision += 1;
             cx.notify();
         }
@@ -169,10 +166,7 @@ impl ModelForm {
     }
     pub fn selected(&self, cx: &gpui_kit::App) -> Result<AiModelPreference, String> {
         if self.busy {
-            return Err(
-                "モデルまたは料金の取得が完了するまでお待ちください。 / Wait for model or price lookup to finish."
-                    .into(),
-            );
+            return Err("モデルの一覧を取得しています。 / Loading available models.".into());
         }
         let configured = self
             .session
@@ -204,10 +198,15 @@ impl ModelForm {
         let base = base.unwrap_or(AiModelPreference {
             model_id: String::new(),
             transcription_mode: "transcribe".into(),
-            max_output_tokens: 16384,
+            recommended_output_tokens: true,
+            max_output_tokens: crate::application::models::recommended_tokens(
+                self.provider,
+                &self.purpose,
+                "",
+                "transcribe",
+            ),
             thinking_level: None,
             thinking_budget: None,
-            price: None,
         });
         parse_model(raw, &base, self.provider, &self.purpose)
     }
@@ -220,7 +219,22 @@ impl ModelForm {
             return;
         }
         let key = self.key();
-        self.raw.entry(key).or_default().insert(name.into(), value);
+        let raw = self.raw.entry(key).or_default();
+        if name == "modelId"
+            && self.provider == AiProvider::Vertex
+            && self.purpose == "transcription"
+        {
+            let id = value.trim();
+            if id.starts_with("gemini-") {
+                let mode = if id.contains("transcribe") {
+                    "transcribe"
+                } else {
+                    "subtitles"
+                };
+                raw.insert("transcriptionMode".into(), mode.into());
+            }
+        }
+        raw.insert(name.into(), value);
         self.revision += 1;
         self.error = None;
         self.emit(cx);
@@ -235,22 +249,20 @@ impl ModelForm {
         let base = self.base(cx).unwrap_or(AiModelPreference {
             model_id: String::new(),
             transcription_mode: "transcribe".into(),
-            max_output_tokens: 16384,
+            recommended_output_tokens: true,
+            max_output_tokens: crate::application::models::recommended_tokens(
+                self.provider,
+                &self.purpose,
+                "",
+                "transcribe",
+            ),
             thinking_level: None,
             thinking_budget: None,
-            price: None,
         });
         let key = self.key();
         let defaults = default_raw(&base, self.models.contains_key(&self.purpose));
         let raw = self.raw.entry(key.clone()).or_insert(defaults).clone();
-        for name in [
-            "modelId",
-            "maxOutputTokens",
-            "thinkingBudget",
-            "inputPrice",
-            "outputPrice",
-            "audioPrice",
-        ] {
+        for name in ["modelId", "maxOutputTokens", "thinkingBudget"] {
             let input = cx.new(|cx| {
                 InputState::new(window, cx)
                     .default_value(raw.get(name).cloned().unwrap_or_default())
@@ -314,75 +326,6 @@ impl ModelForm {
             },
         );
     }
-    fn lookup(&mut self, cx: &mut Context<Self>) {
-        if self.frozen() || self.provider != AiProvider::Vertex {
-            return;
-        }
-        let model = match self.selected(cx) {
-            Ok(model) => model,
-            Err(error) => {
-                self.error = Some(error);
-                return;
-            }
-        };
-        let guard = match self.store.operation() {
-            Ok(guard) => guard,
-            Err(error) => {
-                self.error = Some(error);
-                return;
-            }
-        };
-        let backend = self.session.read(cx).backend.clone();
-        let state = backend.state.clone();
-        let location = self
-            .session
-            .read(cx)
-            .snapshot
-            .as_ref()
-            .map(|s| s.settings.vertex_location.clone());
-        let revision = self.revision;
-        let purpose = self.purpose.clone();
-        let model_id = model.model_id.clone();
-        self.busy = true;
-        self.emit(cx);
-        run(
-            &backend,
-            cx,
-            async move {
-                let _guard = guard;
-                commands::models::lookup_vertex_price(&state, model_id, location).await
-            },
-            move |this, result, cx| {
-                this.busy = false;
-                if this.revision != revision {
-                    return;
-                }
-                match result {
-                    Ok(lookup) => {
-                        this.price_details = lookup
-                            .candidates
-                            .iter()
-                            .map(|price| {
-                                format!(
-                                    "{} · {} · {} · {} microUSD/million",
-                                    price.sku,
-                                    price.description,
-                                    price.direction,
-                                    price.microusd_per_million
-                                )
-                            })
-                            .collect();
-                        let mut model = model;
-                        model.price = lookup.price;
-                        this.models.insert(purpose, model);
-                        this.error=(!lookup.complete).then(||"公開単価の取得が不完全です。候補を確認するか手動で設定してください。 / Published price lookup is incomplete; review the candidates or set rates manually.".into());
-                        this.emit(cx);
-                    }
-                    Err(error) => this.error = Some(error),
-                }
-            },
-        );
-    }
 }
 
 struct SegmentedField<'a> {
@@ -440,12 +383,8 @@ fn default_raw(model: &AiModelPreference, enabled: bool) -> BTreeMap<String, Str
     [
         ("enabled".into(), enabled.to_string()),
         (
-            "manualPrice".into(),
-            model
-                .price
-                .as_ref()
-                .is_some_and(|p| p.source == "user")
-                .to_string(),
+            "recommendedOutputTokens".into(),
+            model.recommended_output_tokens.to_string(),
         ),
         ("modelId".into(), model.model_id.clone()),
         ("transcriptionMode".into(), model.transcription_mode.clone()),
@@ -464,31 +403,6 @@ fn default_raw(model: &AiModelPreference, enabled: bool) -> BTreeMap<String, Str
                 .map(|n| n.to_string())
                 .unwrap_or_default(),
         ),
-        (
-            "inputPrice".into(),
-            model
-                .price
-                .as_ref()
-                .map(|p| (p.input_microusd_per_million as f64 / 1_000_000.).to_string())
-                .unwrap_or_default(),
-        ),
-        (
-            "outputPrice".into(),
-            model
-                .price
-                .as_ref()
-                .map(|p| (p.output_microusd_per_million as f64 / 1_000_000.).to_string())
-                .unwrap_or_default(),
-        ),
-        (
-            "audioPrice".into(),
-            model
-                .price
-                .as_ref()
-                .and_then(|p| p.audio_microusd_per_minute)
-                .map(|n| (n as f64 / 1_000_000.).to_string())
-                .unwrap_or_default(),
-        ),
     ]
     .into()
 }
@@ -497,20 +411,6 @@ fn integer(raw: &str, min: u32, max: u32) -> Option<u32> {
         return None;
     }
     raw.parse::<u32>().ok().filter(|n| *n >= min && *n <= max)
-}
-fn rate(raw: &str) -> Option<u64> {
-    if raw.trim().is_empty()
-        || raw.ends_with('.')
-        || raw.starts_with('-')
-        || raw.contains(['e', 'E'])
-    {
-        return None;
-    }
-    let n = raw.parse::<f64>().ok()?;
-    if !n.is_finite() || n < 0. || n > 1_000_000_000. {
-        return None;
-    }
-    Some((n * 1_000_000.).round() as u64)
 }
 fn parse_model(
     raw: &BTreeMap<String, String>,
@@ -523,9 +423,23 @@ fn parse_model(
     if id.is_empty() {
         return Err("モデルIDを入力してください。 / Enter a model ID.".into());
     }
-    let tokens = integer(value("maxOutputTokens"), 1, 1_048_576).ok_or(
-        "出力上限トークンは1〜1,048,576の整数で入力してください。 / Output tokens must be a complete integer between 1 and 1,048,576.",
-    )?;
+    // Older raw overrides only stored an explicit number.
+    let recommended = value("recommendedOutputTokens") == "true";
+    let tokens = if provider == AiProvider::Openai && purpose == "transcription" {
+        // This endpoint accepts no output-token parameter.
+        base.max_output_tokens
+    } else if recommended {
+        crate::application::models::recommended_tokens(
+            provider,
+            purpose,
+            id,
+            value("transcriptionMode"),
+        )
+    } else {
+        integer(value("maxOutputTokens"), 1, 1_048_576).ok_or(
+            "出力上限トークンは1〜1,048,576の整数で入力してください。 / Output tokens must be a complete integer between 1 and 1,048,576.",
+        )?
+    };
     let level = value("thinkingLevel").trim().to_ascii_uppercase();
     if !["", "MINIMAL", "LOW", "MEDIUM", "HIGH", "XHIGH"].contains(&level.as_str()) {
         return Err(
@@ -575,57 +489,14 @@ fn parse_model(
             );
         }
     }
-    let mut model = AiModelPreference {
+    Ok(AiModelPreference {
         model_id: id.into(),
         transcription_mode: mode.into(),
+        recommended_output_tokens: recommended,
         max_output_tokens: tokens,
         thinking_level: (!level.is_empty()).then_some(level),
         thinking_budget: budget,
-        price: if id == base.model_id && mode == base.transcription_mode {
-            base.price.clone()
-        } else {
-            None
-        },
-    };
-    if value("manualPrice") == "true" {
-        let audio_only = provider == AiProvider::Openai && purpose == "transcription";
-        let input = if audio_only {
-            0
-        } else {
-            rate(value("inputPrice")).ok_or(
-                "入力単価（USD / 100万トークン）を0以上の数値で入力してください。 / Enter a complete nonnegative input price in USD per million tokens.",
-            )?
-        };
-        let output = if audio_only {
-            0
-        } else {
-            rate(value("outputPrice")).ok_or(
-                "出力単価（USD / 100万トークン）を0以上の数値で入力してください。 / Enter a complete nonnegative output price in USD per million tokens.",
-            )?
-        };
-        let audio = if value("audioPrice").is_empty() {
-            None
-        } else {
-            Some(rate(value("audioPrice")).ok_or(
-                "音声単価（USD / 分）を0以上の数値で入力してください。 / Enter a complete nonnegative audio price in USD per minute.",
-            )?)
-        };
-        if audio_only && audio.is_none() {
-            return Err(
-                "音声1分あたりの文字起こし単価（USD）を入力してください。 / Enter the transcription price in USD per audio minute."
-                    .into(),
-            );
-        }
-        model.price = Some(AiPricePreference {
-            id: format!("request-user-{}", uuid::Uuid::new_v4()),
-            source: "user".into(),
-            observed_at_ms: chrono::Utc::now().timestamp_millis(),
-            input_microusd_per_million: input,
-            output_microusd_per_million: output,
-            audio_microusd_per_minute: audio,
-        });
-    }
-    Ok(model)
+    })
 }
 impl Render for ModelForm {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -645,7 +516,6 @@ impl Render for ModelForm {
         let provider_label = super::provider_name(self.provider);
         let model_scope = format!("{provider_label} · {purpose}");
         let enabled = raw.get("enabled").is_some_and(|v| v == "true");
-        let manual = raw.get("manualPrice").is_some_and(|v| v == "true");
         let is_gemini_4 = self.provider == AiProvider::Vertex
             && raw
                 .get("modelId")
@@ -681,7 +551,7 @@ impl Render for ModelForm {
                         .disabled(frozen),
                 ),
             );
-            if self.purpose == "transcription" {
+            if self.provider == AiProvider::Vertex && self.purpose == "transcription" {
                 content = content.child(
                     self.render_segmented_field(
                         SegmentedField {
@@ -708,17 +578,51 @@ impl Render for ModelForm {
                     ),
                 );
             }
-            let max_tokens_label = localized(
-                cx,
-                "要求ごとの出力上限トークン / Maximum output tokens per request",
-            );
-            content = content.child(
-                column().child(max_tokens_label.clone()).child(
-                    Input::new(&self.inputs["maxOutputTokens"])
-                        .aria_label(format!("{model_scope} · {max_tokens_label}"))
-                        .disabled(frozen),
-                ),
-            );
+            if self.provider != AiProvider::Openai || self.purpose != "transcription" {
+                let recommended = raw
+                    .get("recommendedOutputTokens")
+                    .is_some_and(|v| v == "true");
+                let limit = crate::application::models::recommended_tokens(
+                    self.provider,
+                    &self.purpose,
+                    raw.get("modelId").map_or("", String::as_str),
+                    raw.get("transcriptionMode")
+                        .map_or("transcribe", String::as_str),
+                );
+                let label = localized(
+                    cx,
+                    "要求ごとの出力上限トークン / Maximum output tokens per request",
+                );
+                content = content.child(self.render_segmented_field(
+                    SegmentedField {
+                        id: "request-output-policy",
+                        field: "recommendedOutputTokens",
+                        scope: &model_scope,
+                        label: label.clone(),
+                        current: if recommended { "true" } else { "false" },
+                        choices: vec![
+                            (
+                                "true",
+                                locale_format!(
+                                    cx,
+                                    "モデル推奨 ({})",
+                                    "Model recommendation ({})",
+                                    limit
+                                ),
+                            ),
+                            ("false", localized(cx, "数値指定 / Custom limit")),
+                        ],
+                    },
+                    cx,
+                ));
+                if !recommended {
+                    content = content.child(
+                        Input::new(&self.inputs["maxOutputTokens"])
+                            .aria_label(format!("{model_scope} · {label}"))
+                            .disabled(frozen),
+                    );
+                }
+            }
             if self.provider != AiProvider::Openai {
                 let mut level_choices: Vec<(&'static str, String)> =
                     vec![("", localized(cx, "既定 / Default"))];
@@ -761,19 +665,12 @@ impl Render for ModelForm {
                 }
             }
             content = content.child(
-                row()
-                    .child(
-                        Button::new("discover-request-models")
-                            .label(localized(cx, "利用可能なモデルを取得 / Discover models"))
-                            .disabled(frozen)
-                            .on_click(cx.listener(|this, _, _, cx| this.discover(cx))),
-                    )
-                    .child(
-                        Button::new("request-price-lookup")
-                            .label(localized(cx, "公開単価を確認 / Look up published prices"))
-                            .disabled(frozen || self.provider != AiProvider::Vertex)
-                            .on_click(cx.listener(|this, _, _, cx| this.lookup(cx))),
-                    ),
+                row().child(
+                    Button::new("discover-request-models")
+                        .label(localized(cx, "利用可能なモデルを取得 / Discover models"))
+                        .disabled(frozen)
+                        .on_click(cx.listener(|this, _, _, cx| this.discover(cx))),
+                ),
             );
             if !self.discovered.is_empty() {
                 content = content.child(
@@ -797,70 +694,6 @@ impl Render for ModelForm {
                     ),
                 );
             }
-            content = content.child(
-                Switch::new("request-manual-price")
-                    .self_start()
-                    .label(localized(
-                        cx,
-                        "この要求の単価を手動設定 / Set rates manually for this request",
-                    ))
-                    .checked(manual)
-                    .disabled(frozen)
-                    .on_change(cx.listener(|this, checked: &bool, _, cx| {
-                        this.changed("manualPrice", checked.to_string(), cx);
-                    })),
-            );
-            if manual {
-                for (name, label) in [
-                    (
-                        "inputPrice",
-                        localized(
-                            cx,
-                            "入力 USD / 100万トークン / Input USD per million tokens",
-                        ),
-                    ),
-                    (
-                        "outputPrice",
-                        localized(
-                            cx,
-                            "出力 USD / 100万トークン / Output USD per million tokens",
-                        ),
-                    ),
-                    (
-                        "audioPrice",
-                        localized(cx, "音声 USD / 分（音声課金用） / Audio USD per minute"),
-                    ),
-                ] {
-                    let audio_only =
-                        self.provider == AiProvider::Openai && self.purpose == "transcription";
-                    if (audio_only && name != "audioPrice") || (!audio_only && name == "audioPrice")
-                    {
-                        continue;
-                    }
-                    content = content.child(
-                        column().child(label.clone()).child(
-                            Input::new(&self.inputs[name])
-                                .aria_label(format!("{model_scope} · {label}"))
-                                .disabled(frozen),
-                        ),
-                    );
-                }
-            }
-            if self.provider == AiProvider::Openai {
-                content = content.child(
-                    Alert::info(
-                        "model-form-openai-price-note",
-                        localized(
-                            cx,
-                            "OpenAIのモデルAPIは単価を返しません。公表料金を確認し、必要に応じて手動で設定してください。 / Model discovery does not provide OpenAI prices; review published rates and enter them manually.",
-                        ),
-                    )
-                    .small(),
-                );
-            }
-            for detail in &self.price_details {
-                content = content.child(detail.clone());
-            }
             if let Err(error) = self.selected(cx) {
                 content = content.child(
                     Alert::error("model-form-validation-error", localized(cx, error)).small(),
@@ -880,61 +713,65 @@ mod tests {
         AiModelPreference {
             model_id: "configured".into(),
             transcription_mode: "transcribe".into(),
+            recommended_output_tokens: false,
             max_output_tokens: 4096,
             thinking_level: None,
             thinking_budget: None,
-            price: Some(AiPricePreference {
-                id: "known".into(),
-                source: "google".into(),
-                observed_at_ms: 0,
-                input_microusd_per_million: 1,
-                output_microusd_per_million: 2,
-                audio_microusd_per_minute: None,
-            }),
         }
     }
     #[test]
-    fn unfinished_integer_or_price_controls_never_reuse_an_older_executable_value() {
+    fn legacy_numbers_are_explicit_and_recommendations_follow_the_current_model_and_endpoint() {
+        let b = base();
+        let mut raw = default_raw(&b, true);
+        raw.remove("recommendedOutputTokens");
+        raw.insert("modelId".into(), "gemini-3.5-transcribe".into());
+        assert_eq!(
+            parse_model(&raw, &b, AiProvider::Vertex, "transcription")
+                .unwrap()
+                .max_output_tokens,
+            4096
+        );
+        raw.insert("recommendedOutputTokens".into(), "true".into());
+        assert_eq!(
+            parse_model(&raw, &b, AiProvider::Vertex, "transcription")
+                .unwrap()
+                .max_output_tokens,
+            32_768
+        );
+        raw.insert("modelId".into(), "gemini-4-argon".into());
+        assert_eq!(
+            parse_model(&raw, &b, AiProvider::Vertex, "transcription")
+                .unwrap()
+                .max_output_tokens,
+            32_768
+        );
+        raw.insert("transcriptionMode".into(), "subtitles".into());
+        assert_eq!(
+            parse_model(&raw, &b, AiProvider::Vertex, "transcription")
+                .unwrap()
+                .max_output_tokens,
+            65_536
+        );
+        raw.insert("modelId".into(), "unlisted-model".into());
+        assert_eq!(
+            parse_model(&raw, &b, AiProvider::Vertex, "translation")
+                .unwrap()
+                .max_output_tokens,
+            16_384
+        );
+    }
+
+    #[test]
+    fn unfinished_integer_never_reuses_an_older_executable_value() {
         let b = base();
         let mut raw = default_raw(&b, true);
         raw.insert("maxOutputTokens".into(), "4096.".into());
         assert!(parse_model(&raw, &b, AiProvider::Vertex, "translation").is_err());
-        raw.insert("maxOutputTokens".into(), "8192".into());
-        raw.insert("manualPrice".into(), "true".into());
-        raw.insert("inputPrice".into(), "1.".into());
-        raw.insert("outputPrice".into(), "2".into());
-        assert!(parse_model(&raw, &b, AiProvider::Vertex, "translation").is_err());
-        assert_eq!(raw["inputPrice"], "1.");
     }
     #[test]
-    fn changing_a_model_drops_its_preceding_price_and_manual_rates_are_explicit() {
+    fn thinking_controls_remain_typed() {
         let b = base();
         let mut raw = default_raw(&b, true);
-        raw.insert("modelId".into(), "new-model".into());
-        let selected = parse_model(&raw, &b, AiProvider::Vertex, "translation").unwrap();
-        assert!(selected.price.is_none());
-        raw.insert("manualPrice".into(), "true".into());
-        raw.insert("inputPrice".into(), "0.25".into());
-        raw.insert("outputPrice".into(), "1.5".into());
-        let price = parse_model(&raw, &b, AiProvider::Vertex, "translation")
-            .unwrap()
-            .price
-            .unwrap();
-        assert_eq!(price.input_microusd_per_million, 250000);
-        assert_eq!(price.output_microusd_per_million, 1500000);
-        assert_eq!(price.source, "user");
-    }
-    #[test]
-    fn audio_pricing_and_thinking_controls_remain_typed() {
-        let b = base();
-        let mut raw = default_raw(&b, true);
-        raw.insert("manualPrice".into(), "true".into());
-        raw.insert("audioPrice".into(), "0.006".into());
-        let price = parse_model(&raw, &b, AiProvider::Openai, "transcription")
-            .unwrap()
-            .price
-            .unwrap();
-        assert_eq!(price.audio_microusd_per_minute, Some(6000));
         raw.insert("thinkingLevel".into(), "high".into());
         raw.insert("thinkingBudget".into(), "1024".into());
         assert!(parse_model(&raw, &b, AiProvider::Openai, "transcription").is_err());
@@ -947,15 +784,13 @@ mod tests {
         assert!(parse_model(&raw, &b, AiProvider::Vertex, "explanation").is_err());
     }
     #[test]
-    fn turning_off_a_restored_override_uses_the_current_global_model_and_price() {
+    fn turning_off_a_restored_override_uses_the_current_global_model() {
         let configured = base();
         let mut custom = base();
         custom.model_id = "restored-custom".into();
-        custom.price.as_mut().unwrap().input_microusd_per_million = 99;
         let chosen =
             selection_base(Some(false), Some(custom.clone()), Some(configured.clone())).unwrap();
         assert_eq!(chosen.model_id, "configured");
-        assert_eq!(chosen.price.unwrap().input_microusd_per_million, 1);
         assert_eq!(
             selection_base(Some(true), Some(custom.clone()), Some(configured.clone()))
                 .unwrap()

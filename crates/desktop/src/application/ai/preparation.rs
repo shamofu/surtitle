@@ -265,7 +265,7 @@ async fn prepare_transcription_receipt_with_operation(
             provider: transcription_provider,
             audio_stream_index: Some(audio_stream_index),
         };
-        let root = state.root.join("prepared");
+        let root = state.root.join("data-v1/prepared");
         let local_cancel = cancel.local.clone();
         let worker_progress = reporter.clone();
         let mut receipt = state
@@ -297,7 +297,10 @@ async fn prepare_transcription_receipt_with_operation(
                             "prepared" => worker_progress.progress("saving", None, None, None),
                             _ => worker_progress.progress(&progress.phase, None, None, None),
                         }
-                        app.emit(crate::runtime::DesktopEvent::PreparationProgress(progress));
+                        app.emit(crate::runtime::DesktopEvent::PreparationProgress {
+                            operation_id: worker_progress.id().to_owned(),
+                            progress,
+                        });
                     },
                 )
             })

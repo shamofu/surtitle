@@ -218,6 +218,7 @@ pub fn validate(a: &LearningArchive) -> Result<()> {
             );
         }
         if let Some(first) = c.source_cues.first() {
+            let source_start_ms = c.source_cues.iter().map(|s| s.start_ms).min().unwrap();
             let source_end_ms = c.source_cues.iter().map(|s| s.end_ms).max().unwrap();
             let block_subset = c.source_cues.len() == 1
                 && first.timing_precision == "source_block"
@@ -228,7 +229,7 @@ pub fn validate(a: &LearningArchive) -> Result<()> {
             ensure!(
                 first.id == c.segment_id
                     && (block_subset
-                        || (first.start_ms == c.start_ms
+                        || ((source_start_ms == c.start_ms || first.start_ms == c.start_ms)
                             && source_end_ms == c.end_ms
                             && c.start_ms < c.end_ms
                             && c.end_ms - c.start_ms <= 180_000)),

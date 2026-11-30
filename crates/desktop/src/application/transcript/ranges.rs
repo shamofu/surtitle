@@ -94,12 +94,7 @@ pub(super) fn manual_editing_allowed(state: &AppState, binding: &TranscriptJob) 
         "Pause the AI job before saving local range edits, then refresh"
     );
     ensure!(
-        !state
-            .ai
-            .summary_for(quote.execution.provider)?
-            .unknown_attempts
-            .iter()
-            .any(|attempt| attempt.job_id == binding.job_id && attempt.state == "reserved"),
+        !state.ai.has_in_flight_attempt(&binding.job_id)?,
         "Wait for the in-flight request to finish after pausing, then refresh"
     );
     Ok(())

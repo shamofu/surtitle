@@ -203,6 +203,36 @@ fn source_block_snapshot_keeps_original_bounds_and_checks_selected_range() {
 }
 
 #[test]
+fn adjacent_timed_and_untimed_passages_keep_reading_order_on_a_portable_card() {
+    let (_directory, mut db, request) = fixture();
+    let mut timed = cue("a", 1400, 1900);
+    let mut untimed = cue("c", 1000, 3000);
+    timed.reading = Some(TranscriptReading {
+        submission_start_ms: 1000,
+        submission_end_ms: 3000,
+        ordinal: 0,
+        listen_range_ms: None,
+    });
+    untimed.reading = Some(TranscriptReading {
+        ordinal: 1,
+        ..timed.reading.unwrap()
+    });
+    untimed.timing_precision = "source_block".into();
+    db.set_segments("media", &[untimed, timed]).unwrap();
+    let source = db.card_source_snapshot(&request).unwrap();
+    let card = save(&db, &request, &source, None).unwrap();
+    assert_eq!((card.start_ms, card.end_ms), (1000, 3000));
+    assert_eq!(
+        card.source_cues
+            .iter()
+            .map(|c| c.id.as_str())
+            .collect::<Vec<_>>(),
+        ["a", "c"]
+    );
+    crate::transfer::validate(&db.archive().unwrap()).unwrap();
+}
+
+#[test]
 fn checked_save_retains_media_identity_policy_and_current_metadata() {
     for track_change in [false, true] {
         let (directory, db, request) = fixture();

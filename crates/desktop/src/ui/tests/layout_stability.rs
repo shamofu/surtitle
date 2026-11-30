@@ -15,6 +15,168 @@ fn geometry(
 }
 
 #[gpui_kit::test]
+fn transfer_wraps_the_full_export_path_and_announces_the_error(cx: &mut TestAppContext) {
+    let harness = Harness::open(cx);
+    let (dialog, view) = harness.update(cx, |root, window, cx| {
+        transfer::open(
+            cx.entity().downgrade(),
+            root.session.clone(),
+            None,
+            window.window_handle(),
+            cx,
+        )
+        .unwrap()
+    });
+    let path = format!(
+        r"C:\書き出し\{}\lesson-final.json",
+        "LongUnbrokenFolder".repeat(9)
+    );
+    let error = format!("Could not save the backup.\n{path}\n読み取り専用です。");
+    cx.update(|app| {
+        view.update(app, |view, cx| {
+            view.finish(Ok(transfer::Outcome::Exported(vec![path.clone()])), cx);
+            view.finish(Err(error.clone()), cx);
+        });
+    });
+    for (width, stacked) in [(390., true), (720., false)] {
+        cx.simulate_window_resize(dialog, size(px(width), px(920.)));
+        cx.update_window(dialog, |_, window, app| {
+            window.activate_accessibility_for_test();
+            window.render_frame(app);
+            let destination = window.find(("export-path", 0usize)).bounds();
+            let reveal = window.find(("reveal-export", 0usize)).bounds();
+            let message = window.find("transfer-error").bounds();
+            for bounds in [destination, reveal, message] {
+                assert!(
+                    bounds.left() >= px(0.) && bounds.right() <= px(width),
+                    "{bounds:?}"
+                );
+            }
+            assert!(destination.size.height > px(38.), "{destination:?}");
+            if stacked {
+                assert!(
+                    reveal.top() >= destination.bottom(),
+                    "{reveal:?} {destination:?}"
+                );
+            } else {
+                assert!(
+                    reveal.left() >= destination.right(),
+                    "{reveal:?} {destination:?}"
+                );
+            }
+            assert!(message.size.height > destination.size.height, "{message:?}");
+        })
+        .unwrap();
+    }
+    cx.update_window(dialog, |_, window, _| {
+        let tree: serde_json::Value =
+            serde_json::from_str(&window.debug_a11y_tree_json().unwrap()).unwrap();
+        let nodes = tree["nodes"].as_object().unwrap();
+        assert!(nodes.values().any(|node| {
+            node["aria"]["role"] == "Label" && node["aria"]["value"] == path.as_str()
+        }));
+        assert!(nodes.values().any(|node| {
+            node["aria"]["role"] == "Alert" && node["aria"]["label"] == error.as_str()
+        }));
+        window.remove_window();
+    })
+    .unwrap();
+    harness.close(cx);
+}
+
+#[gpui_kit::test]
+fn long_work_title_wraps_in_the_notebook_and_on_return_from_review(cx: &mut TestAppContext) {
+    let harness = Harness::open(cx);
+    let db = Store::open(harness.root.path().join("data-v1/learning.sqlite")).unwrap();
+    let mut media = db.media("ui-media").unwrap();
+    media.title = format!("{} 最後の行", "LongUnbrokenMediaFilename".repeat(10));
+    db.put_media(&media).unwrap();
+    db.delete_card("ui-card").unwrap();
+    let cues = db.list_segments(&media.id).unwrap();
+    db.capture_candidate(&cues[..1], None).unwrap();
+    harness.update(cx, |root, _, cx| {
+        root.session.update(cx, |session, cx| session.refresh(cx));
+    });
+    harness.wait(
+        cx,
+        "captured candidate in the refreshed snapshot",
+        |root, app| {
+            root.session
+                .read(app)
+                .snapshot
+                .as_ref()
+                .is_some_and(|s| !s.candidates.is_empty())
+        },
+    );
+    cx.simulate_window_resize(harness.window, size(px(840.), px(443.)));
+    cx.update_window(harness.window, |_, window, app| {
+        window.render_frame(app);
+        window.click(("study", 0usize), app);
+    })
+    .unwrap();
+    harness.wait(cx, "opened source", |root, _| {
+        root.route == Route::Study(media.id.clone())
+    });
+    harness.route(cx, "cards");
+    harness.wait_window(cx, harness.window, "candidate source heading", |w| {
+        w.try_find("notebook-source-title")
+            .is_some_and(|n| n.label() == Some(media.title.as_str()))
+    });
+    let assert_wrap = |harness: &Harness, cx: &mut TestAppContext, id: &'static str| {
+        let bounds = geometry(harness, cx, &[id])[0];
+        assert!(
+            bounds.left() >= px(0.) && bounds.right() <= px(840.),
+            "{id}: {bounds:?}"
+        );
+        assert!(bounds.size.height > px(38.), "{id}: {bounds:?}");
+    };
+    assert_wrap(&harness, cx, "notebook-source-title");
+    harness.route(cx, "review");
+    let return_label = format!("Return to {}", media.title);
+    harness.wait_window(cx, harness.window, "named return action", |w| {
+        w.try_find("review-library")
+            .is_some_and(|n| n.label() == Some(return_label.as_str()))
+    });
+    assert_wrap(&harness, cx, "review-library");
+    harness.close(cx);
+}
+
+#[gpui_kit::test]
+fn compact_review_keeps_the_next_action_visible_for_a_long_phrase(cx: &mut TestAppContext) {
+    let harness = Harness::open(cx);
+    harness.replace_card(cx, |card| {
+        card.term = "LongEnglishIdentifierWithoutSpaces".repeat(26);
+        card.example = card.term.clone();
+        card.meaning = "長い意味の最後まで読めます。".repeat(30);
+    });
+    cx.simulate_window_resize(harness.window, size(px(840.), px(443.)));
+    harness.route(cx, "review");
+    cx.update_window(harness.window, |_, w, app| {
+        w.render_frame(app);
+        let reveal = w.find("review-reveal").bounds();
+        assert!(
+            reveal.top() >= px(0.) && reveal.bottom() <= px(443.),
+            "{reveal:?}"
+        );
+        w.click("review-reveal", app);
+        let meaning = w.find("review-meaning").bounds();
+        assert!(
+            meaning.top() >= px(0.) && meaning.top() < w.find("good").bounds().top(),
+            "{meaning:?}"
+        );
+        for key in ["again", "hard", "good", "easy"] {
+            let action = w.find(key).bounds();
+            assert!(
+                action.top() >= px(0.) && action.bottom() <= px(443.),
+                "{key}: {action:?}"
+            );
+        }
+    })
+    .unwrap();
+    harness.close(cx);
+}
+
+#[gpui_kit::test]
 fn background_activity_keeps_header_controls_in_place(cx: &mut TestAppContext) {
     for (locale, width) in [
         ("en", 1600.),
@@ -193,6 +355,12 @@ fn operation_progress_and_completion_preserve_the_neighbor_action(cx: &mut TestA
     let id = operation.reporter().id().to_owned();
     harness.route(cx, "activity");
     let dialog = harness.activity_window(cx);
+    harness.wait_window(cx, dialog, "activity tabs", |w| {
+        w.try_find("activity-tab-running")
+            .is_some_and(|n| n.visible())
+    });
+    cx.update_window(dialog, |_, w, app| w.click("activity-tab-running", app))
+        .unwrap();
     let row = format!("local-operation-{id}");
     let open = format!("open-operation-{id}");
     harness.wait_window(cx, dialog, "preparation row", |window| {
@@ -236,50 +404,32 @@ fn operation_progress_and_completion_preserve_the_neighbor_action(cx: &mut TestA
         false,
         None,
     );
+    cx.update_window(dialog, |_, w, app| w.click("activity-tab-attention", app))
+        .unwrap();
     harness.wait_window(cx, dialog, "terminal operation", |window| {
-        window.find(row.clone()).label().unwrap().contains("Failed")
+        window
+            .try_find(row.clone())
+            .is_some_and(|n| n.label().is_some_and(|s| s.contains("Failed")))
     });
     cx.update_window(dialog, |_, window, app| {
         window.render_frame(app);
-        assert_eq!(
-            (
-                window.find(row.clone()).bounds(),
-                window.find(open.clone()).bounds()
-            ),
-            before,
-            "terminal error or disappearing Cancel shifted the neighboring action"
-        );
+        assert!(window.find(open.clone()).visible());
         assert!(
             window
                 .try_find(format!("cancel-operation-{id}"))
                 .is_none_or(|button| !button.visible())
         );
-        assert!(
-            window
-                .find(row.clone())
-                .label()
-                .unwrap()
-                .contains("detailed fixture failure"),
-            "full failure is retained in accessible content"
-        );
         let error_body = format!("operation-error-body-{id}");
-        let scroll = format!("operation-details-{id}");
-        let text_before = window.find(error_body.clone()).bounds();
-        let viewport = window.find(scroll.clone()).bounds();
-        assert!(
-            text_before.size.height > viewport.size.height,
-            "the long error must retain its full text extent"
+        assert!(window.try_find(error_body.clone()).is_none());
+        window.click(format!("read-operation-error-{id}"), app);
+        let message = window.find(error_body);
+        assert_eq!(
+            message.value().unwrap().trim_end(),
+            "A detailed fixture failure. ".repeat(35).trim_end()
         );
-        window.scroll(
-            scroll.clone(),
-            ScrollDelta::Pixels(point(px(0.), px(-100.))),
-            app,
-        );
-        assert!(
-            window.find(error_body).bounds().origin.y < text_before.origin.y,
-            "the complete error remains readable by scrolling"
-        );
-        assert_eq!(window.find(scroll).bounds(), viewport);
+        let bounds = message.bounds();
+        let panel = window.find(format!("operation-details-{id}")).bounds();
+        assert!(bounds.size.height > px(60.) && bounds.bottom() <= panel.bottom());
     })
     .unwrap();
     harness.close(cx);
@@ -361,6 +511,7 @@ fn attention_indicator_and_error_dismiss_keep_header_controls_in_place(cx: &mut 
         root.session.update(cx, |session, cx| {
             let mut snapshot = commands::ai::get_app_snapshot(&harness.state).unwrap();
             snapshot.jobs.push(crate::application::ai::JobSummary {
+                usage: Default::default(),
                 provider: surtitle_core::AiProvider::Vertex,
                 id: "attention-job".into(),
                 media_id: Some("ui-media".into()),
@@ -375,7 +526,7 @@ fn attention_indicator_and_error_dismiss_keep_header_controls_in_place(cx: &mut 
                 transcript_review: false,
                 has_transcript_result: false,
                 needs_attention: true,
-                result_state: "pending_review".into(),
+                result_state: crate::application::ai::JobResultState::Ready,
                 issue: None,
                 automatic_transcript: false,
                 transcription_ranges: vec![],

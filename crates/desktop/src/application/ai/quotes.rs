@@ -43,7 +43,6 @@ pub(super) fn quote_for_ui_with_policy(
         }
     };
     let summary = state.ai.summary_for(provider)?;
-    let limits = summary.limits;
     let now = chrono::Utc::now().timestamp_millis();
     let retry_not_before = state.ai.retry_not_before(&quote.id)?;
     let retry_policy = if include_retry {
@@ -54,8 +53,6 @@ pub(super) fn quote_for_ui_with_policy(
     let multiplier = retry_policy
         .as_ref()
         .map_or(1, |policy| u64::from(policy.max_retries) + 1);
-    let base_additional = quote.additional_reservation_microusd;
-    let additional = base_additional;
     let remaining: Vec<_> = quote
         .requests
         .iter()
@@ -71,8 +68,8 @@ pub(super) fn quote_for_ui_with_policy(
         ))
     } else if selection_changed {
         Some(tr(
-            "AI設定が変更されました。新しい見積もりを確認してください。",
-            "AI settings changed. Review a new estimate.",
+            "AI設定が変更されました。送信内容をもう一度確認してください。",
+            "AI settings changed. Prepare and review the request again.",
         ))
     } else if !credential_configured {
         Some(tr(
@@ -81,8 +78,8 @@ pub(super) fn quote_for_ui_with_policy(
         ))
     } else if now > quote.quote_expires_at_ms {
         Some(tr(
-            "見積もりが期限切れです。新しい見積もりを確認してください。",
-            "This quote expired. Review a new quote.",
+            "承認の有効期限を過ぎました。送信内容をもう一度確認してください。",
+            "The approval window expired. Prepare and review the request again.",
         ))
     } else if remaining.is_empty() {
         Some(tr(
@@ -103,42 +100,21 @@ pub(super) fn quote_for_ui_with_policy(
             "結果不明の要求を先に確認してください。",
             "Acknowledge requests with unknown outcomes first.",
         ))
-    } else if let Some(at) = retry_not_before.filter(|at| *at > now) {
-        Some(tr(
-            &format!(
-                "混雑・利用制限（HTTP 429）のため、{} 以降に残りの処理を承認してください。",
-                utc_time(at)
-            ),
-            &format!(
-                "HTTP 429 requires waiting. Approve the remaining work after {}.",
-                utc_time(at)
-            ),
-        ))
-    } else if additional.is_some_and(|cost| {
-        (limits.per_job_microusd > 0
-            && quote
-                .already_charged_or_held_microusd
-                .checked_add(cost)
-                .is_none_or(|n| n > limits.per_job_microusd))
-            || (limits.daily_microusd > 0
-                && summary
-                    .daily_charged_or_held_microusd
-                    .checked_add(cost)
-                    .is_none_or(|n| n > limits.daily_microusd))
-            || (limits.monthly_microusd > 0
-                && summary
-                    .monthly_charged_or_held_microusd
-                    .checked_add(cost)
-                    .is_none_or(|n| n > limits.monthly_microusd))
-    }) {
-        Some(tr(
-            "既発生・保留額と今回の予約額が予算を超えます。",
-            "Previous costs, held amounts, and this reservation exceed the budget.",
-        ))
     } else {
-        None
+        retry_not_before.filter(|at| *at > now).map(|at| {
+            tr(
+                &format!(
+                    "混雑・利用制限（HTTP 429）のため、{} 以降に残りの処理を承認してください。",
+                    utc_time(at)
+                ),
+                &format!(
+                    "HTTP 429 requires waiting. Approve the remaining work after {}.",
+                    utc_time(at)
+                ),
+            )
+        })
     };
-    let mut warnings = if context.kind == "transcribe" {
+    let warnings = if context.kind == "transcribe" {
         Vec::new()
     } else {
         vec![tr(
@@ -146,12 +122,6 @@ pub(super) fn quote_for_ui_with_policy(
             "Model quality is not guaranteed. Review generated content before using it.",
         )]
     };
-    if additional.is_none() && context.kind != "transcribe" {
-        warnings.push(tr("料金不明です。要求数・音声時間・出力設定で範囲を制限しますが、ドル上限は保証できません。", "Pricing is unknown. Request count, audio duration, and output settings bound this scope; a dollar limit cannot be guaranteed."));
-    }
-    if !summary.monetary_totals_complete {
-        warnings.push(tr("費用未算定の要求があります。表示額は算定済み分と金額付き保留の合計です。", "Some requests have uncalculated costs. Displayed amounts cover calculated costs and monetary holds only."));
-    }
     let prepared = state.ai.prepared_job(&quote.id)?;
     let focus_term = prepared.requests.iter().find_map(|task| {
         if let RequestTask::Explanation { term, .. } = task {
@@ -160,18 +130,58 @@ pub(super) fn quote_for_ui_with_policy(
             None
         }
     });
-    let target_cue_count = prepared
-        .requests
-        .iter()
-        .map(|task| match task {
-            RequestTask::Vocabulary { cues, .. }
-            | RequestTask::Explanation { cues, .. }
-            | RequestTask::Translation { cues, .. } => cues.len(),
-            _ => 0,
-        })
-        .sum();
+    let target_cues = |ordinal: u32| match &prepared.requests[ordinal as usize] {
+        RequestTask::Vocabulary { cues, .. }
+        | RequestTask::Explanation { cues, .. }
+        | RequestTask::Translation { cues, .. } => cues.len(),
+        _ => 0,
+    };
+    let target_cue_count = remaining.iter().map(|r| target_cues(r.ordinal)).sum();
+    let approved = state.ai.approved_request_scope(&quote.id)?;
+    let approval_recorded = approved.is_some();
+    let original_only = || {
+        // Jobs preceding per-approval scopes retain their frozen plan and responses.
+        // Original totals are available even when the reviewed retry scope is unknown.
+        (quote.completed_requests > 0 || quote.usage.started_sends > 0)
+            .then(|| (quote.requests.iter().map(|r| r.ordinal).collect(), 0))
+    };
+    let approved_scope = approved
+        .or_else(original_only)
+        .map(|(ordinals, max_retries)| {
+            let accepted = quote
+                .requests
+                .iter()
+                .filter(|r| ordinals.binary_search(&r.ordinal).is_ok())
+                .collect::<Vec<_>>();
+            ApprovedQuoteScope {
+                approval_recorded,
+                plan_target_cue_count: prepared
+                    .requests
+                    .iter()
+                    .enumerate()
+                    .map(|(ordinal, _)| target_cues(ordinal as u32))
+                    .sum(),
+                plan_request_count: prepared.requests.len(),
+                target_cue_count: accepted.iter().map(|r| target_cues(r.ordinal)).sum(),
+                request_count: accepted.len(),
+                send_duration_ms: accepted.iter().map(|r| r.audio_duration_ms).sum(),
+                total_output_tokens: accepted
+                    .iter()
+                    .map(|r| u64::from(r.max_output_tokens))
+                    .sum(),
+                max_retries,
+            }
+        });
+    let translation_target = prepared.requests.iter().find_map(|request| match request {
+        RequestTask::Translation {
+            target_language, ..
+        } => Some(target_language.clone()),
+        _ => None,
+    });
     let apply_policy = prepared.apply_policy;
     Ok(AiQuote {
+        approved_scope,
+        translation_target,
         ai_configuration_generation,
         provider,
         id: quote.id,
@@ -182,9 +192,6 @@ pub(super) fn quote_for_ui_with_policy(
         end_ms: context.end_ms,
         model: quote.execution.model_id,
         location: quote.execution.location,
-        estimated_usd: base_additional.map(|cost| cost as f64 / 1_000_000.),
-        maximum_usd: additional.map(|cost| cost as f64 / 1_000_000.),
-        input_tokens: remaining.iter().map(|r| r.input_tokens_reserved).sum(),
         max_output_tokens: quote.execution.max_output_tokens,
         total_output_tokens: remaining
             .iter()
@@ -201,8 +208,6 @@ pub(super) fn quote_for_ui_with_policy(
             .sum::<u64>()
             * multiplier,
         retry_policy,
-        pricing_source: quote.execution.price.map(|price| price.source),
-        unpriced: additional.is_none(),
         expires_at: utc_time(quote.quote_expires_at_ms),
         warnings,
         can_approve: reason.is_none(),
@@ -237,10 +242,14 @@ pub async fn create_quote(
             surtitle_core::is_usable_subtitle_status(&s.status) && !s.text.trim().is_empty()
         };
         let all_usable: Vec<SourceCue> = all.iter().filter(|s| is_usable(s)).map(to_source).collect();
+        let selected_ids = request.source_cue_ids.iter().collect::<std::collections::HashSet<_>>();
         let in_range: Vec<_> = all
             .iter()
-            .filter(|s| s.start_ms < request.end_ms && s.end_ms > request.start_ms)
+            .filter(|s| s.start_ms < request.end_ms && s.end_ms > request.start_ms
+                && (selected_ids.is_empty() || selected_ids.contains(&s.id)))
             .collect();
+        ensure!(selected_ids.is_empty() || in_range.len() == selected_ids.len(),
+            "選択した字幕が変更されました。 / The selected subtitles have changed.");
         let cues: Vec<SourceCue> = in_range
             .iter()
             .copied()
@@ -318,7 +327,7 @@ pub async fn create_quote(
         let context=QuoteContext{media_id:media.id.clone(),kind:request.kind.clone(),start_ms:request.start_ms,end_ms:request.end_ms};
         {state.preferences.update(|p| {p.quotes.insert(quote.id.clone(),context);p.quote_generations.insert(quote.id.clone(),generation);Ok(()) }) ?;}
         let quote=if quote.state=="prepared"&&quote.quote_expires_at_ms<=chrono::Utc::now().timestamp_millis(){state.ai.refresh_quote(&quote.id)?}else{quote};
-        let is_retry=quote.state!="prepared"||quote.already_charged_or_held_microusd>0;
+        let is_retry=quote.state!="prepared"||quote.usage.started_sends>0;
         let mut view = quote_for_ui(&state,quote,is_retry)?;
         view.skipped_unusable_cues = skipped_unusable;
         if skipped_unusable > 0 {
@@ -340,17 +349,36 @@ pub fn create_retry_quote(state: AppState, job_id: String) -> std::result::Resul
 pub fn review_ai_job(state: AppState, job_id: String) -> std::result::Result<AiQuote, String> {
     (|| {
         let mut quote = state.ai.quote(&job_id)?;
-        let binding = verify_current_binding(&state, &state.ai.prepared_job(&job_id)?);
-        if binding.is_ok() && quote.quote_expires_at_ms <= chrono::Utc::now().timestamp_millis()
-            && ["prepared", "paused", "needs_review"].contains(&quote.state.as_str()) {
+        let review_for_send = !quote.remaining_ordinals.is_empty()
+            && ["prepared", "paused", "needs_review"].contains(&quote.state.as_str());
+        let binding = if review_for_send {
+            verify_current_binding(&state, &state.ai.prepared_job(&job_id)?)
+        } else {
+            Ok(())
+        };
+        if review_for_send
+            && binding.is_ok()
+            && quote.quote_expires_at_ms <= chrono::Utc::now().timestamp_millis()
+        {
             quote = state.ai.refresh_quote(&job_id)?;
         }
         let retry = quote.state != "prepared";
         let mut view = quote_for_ui(&state, quote, retry)?;
+        if !review_for_send {
+            view.can_approve = false;
+            view.blocked_reason = None;
+        }
         if let Err(error) = binding {
             jobs::record_failure(&state, &job_id, "source", &error)?;
             view.can_approve = false;
-            view.blocked_reason = Some("元の字幕または動画が変更されています。現在の内容から準備し直してください。 / The source changed. Prepare a new job from its current content.".into());
+            view.blocked_reason = Some(
+                if state.preferences.read()?.settings.locale == "ja" {
+                    "元の字幕または動画が変更されています。現在の内容から準備し直してください。"
+                } else {
+                    "The source changed. Prepare a new job from its current content."
+                }
+                .into(),
+            );
         }
         Ok(view)
     })()

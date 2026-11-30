@@ -12,7 +12,7 @@ and non-tag `<`); SRT/VTT export writes a selected media item's source
 subtitles and, when available, a separate translation file, emitting only
 precise timed `cue` rows. Rows marked **Audio range** (`source_block`) are
 omitted because their enclosing source bounds are not subtitle timings; JSON/ZIP
-preserve their original text.
+preserve their text, reading order and source audio bounds. Each untimed passage can be selected individually. A replay hint does not qualify a row for SRT/VTT.
 
 Export from a media item defaults to SRT for that item's subtitles. Export from
 the library defaults to a ZIP backup. JSON/ZIP always cover the whole learning
@@ -71,12 +71,14 @@ drafts. A committed restore can report cleanup or playback warnings; the
 restored data and refresh still take effect, and those warnings must not prompt
 repeating the restore.
 
+Deleting an AI result preserves saved cards, excerpts and user-edited subtitle drafts in the learning database. Detached drafts and excerpts remain available from the media. Started sends, reported usage and unknown outcomes remain in the local AI history.
+
 Backups exclude and restore never imports original media files, credentials,
-cost ledgers, paid jobs, execution approvals, external-tool selections,
+provider usage records, paid jobs, execution approvals, external-tool selections,
 publication sessions, operational transcript-review decisions, or device-local
-settings and existing-card/import drafts in `workspace.sqlite`. Old card drafts
-in `workspace.sqlite` remain readable as stale input without applying over
-restored cards, and paid-job digests and cost records stay in their separate
+settings and existing-card/import drafts in `data-v1/workspace.sqlite`. Old card drafts
+in `data-v1/workspace.sqlite` remain readable as stale input without applying over
+restored cards, and paid-job digests and usage records stay in their separate
 store.
 
 See the [application test guide](testing.md) for export and restore regression

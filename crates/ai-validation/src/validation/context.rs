@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};
-use surtitle_ai::{AiStore, BudgetLimits, CredentialVault, PreparedJob};
+use surtitle_ai::{AiStore, CredentialVault, PreparedJob};
 
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -39,14 +39,14 @@ impl Context {
         absolute(root)?;
         reject_link(root)?;
         let marker: Marker = read_document(&root.join("validation-root.json"))?;
-        if marker.format != FORMAT || marker.schema_version != 2 {
+        if marker.format != FORMAT || marker.schema_version != 1 {
             return Err("This directory is not an isolated validation root".into());
         }
         let root = root
             .canonicalize()
             .map_err(|_| "Validation root is unavailable")?;
         for name in [
-            "charges.sqlite",
+            "ai-usage.sqlite",
             "credentials",
             "manifests",
             "inputs",
@@ -63,7 +63,7 @@ impl Context {
             .map_err(|_| "Cannot open validation instance lock")?;
         lock.try_lock()
             .map_err(|_| "Another validation command is using this data root")?;
-        let store = AiStore::open(root.join("charges.sqlite")).map_err(ai_error)?;
+        let store = AiStore::open(root.join("ai-usage.sqlite")).map_err(ai_error)?;
         store.validation_totals().map_err(ai_error)?;
         store.recover_interrupted().map_err(ai_error)?;
         let vault = CredentialVault::new(root.join("credentials")).map_err(ai_error)?;
@@ -88,7 +88,7 @@ impl Context {
     }
 }
 
-pub(super) fn initialize(root: &Path, total: u64, limits: BudgetLimits) -> Result<()> {
+pub(super) fn initialize(root: &Path) -> Result<()> {
     absolute(root)?;
     if root.exists() {
         return Err(
@@ -106,14 +106,13 @@ pub(super) fn initialize(root: &Path, total: u64, limits: BudgetLimits) -> Resul
     for directory in ["credentials", "manifests", "inputs"] {
         fs::create_dir(root.join(directory)).map_err(|_| "Cannot create validation directory")?;
     }
-    let store = AiStore::open(root.join("charges.sqlite")).map_err(ai_error)?;
-    store.initialize_validation_total(total).map_err(ai_error)?;
-    store.set_budget(limits).map_err(ai_error)?;
+    let store = AiStore::open(root.join("ai-usage.sqlite")).map_err(ai_error)?;
+    store.initialize_validation_scope().map_err(ai_error)?;
     write_json_new(
         &root.join("validation-root.json"),
         &Marker {
             format: FORMAT.into(),
-            schema_version: 2,
+            schema_version: 1,
         },
     )?;
     Ok(())
@@ -124,7 +123,7 @@ pub(super) fn read_manifest(path: &Path) -> Result<Manifest> {
     let manifest: Manifest =
         serde_json::from_value(value.clone()).map_err(|_| "Invalid preparation manifest")?;
     if serde_json::to_value(&manifest).map_err(|_| "Invalid manifest")? != value
-        || manifest.schema_version != 2
+        || manifest.schema_version != 1
         || manifest.prepared.requests.len() != 1
         || manifest.prepared.digest().map_err(ai_error)? != manifest.plan_digest
         || manifest.prepared.binding.media_id != format!("validation:{}", manifest.case_id)

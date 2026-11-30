@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Presentation and focus lifetime for the retained Activity view.
-use super::{ai::AiView, session::Session, style};
+use super::{
+    ai::{ActivityGroup, AiView},
+    session::Session,
+    style,
+};
 use gpui_kit::assets::IconName;
 use gpui_kit::base::Disableable;
 use gpui_kit::component::ActiveTheme;
@@ -24,35 +28,31 @@ impl ActivityStatus {
             .map(|operation| operation.id.as_str())
             .chain(jobs.into_iter().flatten().map(|job| job.id.as_str()))
             .collect();
-        let local = session
-            .operations
-            .iter()
-            .filter(|operation| {
-                operation.status == "running"
-                    && operation
-                        .parent_id
-                        .as_deref()
-                        .is_none_or(|id| !parents.contains(id))
-            })
-            .count();
-        let ai = jobs
-            .into_iter()
-            .flatten()
-            .filter(|job| job.status == "running")
-            .count();
-        let attention = jobs
-            .into_iter()
-            .flatten()
-            .filter(|job| {
-                job.status != "running"
-                    && (job.needs_attention
-                        || job.status == "paused"
-                        || job.pending_results > 0
-                        || job.transcript_review)
-            })
-            .count();
+        let root_operation = |operation: &&crate::application::operations::OperationProgress| {
+            operation
+                .parent_id
+                .as_deref()
+                .is_none_or(|id| !parents.contains(id))
+        };
+        let count = |group| {
+            jobs.into_iter()
+                .flatten()
+                .filter(|job| ActivityGroup::job(job) == group)
+                .count()
+                + session
+                    .operations
+                    .iter()
+                    .filter(root_operation)
+                    .filter(|op| ActivityGroup::operation(op) == group)
+                    .count()
+        };
+        let attention = count(ActivityGroup::Attention)
+            + session
+                .snapshot
+                .as_ref()
+                .map_or(0, |snapshot| snapshot.prepared_requests.len());
         Self {
-            running: local + ai,
+            running: count(ActivityGroup::Running),
             attention,
             problem: session.error.clone(),
         }

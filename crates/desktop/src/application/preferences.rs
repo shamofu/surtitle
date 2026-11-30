@@ -13,10 +13,9 @@ use surtitle_tools::ToolSelections;
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct Preferences {
-    #[serde(
-        serialize_with = "serialize_settings",
-        deserialize_with = "deserialize_settings"
-    )]
+    #[cfg(feature = "e2e-test")]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mock_profile: bool,
     pub settings: AppSettings,
     #[serde(default)]
     pub playback: PlaybackPreferences,
@@ -24,57 +23,18 @@ pub struct Preferences {
     pub credential_id: Option<String>,
     #[serde(default)]
     pub openai_credential_id: Option<String>,
-    #[serde(default)]
+    #[serde(default, rename = "request_generations_v1")]
     pub quote_generations: HashMap<String, u64>,
-    #[serde(default)]
+    #[serde(default, rename = "prepared_requests_v1")]
     pub quotes: HashMap<String, QuoteContext>,
     #[serde(default)]
     pub probes: HashMap<String, surtitle_tools::ProbeReport>,
     #[serde(default)]
     pub update_checks: HashMap<String, UpdateCheck>,
-    #[serde(default)]
+    #[serde(default, rename = "ai_continuations_v1")]
     pub ai_continuations: HashMap<String, super::continuations::AiContinuation>,
 }
 
-fn serialize_settings<S: serde::Serializer>(
-    settings: &AppSettings,
-    serializer: S,
-) -> Result<S::Ok, S::Error> {
-    let mut value = serde_json::to_value(settings).map_err(serde::ser::Error::custom)?;
-    let fields = value.as_object_mut().expect("AppSettings is an object");
-    for key in ["dailyBudgetUsd", "monthlyBudgetUsd", "perJobBudgetUsd"] {
-        fields.remove(key);
-        if let Some(openai) = fields
-            .get_mut("openai")
-            .and_then(serde_json::Value::as_object_mut)
-        {
-            openai.remove(key);
-        }
-    }
-    value.serialize(serializer)
-}
-fn deserialize_settings<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<AppSettings, D::Error> {
-    let mut value = serde_json::Value::deserialize(deserializer)?;
-    let fields = value
-        .as_object_mut()
-        .ok_or_else(|| serde::de::Error::custom("Invalid settings"))?;
-    // Legacy duplicate caps are ignored. charges.sqlite has always been the
-    // displayed/enforced authority and must not be raised by a JSON migration.
-    fields.insert("dailyBudgetUsd".into(), serde_json::json!(0));
-    fields.remove("monthlyBudgetUsd");
-    fields.remove("perJobBudgetUsd");
-    if let Some(openai) = fields
-        .get_mut("openai")
-        .and_then(serde_json::Value::as_object_mut)
-    {
-        for key in ["dailyBudgetUsd", "monthlyBudgetUsd", "perJobBudgetUsd"] {
-            openai.remove(key);
-        }
-    }
-    serde_json::from_value(value).map_err(serde::de::Error::custom)
-}
 impl Preferences {
     pub fn credential_for(&self, provider: surtitle_core::AiProvider) -> Option<&str> {
         match provider {
@@ -196,6 +156,33 @@ impl PreferencesStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn fresh_databases_keep_credentials_and_preferences_but_do_not_resume_old_work() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("preferences.json");
+        let mut json = serde_json::to_value(Preferences::default()).unwrap();
+        json["settings"]["locale"] = "en".into();
+        json["credential_id"] = "previous-key-id".into();
+        json["openai_credential_id"] = "another-key-id".into();
+        json["quote_generations"] = serde_json::json!({"old-job":12});
+        json["quotes"] = serde_json::json!({"old-job":{"media_id":"old","kind":"translate","start_ms":0,"end_ms":1000}});
+        json["ai_continuations"] = serde_json::json!({"old":"old-format input"});
+        std::fs::write(&path, serde_json::to_vec(&json).unwrap()).unwrap();
+        let prefs = PreferencesStore::open(path).unwrap();
+        let restored = prefs.read().unwrap();
+        assert_eq!(restored.settings.locale, "en");
+        assert_eq!(restored.credential_id.as_deref(), Some("previous-key-id"));
+        assert_eq!(
+            restored.openai_credential_id.as_deref(),
+            Some("another-key-id")
+        );
+        assert!(
+            restored.quotes.is_empty()
+                && restored.quote_generations.is_empty()
+                && restored.ai_continuations.is_empty()
+        );
+    }
+
     #[test]
     fn playback_volume_defaults_for_existing_preferences_and_reopens_saved_values() {
         let directory = tempfile::tempdir().unwrap();

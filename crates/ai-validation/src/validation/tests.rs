@@ -1,14 +1,12 @@
-use super::arguments::{parse_audio_seconds, parse_execution, usd};
+use super::arguments::{parse_audio_seconds, parse_execution};
 use super::context::{Context, Manifest, Marker, initialize, manifest_path, read_manifest};
-use super::execution::validate_charge_approval;
+use super::execution::validate_approval;
 use super::files::{absolute, write_json_new};
 use super::inspection::report;
 use super::preparation::{bind_measured_audio, make_plan, read_wav, settings_digest};
 use super::*;
 use std::{fs, path::Path};
-use surtitle_ai::{
-    AiStore, ExecutionConfig, PriceSnapshot, RequestTask, ThinkingConfig, sha256_bytes,
-};
+use surtitle_ai::{AiStore, ExecutionConfig, RequestTask, ThinkingConfig, sha256_bytes};
 
 fn task() -> RequestTask {
     RequestTask::Translation {
@@ -24,7 +22,7 @@ fn task() -> RequestTask {
 }
 
 #[test]
-fn execution_requires_explicit_model_location_limit_and_keeps_price_optional() {
+fn execution_requires_explicit_model_location_and_limit() {
     for options in [
         vec![],
         vec!["--model-id", "gemini-future"],
@@ -50,7 +48,6 @@ fn execution_requires_explicit_model_location_limit_and_keeps_price_optional() {
     let execution = parse_execution(&mut args).unwrap();
     args.finish().unwrap();
     assert_eq!(execution.model_id, "gemini-future");
-    assert_eq!(execution.price, None);
     assert_eq!(execution.thinking, ThinkingConfig::Omit);
     let mut args = Arguments::parse(
         [
@@ -107,43 +104,19 @@ fn response_mode_is_explicit_and_validated() {
 }
 
 #[test]
-fn unpriced_approval_is_not_a_zero_dollar_approval_and_remains_bound_to_exact_scope() {
-    let directory = tempfile::tempdir().unwrap();
-    let store = AiStore::open(directory.path().join("new.sqlite")).unwrap();
-    let mut manifest = manifest();
-    let mut execution = manifest.prepared.execution.clone();
-    execution.price = None;
-    manifest.prepared = manifest.prepared.with_execution(execution).unwrap();
-    manifest.plan_digest = manifest.prepared.digest().unwrap();
-    let quote = store.prepare(manifest.prepared.clone()).unwrap();
-    manifest.job_id = quote.id.clone();
-    assert_eq!(quote.additional_reservation_microusd, None);
-    assert!(validate_charge_approval(&manifest, &quote, &quote.digest, Some(0), false).is_err());
-    assert!(validate_charge_approval(&manifest, &quote, &quote.digest, None, false).is_ok());
-    assert!(
-        store
-            .approve_scope(&quote.id, &quote.digest, false, true)
-            .is_err()
-    );
-    store
-        .approve_scope(&quote.id, &quote.digest, true, true)
-        .unwrap();
-}
-
-#[test]
 fn old_root_marker_is_rejected_before_opening_or_creating_a_lock() {
     let directory = tempfile::tempdir().unwrap();
     write_json_new(
         &directory.path().join("validation-root.json"),
         &Marker {
-            format: FORMAT.into(),
-            schema_version: 1,
+            format: "surtitle-isolated-ai-validation".into(),
+            schema_version: 2,
         },
     )
     .unwrap();
     assert!(Context::open(directory.path()).is_err());
     assert!(!directory.path().join("instance.lock").exists());
-    assert!(!directory.path().join("charges.sqlite").exists());
+    assert!(!directory.path().join("ai-usage.sqlite").exists());
 }
 fn manifest() -> Manifest {
     let prepared = make_plan(
@@ -162,20 +135,12 @@ fn manifest() -> Manifest {
             openai_audio_language_hint_format: None,
             openai_audio_prompt: None,
             vertex_audio_policy: None,
-            price: Some(PriceSnapshot {
-                id: "fixture".into(),
-                source: "user".into(),
-                observed_at_ms: 1,
-                input_microusd_per_million: 300_000,
-                output_microusd_per_million: 2_500_000,
-                audio_microusd_per_minute: None,
-            }),
         },
         None,
     )
     .unwrap();
     Manifest {
-        schema_version: 2,
+        schema_version: 1,
         job_id: "00000000-0000-0000-0000-000000000001".into(),
         case_id: "text-one".into(),
         plan_digest: prepared.digest().unwrap(),
@@ -195,25 +160,6 @@ pub(super) fn wav(samples: usize) -> Vec<u8> {
     bytes
 }
 
-#[test]
-fn money_is_exact_and_has_no_implicit_or_negative_allowance() {
-    assert_eq!(usd("0.190001").unwrap(), 190001);
-    assert_eq!(usd("1.25").unwrap(), 1_250_000);
-    for invalid in [
-        "",
-        "0",
-        "-1",
-        "+1",
-        "NaN",
-        "1e3",
-        ".5",
-        "0.1234567",
-        "1.2.3",
-        "999999999999999999999999",
-    ] {
-        assert!(usd(invalid).is_err());
-    }
-}
 #[test]
 fn duplicate_unknown_and_incompatible_arguments_fail_closed() {
     assert!(
@@ -265,17 +211,11 @@ fn changed_manifest_content_digest_model_or_unknown_fields_are_rejected() {
 fn init_cannot_reset_a_validation_root_and_report_contains_no_credentials() {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path().join("validation");
-    let limits = BudgetLimits {
-        per_job_microusd: 1_000_000,
-        daily_microusd: 1_000_000,
-        monthly_microusd: 2_000_000,
-    };
-    initialize(&root, 3_000_000, limits).unwrap();
-    assert!(initialize(&root, 9_000_000, limits).is_err());
+    initialize(&root).unwrap();
+    assert!(initialize(&root).is_err());
     let context = Context::open(&root).unwrap();
     assert!(Context::open(&root).is_err());
     let report = report(&context).unwrap();
-    assert_eq!(report["validation"]["totalLimitMicrousd"], 3_000_000);
     let encoded = serde_json::to_string(&report).unwrap();
     for forbidden in [
         "private_key",
@@ -292,16 +232,7 @@ fn init_cannot_reset_a_validation_root_and_report_contains_no_credentials() {
 fn report_binds_selected_term_proficiency_and_frozen_request_body_without_key_access() {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path().join("validation");
-    initialize(
-        &root,
-        3_000_000,
-        BudgetLimits {
-            per_job_microusd: 1_000_000,
-            daily_microusd: 1_000_000,
-            monthly_microusd: 2_000_000,
-        },
-    )
-    .unwrap();
+    initialize(&root).unwrap();
     let context = Context::open(&root).unwrap();
     let task = RequestTask::Explanation {
         term: "Hello".into(),
@@ -329,7 +260,7 @@ fn report_binds_selected_term_proficiency_and_frozen_request_body_without_key_ac
         sha256_bytes(&serde_json::to_vec(prepared.request_body_snapshot(0).unwrap()).unwrap());
     let quote = context.store.prepare(prepared.clone()).unwrap();
     let manifest = Manifest {
-        schema_version: 2,
+        schema_version: 1,
         job_id: quote.id.clone(),
         case_id: "text-quality".into(),
         plan_digest: quote.digest,
@@ -345,26 +276,72 @@ fn report_binds_selected_term_proficiency_and_frozen_request_body_without_key_ac
     assert!(!report.to_string().contains("fixture-key-never-opened"));
     assert!(context.vault.list().unwrap().is_empty());
 }
-#[test]
-fn exact_new_charge_approval_and_explicit_retry_are_required() {
+#[tokio::test]
+async fn validation_cli_reviews_request_and_campaign_scope_without_sending() {
     let directory = tempfile::tempdir().unwrap();
-    let store = AiStore::open(directory.path().join("charges.sqlite")).unwrap();
+    let root = directory.path().join("validation");
+    initialize(&root).unwrap();
+    let mut manifest = manifest();
+    {
+        let context = Context::open(&root).unwrap();
+        let scope = context.store.prepare(manifest.prepared.clone()).unwrap();
+        manifest.job_id = scope.id;
+        write_json_new(&manifest_path(&root, &manifest.job_id).unwrap(), &manifest).unwrap();
+    }
+    for command in ["show", "refresh-scope"] {
+        let output = run(vec![
+            command.into(),
+            "--data-root".into(),
+            root.as_os_str().into(),
+            "--job-id".into(),
+            manifest.job_id.clone().into(),
+        ])
+        .await
+        .unwrap();
+        assert_eq!(output["requestScope"]["id"], manifest.job_id);
+        assert_eq!(output["requestScope"]["digest"], manifest.plan_digest);
+        assert!(output["requestScope"]["expiresAtMs"].as_i64().unwrap() > 0);
+        assert_eq!(output["requestScope"]["state"], "prepared");
+    }
+    let jobs = directory.path().join("jobs.json");
+    write_json_new(
+        &jobs,
+        &json!({
+            "label":"One offline validation request",
+            "jobIds":[manifest.job_id],
+            "expiresAtMs":chrono::Utc::now().timestamp_millis()+60_000,
+        }),
+    )
+    .unwrap();
+    let campaign = run(vec![
+        "campaign-prepare".into(),
+        "--data-root".into(),
+        root.as_os_str().into(),
+        "--jobs-file".into(),
+        jobs.into_os_string(),
+    ])
+    .await
+    .unwrap();
+    assert_eq!(campaign["approved"], false);
+    assert_eq!(campaign["approvalTemplate"]["maxRequests"], 1);
+    assert_eq!(campaign["networkRequests"], 0);
+}
+
+#[test]
+fn exact_scope_approval_and_explicit_retry_are_required() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = AiStore::open(directory.path().join("ai-usage.sqlite")).unwrap();
     let mut manifest = manifest();
     let quote = store.prepare(manifest.prepared.clone()).unwrap();
     manifest.job_id = quote.id.clone();
-    let cost = quote.additional_reservation_microusd;
-    assert!(validate_charge_approval(&manifest, &quote, &quote.digest, cost, false).is_ok());
-    assert!(
-        validate_charge_approval(&manifest, &quote, &quote.digest, cost.map(|n| n + 1), false)
-            .is_err()
-    );
-    assert!(validate_charge_approval(&manifest, &quote, "wrong-digest", cost, false).is_err());
+    assert!(validate_approval(&manifest, &quote, &quote.digest, false).is_ok());
+    assert!(validate_approval(&manifest, &quote, "wrong-digest", false).is_err());
     let mut retry_quote = quote.clone();
     retry_quote.state = "needs_review".into();
-    assert!(validate_charge_approval(&manifest, &retry_quote, &quote.digest, cost, false).is_err());
-    assert!(validate_charge_approval(&manifest, &retry_quote, &quote.digest, cost, true).is_ok());
+    assert!(validate_approval(&manifest, &retry_quote, &quote.digest, false).is_err());
+    assert!(validate_approval(&manifest, &retry_quote, &quote.digest, true).is_ok());
     retry_quote.completed_requests = 1;
-    assert!(validate_charge_approval(&manifest, &retry_quote, &quote.digest, cost, true).is_err());
+    assert!(validate_approval(&manifest, &retry_quote, &quote.digest, true).is_err());
 }
 #[test]
 fn audio_duration_comes_from_pcm_data_and_cannot_be_declared_by_caller() {
@@ -390,7 +367,7 @@ fn audio_duration_comes_from_pcm_data_and_cannot_be_declared_by_caller() {
 fn replaced_staged_audio_cannot_pair_a_new_identity_with_the_measured_duration() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("staged.wav");
-    let store = AiStore::open(directory.path().join("charges.sqlite")).unwrap();
+    let store = AiStore::open(directory.path().join("ai-usage.sqlite")).unwrap();
     fs::write(&path, wav(16000)).unwrap();
     let (measured, duration) = read_wav(&path, 30).unwrap();
     assert_eq!(duration, 1000);
@@ -418,7 +395,6 @@ fn replaced_staged_audio_cannot_pair_a_new_identity_with_the_measured_duration()
             .and_then(|plan| store.prepare(plan).map_err(ai_error));
         assert!(admission.is_err());
         assert!(store.list_jobs().unwrap().is_empty());
-        assert_eq!(store.summary().unwrap().monthly_actual_charged_microusd, 0);
     }
 }
 
@@ -447,10 +423,13 @@ fn measured_long_audio_and_explicit_ceiling_are_bound_to_manifest_and_quote() {
         Some(240),
     )
     .unwrap();
-    assert_eq!(prepared.estimates().unwrap()[0].audio_duration_ms, 240_000);
+    assert_eq!(
+        prepared.request_scopes().unwrap()[0].audio_duration_ms,
+        240_000
+    );
     assert!(settings_digest(&task, Some(239)).is_err());
     let manifest = Manifest {
-        schema_version: 2,
+        schema_version: 1,
         job_id: "job".into(),
         case_id: "long".into(),
         plan_digest: prepared.digest().unwrap(),
@@ -478,35 +457,12 @@ async fn commands_reject_unknown_options_before_opening_any_data() {
     let root = directory.path().join("must-stay-absent");
     let input = input.to_str().unwrap();
     let commands: &[(&str, &[&str])] = &[
-        (
-            "init",
-            &[
-                "--total-usd",
-                "1",
-                "--per-job-usd",
-                "1",
-                "--daily-usd",
-                "1",
-                "--monthly-usd",
-                "1",
-            ],
-        ),
+        ("init", &[]),
         ("import-key", &["--key-file", input]),
         ("check-key", &["--credential-id", "unused"]),
         (
             "list-models",
             &["--credential-id", "unused", "--location", "global"],
-        ),
-        (
-            "lookup-price",
-            &[
-                "--credential-id",
-                "unused",
-                "--location",
-                "global",
-                "--model-id",
-                "gemini-explicit",
-            ],
         ),
         (
             "prepare",
@@ -533,13 +489,12 @@ async fn commands_reject_unknown_options_before_opening_any_data() {
                 "unused",
                 "--digest",
                 "unused",
-                "--approve-charge-usd",
-                "1",
+                "--approve-send",
                 "--acknowledge-unqualified",
             ],
         ),
         ("acknowledge-unknown", &["--attempt-id", "unused"]),
-        ("refresh-quote", &["--job-id", "unused"]),
+        ("refresh-scope", &["--job-id", "unused"]),
         ("report", &["--output", input]),
         ("campaign-show", &["--campaign-id", "unused"]),
     ];

@@ -9,9 +9,11 @@ use crate::{
     application::transfer::{RestorePreview, RestoreResult},
     commands,
 };
-use gpui_kit::base::RadioGroup as BaseRadioGroup;
+use gpui_kit::accesskit::Role;
+use gpui_kit::assets::IconName;
+use gpui_kit::base::{RadioGroup as BaseRadioGroup, TestSupportExt};
 use gpui_kit::component::{
-    ActiveTheme, Disableable, Sizable, alert::Alert, button::ButtonVariants, radio::Radio,
+    ActiveTheme, Disableable, Icon, Sizable, alert::Alert, button::ButtonVariants, radio::Radio,
 };
 use gpui_kit::{
     AnyWindowHandle, AppContext, Axis, Context, Entity, WeakEntity, Window, div, prelude::*, px,
@@ -38,7 +40,7 @@ pub(crate) fn open(
     media_id: Option<String>,
     main_window: AnyWindowHandle,
     cx: &mut gpui_kit::App,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<(AnyWindowHandle, Entity<TransferDialog>)> {
     let ja = session.read(cx).text("ja", "en") == "ja";
     let t = move |ja_text: &'static str, en_text: &'static str| if ja { ja_text } else { en_text };
     crate::desktop::dialog::open_window(
@@ -53,8 +55,7 @@ pub(crate) fn open(
         move |window, cx| {
             cx.new(|cx| TransferDialog::new(owner, session, media_id, main_window, window, cx))
         },
-    )?;
-    Ok(())
+    )
 }
 
 pub(crate) struct TransferDialog {
@@ -188,8 +189,9 @@ impl TransferDialog {
     }
 }
 impl Render for TransferDialog {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let ja = self.session.read(cx).text("ja", "en") == "ja";
+        let wide = window.viewport_size().width >= px(600.);
         let t =
             move |ja_text: &'static str, en_text: &'static str| if ja { ja_text } else { en_text };
         column()
@@ -200,7 +202,7 @@ impl Render for TransferDialog {
             .gap_4()
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
-            .child(title(t(
+            .child(title("transfer-title", t(
                 "学習データを持ち運ぶ",
                 "Take your learning with you",
             )))
@@ -257,6 +259,7 @@ impl Render for TransferDialog {
                 let render_format =
                     |format: &'static str, label: &'static str, cx: &mut Context<Self>| {
                         Radio::new(format)
+                            .accessibility_id(format!("export-format-{format}"))
                             .self_start()
                             .label(label)
                             .checked(self.format == format)
@@ -310,16 +313,36 @@ impl Render for TransferDialog {
                 )
                 .children(self.paths.iter().enumerate().map(|(index, path)| {
                     let path = path.clone();
-                    row().child(div().flex_1().child(path.clone())).child(
-                        compact_button(("reveal-export", index))
-                            .accessibility_id(format!("reveal-export-{index}"))
-                            .label(t("フォルダーを開く", "Open folder"))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.error =
-                                    commands::transfer::reveal_export_file(path.clone()).err();
-                                cx.notify();
-                            })),
-                    )
+                    column()
+                        .w_full()
+                        .min_w_0()
+                        .flex_shrink_0()
+                        .gap_2()
+                        .when(wide, |group| group.flex_row().items_start())
+                        .child(
+                            div()
+                                .id(("export-path", index))
+                                .test_support()
+                                .role(Role::Label)
+                                .accessibility_id(format!("export-path-{index}"))
+                                .aria_value(path.clone())
+                                .min_w_0()
+                                .whitespace_normal()
+                                .when(wide, |text| text.flex_1())
+                                .child(path.clone()),
+                        )
+                        .child(
+                            compact_button(("reveal-export", index))
+                                .self_start()
+                                .flex_shrink_0()
+                                .accessibility_id(format!("reveal-export-{index}"))
+                                .label(t("フォルダーを開く", "Open folder"))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.error =
+                                        commands::transfer::reveal_export_file(path.clone()).err();
+                                    cx.notify();
+                                })),
+                        )
                 }))
             })
             .when(self.restore_tab, |body| {
@@ -400,7 +423,28 @@ impl Render for TransferDialog {
                         body.child(muted(t("キャンセルしました。", "Cancelled.")))
                     })
                     .when_some(self.error.clone(), |body, error| {
-                        body.child(Alert::error("transfer-error", error).small())
+                        let danger = cx.theme().danger;
+                        body.child(
+                            row()
+                                .id("transfer-error")
+                                .test_support()
+                                .role(Role::Alert)
+                                .accessibility_id("transfer-error")
+                                .aria_label(error.clone())
+                                .w_full()
+                                .min_w_0()
+                                .items_start()
+                                .gap_2()
+                                .p_3()
+                                .rounded(cx.theme().radius)
+                                .border_1()
+                                .border_color(danger.opacity(0.35))
+                                .bg(danger.opacity(0.06))
+                                .text_color(danger)
+                                .text_sm()
+                                .child(Icon::new(IconName::CircleX).size_4().flex_shrink_0())
+                                .child(div().flex_1().min_w_0().whitespace_normal().child(error)),
+                        )
                     }),
             )
             .child(

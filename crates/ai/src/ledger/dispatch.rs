@@ -1,7 +1,5 @@
 //! Atomic reservations and final authorization before paid dispatch.
-use super::accounting::{
-    check_budget, has_blocking_attempt, has_unknown_attempt, read_job, validate_scope,
-};
+use super::accounting::{has_blocking_attempt, has_unknown_attempt, read_job, validate_scope};
 use super::{audit, AiStore, ReservedRequest};
 #[cfg(feature = "development-validation")]
 use crate::RequestTask;
@@ -63,11 +61,12 @@ impl AiStore {
             tx.commit()?;
             return Ok(None);
         };
-        let retry_scope: Option<(u32,u32,Option<i64>)> = tx.query_row(
-            "SELECT max_retries,attempts_started,retry_at_ms FROM ai_approval_requests WHERE approval_id=? AND job_id=? AND ordinal=?",
-            params![approval_id,job_id,ordinal], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)),
+        let retry_scope: Option<(u32,u32,Option<i64>,Option<String>)> = tx.query_row(
+            "SELECT max_retries,attempts_started,retry_at_ms,last_attempt_id FROM ai_approval_requests WHERE approval_id=? AND job_id=? AND ordinal=?",
+            params![approval_id,job_id,ordinal], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?)),
         ).optional()?;
-        if let Some((max, started, next)) = retry_scope {
+        let mut previous_retry = None;
+        if let Some((max, started, next, last_attempt)) = retry_scope {
             // A legacy executor cannot opt into automatic retry by discovering
             // a newer approval. Native scoped workers carry the reviewed ID.
             if max > 0 && expected_approval.is_none() {
@@ -85,6 +84,7 @@ impl AiStore {
                 if !retryable {
                     return Err(AiError::ApprovalRequired);
                 }
+                previous_retry = Some(last_attempt.zip(next).ok_or(AiError::ApprovalRequired)?);
             }
         } else if approval_id.is_some() {
             return Err(AiError::ApprovalRequired);
@@ -95,16 +95,12 @@ impl AiStore {
             .ok_or(AiError::PreparationChanged)?
             .clone();
         self.check_model_permission(&plan, job_id, at)?;
-        validate_scope(&tx, &plan, job_id, &digest, false)?;
+        validate_scope(&tx, job_id, &digest, false)?;
         self.check_pacing(&tx, &plan, ordinal, at)?;
-        let reserve = plan.estimates()?[ordinal as usize].estimated_max_microusd;
-        if let Some(amount) = reserve {
-            check_budget(&tx, job_id, amount, at)?;
-        }
         #[cfg(feature = "development-validation")]
-        self.check_development_budget(&tx, reserve.unwrap_or(0), true)?;
+        self.check_development_scope(&tx, true)?;
         let attempt_id = uuid::Uuid::new_v4().to_string();
-        tx.execute("INSERT INTO ai_attempts(id,job_id,ordinal,state,reserve_microusd,created_at_ms) VALUES (?,?,?,'reserved',?,?)",params![attempt_id,job_id,ordinal,reserve.map(i64::try_from).transpose().map_err(|_|AiError::Invalid("Reservation overflow".into()))?,at])?;
+        tx.execute("INSERT INTO ai_attempts(id,job_id,ordinal,state,created_at_ms) VALUES (?,?,?,'reserved',?)",params![attempt_id,job_id,ordinal,at])?;
         if approval_id.is_some() {
             tx.execute(
                 "UPDATE ai_approval_requests SET attempts_started=attempts_started+1,
@@ -121,6 +117,7 @@ impl AiStore {
         tx.commit()?;
         Ok(Some(ReservedRequest {
             approval_id,
+            previous_retry,
             attempt_id,
             job_id: job_id.into(),
             ordinal,
@@ -129,13 +126,67 @@ impl AiStore {
             execution: plan.execution,
             project_id: plan.project_id,
             credential_id: plan.credential_id,
-            reserved_microusd: reserve,
         }))
     }
 
+    /// Yield a claim if the final pacing check requires a wait after preflight.
+    /// The reservation must still be unsent. Restore the previous approved retry,
+    /// including its deadline, so waiting cannot consume a provider attempt.
+    pub(crate) fn defer_unsent_for_pacing(&self, reservation: &ReservedRequest) -> Result<()> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let unsent: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM ai_attempts WHERE id=? AND job_id=? AND ordinal=?
+             AND state='reserved' AND dispatched_at_ms IS NULL)",
+            params![
+                reservation.attempt_id,
+                reservation.job_id,
+                reservation.ordinal
+            ],
+            |r| r.get(0),
+        )?;
+        if !unsent {
+            return Err(AiError::ApprovalRequired);
+        }
+        if let Some(approval) = &reservation.approval_id {
+            let previous = reservation.previous_retry.as_ref();
+            let updated = tx.execute(
+                "UPDATE ai_approval_requests SET attempts_started=attempts_started-1,
+                 retry_state=CASE WHEN attempts_started>1 THEN 'waiting' END,
+                 last_attempt_id=?,retry_at_ms=?
+                 WHERE approval_id=? AND job_id=? AND ordinal=? AND last_attempt_id=? AND attempts_started>0",
+                params![previous.map(|(id, _)| id), previous.map(|(_, at)| at),
+                        approval, reservation.job_id, reservation.ordinal, reservation.attempt_id],
+            )?;
+            if updated != 1 {
+                return Err(AiError::Superseded);
+            }
+        }
+        tx.execute(
+            "DELETE FROM ai_attempts WHERE id=?",
+            [&reservation.attempt_id],
+        )?;
+        let updated = tx.execute(
+            "UPDATE ai_requests SET state='pending' WHERE job_id=? AND ordinal=? AND state='reserved'",
+            params![reservation.job_id, reservation.ordinal],
+        )?;
+        if updated != 1 {
+            return Err(AiError::ApprovalRequired);
+        }
+        audit(
+            &tx,
+            self.now_ms(),
+            "unsent_pacing_wait",
+            Some(&reservation.job_id),
+            &reservation.attempt_id,
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Recheck authorization immediately before dispatch, after asynchronous local
-    /// preflight. The durable reservation is already included in all budget totals;
-    /// it must not be added a second time. This does not create or renew approval.
+    /// preflight. The attempt identity must still match the original claim;
+    /// its request must still belong to the active approval. This does not create or renew approval.
     pub fn validate_dispatch(&self, reservation: &ReservedRequest) -> Result<()> {
         let at = self.now_ms();
         let mut conn = self.connect()?;
@@ -160,29 +211,25 @@ impl AiStore {
         {
             return Err(AiError::PreparationChanged);
         }
-        let actual: Option<(String, u32, String, Option<u64>, String)> = tx.query_row(
-            "SELECT a.job_id,a.ordinal,a.state,a.reserve_microusd,r.state FROM ai_attempts a JOIN ai_requests r ON r.job_id=a.job_id AND r.ordinal=a.ordinal WHERE a.id=?",
+        let actual: Option<(String, u32, String, String)> = tx.query_row(
+            "SELECT a.job_id,a.ordinal,a.state,r.state FROM ai_attempts a JOIN ai_requests r ON r.job_id=a.job_id AND r.ordinal=a.ordinal WHERE a.id=?",
             [&reservation.attempt_id],
-            |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get::<_,Option<i64>>(3)?.map(|n|n as u64),r.get(4)?)),
+            |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)),
         ).optional()?;
         if actual
             .as_ref()
-            .is_none_or(|(job, ordinal, attempt_state, reserve, request_state)| {
+            .is_none_or(|(job, ordinal, attempt_state, request_state)| {
                 job != &reservation.job_id
                     || *ordinal != reservation.ordinal
                     || attempt_state != "reserved"
                     || request_state != "reserved"
-                    || *reserve != reservation.reserved_microusd
             })
         {
             return Err(AiError::ApprovalRequired);
         }
-        validate_scope(&tx, &plan, &reservation.job_id, &digest, true)?;
-        if plan.execution.price.is_some() {
-            check_budget(&tx, &reservation.job_id, 0, at)?;
-        }
+        validate_scope(&tx, &reservation.job_id, &digest, true)?;
         #[cfg(feature = "development-validation")]
-        self.check_development_budget(&tx, 0, false)?;
+        self.check_development_scope(&tx, false)?;
         let dispatched: Option<i64> = tx.query_row(
             "SELECT dispatched_at_ms FROM ai_attempts WHERE id=?",
             [&reservation.attempt_id],
@@ -191,9 +238,8 @@ impl AiStore {
         if dispatched.is_none() {
             self.pace_dispatch(&tx, &plan, reservation.ordinal, at)?;
         }
-        // Reservation can precede UTC midnight while credential preflight finishes
-        // after it. Charge accounting belongs to the initial authorized dispatch,
-        // while created_at_ms continues to identify the reservation audit time.
+        // Preflight may take time. Record the dispatch boundary independently of
+        // the timestamp when the worker claimed its request.
         tx.execute(
             "UPDATE ai_attempts SET dispatched_at_ms=COALESCE(dispatched_at_ms,?) WHERE id=?",
             params![at, reservation.attempt_id],
@@ -227,7 +273,7 @@ impl AiStore {
 
     /// This guard is compiled into ordinary desktop builds too. Opening an
     /// evaluation database without its development feature must never turn its
-    /// append-only campaign/lifetime accounting into ordinary daily budgets.
+    /// validation campaign and request limits from an ordinary desktop handle.
     pub(super) fn require_validation_scope(&self, connection: &Connection) -> Result<()> {
         let isolated: bool = connection.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name IN ('ai_validation_settings','ai_validation_campaigns','ai_validation_campaign_jobs'))",

@@ -86,11 +86,6 @@ fn is_textarea_focused(window: &mut Window, label: &'static str) -> bool {
         == Some(true)
 }
 
-fn click_textarea_by_label(window: &mut Window, label: &'static str, app: &mut gpui_kit::App) {
-    let input_id = input_entity_id(window, label);
-    window.within(input_id).click("input-state", app);
-}
-
 #[gpui_kit::test]
 fn study_shortcuts_and_non_fullscreen_escape_respect_ime_and_companion_toggle(
     cx: &mut TestAppContext,
@@ -182,22 +177,22 @@ fn study_shortcuts_and_non_fullscreen_escape_respect_ime_and_companion_toggle(
     })
     .unwrap();
 
-    harness.wait(
-        cx,
-        "SourceForm window opened from 's' shortcut",
-        |_, app| secondary_window(&harness, app).is_some(),
-    );
-    let dialog = cx
-        .read(|app| secondary_window(&harness, app))
-        .expect("SourceForm dialog window");
-    harness.wait_window(cx, dialog, "SourceForm visible", |window| {
+    harness.wait_window(cx, harness.window, "saved candidate feedback", |window| {
         window
-            .try_find("close-source")
-            .is_some_and(|node| node.visible() && node.disabled() != Some(true))
+            .try_find("undo-save-candidate")
+            .is_some_and(|node| node.visible())
     });
-    cx.update_window(dialog, |_, window, app| window.click("close-source", app))
-        .unwrap();
-    harness.wait(cx, "SourceForm closed", |_, app| app.windows().len() == 1);
+    let db = Store::open(harness.root.path().join("data-v1/learning.sqlite")).unwrap();
+    assert_eq!(db.study_candidates().unwrap().len(), 1);
+    assert_eq!(db.list_cards().unwrap().len(), 1);
+    cx.update_window(harness.window, |_, window, app| {
+        window.click("undo-save-candidate", app);
+    })
+    .unwrap();
+    harness.wait_window(cx, harness.window, "candidate capture undone", |window| {
+        window.try_find("undo-save-candidate").is_none()
+    });
+    assert!(db.study_candidates().unwrap().is_empty());
     harness.close(cx);
 }
 
@@ -223,7 +218,7 @@ fn transcript_drag_preserves_selection_cue_save_opens_directly_and_shift_click_s
         ..template.clone()
     })
     .collect();
-    Store::open(harness.root.path().join("learning.sqlite"))
+    Store::open(harness.root.path().join("data-v1/learning.sqlite"))
         .unwrap()
         .set_segments("ui-media", &cues)
         .unwrap();
@@ -274,56 +269,23 @@ fn transcript_drag_preserves_selection_cue_save_opens_directly_and_shift_click_s
         window.click("cue-save-c1", app);
     })
     .unwrap();
-    harness.wait(cx, "SourceForm opened from cue-save", |_, app| {
-        secondary_window(&harness, app).is_some()
-    });
-    cx.update_window(harness.window, |_, window, app| {
-        window.render_frame(app);
-        assert!(
-            window
-                .try_find("study-page-transcript")
-                .is_some_and(|node| node.visible()),
-            "cue-save must open SourceForm directly without leaving Transcript"
-        );
-        assert!(window.try_find("study-page-meaning").is_none());
-    })
-    .unwrap();
-
-    let dialog = cx
-        .read(|app| secondary_window(&harness, app))
-        .expect("SourceForm dialog window");
     harness.wait_window(
         cx,
-        dialog,
-        "SourceForm ready with multi-cue draft",
+        harness.window,
+        "multi-cue candidate saved in Study",
         |window| {
             window
-                .try_find("save-source")
-                .is_some_and(|node| node.disabled() != Some(true))
-                && window
-                    .try_find_by_label("Example and original context")
-                    .is_some_and(|node| node.visible())
+                .try_find("undo-save-candidate")
+                .is_some_and(|node| node.visible())
         },
     );
-    cx.simulate_window_resize(dialog, size(px(640.), px(980.)));
-    cx.update_window(dialog, |_, window, app| {
-        window.render_frame(app);
-        click_textarea_by_label(window, "Example and original context", app);
-        let focused = window
-            .focused_input(app)
-            .expect("focused example textarea in SourceForm");
-        let ex = textarea_value(&focused, app);
-        assert!(
-            ex.contains("First") && ex.contains("Third"),
-            "Shift+click multi-cue example should include c1..=c3, got {ex:?}"
-        );
-        window.click("close-source", app);
-    })
-    .unwrap();
-    harness.wait(cx, "SourceForm closed after Shift+click check", |_, app| {
-        app.windows().len() == 1
-    });
-
+    let db = Store::open(harness.root.path().join("data-v1/learning.sqlite")).unwrap();
+    let candidates = db.study_candidates().unwrap();
+    assert_eq!(candidates.len(), 1);
+    assert_eq!(candidates[0].draft.source_cues.len(), 3);
+    assert!(candidates[0].draft.fields["example"].contains("First"));
+    assert!(candidates[0].draft.fields["example"].contains("Third"));
+    assert_eq!(cx.read(|app| app.windows().len()), 1);
     // 2. Drag across cue-accessible-text-c1 (>= 5 px): creates TextSelection and stays on Transcript.
     cx.update_window(harness.window, |_, window, app| {
         window.render_frame(app);
@@ -387,7 +349,7 @@ fn source_form_focus_quick_fill_and_ctrl_enter_respects_ime(cx: &mut TestAppCont
         ..template.clone()
     })
     .collect();
-    Store::open(harness.root.path().join("learning.sqlite"))
+    Store::open(harness.root.path().join("data-v1/learning.sqlite"))
         .unwrap()
         .set_segments("ui-media", &cues)
         .unwrap();
@@ -403,10 +365,18 @@ fn source_form_focus_quick_fill_and_ctrl_enter_respects_ime(cx: &mut TestAppCont
 
     // 1. Open phrase SourceForm without preselection on c2 -> initial focus lands on source-term,
     // source-preview-audio is visible, and source-use-example fills term.
-    cx.update_window(harness.window, |_, window, app| {
-        window.click("cue-save-c2", app);
-    })
-    .unwrap();
+    // Existing unfinished phrase forms still support quick fill and accessible focus.
+    harness.update(cx, |root, _, cx| {
+        crate::ui::source_form::open_with_term(
+            root.session.clone(),
+            root.sources.clone(),
+            "phrase",
+            vec![cues[1].clone()],
+            None,
+            cx,
+        )
+        .unwrap();
+    });
     harness.wait(cx, "SourceForm window opened", |_, app| {
         secondary_window(&harness, app).is_some()
     });
@@ -490,6 +460,19 @@ fn source_form_focus_quick_fill_and_ctrl_enter_respects_ime(cx: &mut TestAppCont
             selected
         })
         .unwrap();
+    harness.wait_window(cx, harness.window, "partial selection saved", |window| {
+        window.try_find("undo-save-candidate").is_some()
+    });
+    let captured = Store::open(harness.root.path().join("data-v1/learning.sqlite"))
+        .unwrap()
+        .study_candidates()
+        .unwrap()
+        .remove(0);
+    assert_eq!(captured.draft.fields["term"], selected);
+    harness.update(cx, |root, _, cx| {
+        crate::ui::source_form::open_saved(root.session.clone(), root.sources.clone(), captured, cx)
+            .unwrap()
+    });
     harness.wait(cx, "prefilled SourceForm opened", |_, app| {
         secondary_window(&harness, app).is_some()
     });
@@ -623,7 +606,10 @@ fn review_and_cards_source_jumps_record_study_target(cx: &mut TestAppContext) {
                 |window, app| {
                     let s = session.clone();
                     let e = editors.clone();
-                    app.new(|cx| super::super::cards::CardsView::new(s, e, review_mode, window, cx))
+                    let sources = harness.view.read(app).sources.clone();
+                    app.new(|cx| {
+                        super::super::cards::CardsView::new(s, e, sources, review_mode, window, cx)
+                    })
                 },
             )
             .unwrap()
@@ -674,7 +660,7 @@ fn review_intervals_undo_scope_card_audio_and_autoplay_setting(cx: &mut TestAppC
     std::fs::write(&fr_file, b"French media fixture").unwrap();
     std::fs::write(&clip_file, b"Audio clip fixture").unwrap();
     {
-        let mut store = Store::open(harness.root.path().join("learning.sqlite")).unwrap();
+        let mut store = Store::open(harness.root.path().join("data-v1/learning.sqlite")).unwrap();
         store
             .put_media(&Media {
                 id: "ui-media-fr".into(),
@@ -695,6 +681,7 @@ fn review_intervals_undo_scope_card_audio_and_autoplay_setting(cx: &mut TestAppC
             })
             .unwrap();
         let fr_cue = SubtitleSegment {
+            reading: None,
             timing_precision: "cue".into(),
             id: "fr-cue".into(),
             media_id: "ui-media-fr".into(),
@@ -839,7 +826,7 @@ fn review_intervals_undo_scope_card_audio_and_autoplay_setting(cx: &mut TestAppC
 
     // Concurrent text edit while at review-complete, then undo with 'z' -> schedule reverts & text edit remains!
     {
-        let store = Store::open(harness.root.path().join("learning.sqlite")).unwrap();
+        let store = Store::open(harness.root.path().join("data-v1/learning.sqlite")).unwrap();
         let mut card = store.card_edit_state("card-fr").unwrap().card;
         card.meaning = "hello updated concurrently".into();
         store.put_card(&card).unwrap();

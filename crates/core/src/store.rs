@@ -18,6 +18,9 @@ pub use management::CardEditState;
 pub use transcript_publication::{TranscriptPublicationRange, TranscriptPublicationReport};
 pub use transcript_ranges::TranscriptRangeEdit;
 
+// Must match TranscriptReading::key plus the stable ID tie-break used for in-memory projections.
+const SUBTITLE_READING_ORDER: &str = "COALESCE(json_extract(data,'$.reading.submissionStartMs'),start_ms),COALESCE(json_extract(data,'$.reading.ordinal'),0),id";
+
 /// Learning data only. Credentials, executable selections and charge ledgers live elsewhere.
 pub struct Store {
     pub(crate) conn: Connection,
@@ -31,6 +34,11 @@ impl Store {
         }
         let conn = Connection::open(&path)?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        let version: u32 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        ensure!(
+            version <= 1,
+            "Learning data was created by a newer application"
+        );
         conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;
             CREATE TABLE IF NOT EXISTS media (id TEXT PRIMARY KEY, data TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS segments (id TEXT PRIMARY KEY, media_id TEXT NOT NULL REFERENCES media(id) ON DELETE CASCADE, start_ms INTEGER NOT NULL, data TEXT NOT NULL);
@@ -43,6 +51,7 @@ impl Store {
             CREATE TABLE IF NOT EXISTS transcript_adoptions (job_id TEXT PRIMARY KEY, job_digest TEXT NOT NULL, draft_digest TEXT NOT NULL, previous_segments_json TEXT NOT NULL, adopted_at TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS subtitle_versions (id TEXT PRIMARY KEY, media_id TEXT NOT NULL REFERENCES media(id) ON DELETE CASCADE, data TEXT NOT NULL);
             PRAGMA user_version=1;")?;
+        conn.execute_batch(&format!("CREATE INDEX IF NOT EXISTS segments_reading_order ON segments(media_id,{SUBTITLE_READING_ORDER})"))?;
         transcript_ranges::initialize(&conn)?;
         draft_study::initialize(&conn)?;
         editor_drafts::initialize(&conn)?;
@@ -105,6 +114,11 @@ pub fn subtitle_revision(segments: &[SubtitleSegment]) -> Result<String> {
                 .collect::<Vec<_>>(),
         )?);
     }
+    if segments.iter().any(|s| s.reading.is_some()) {
+        bytes.extend(serde_json::to_vec(
+            &segments.iter().map(|s| s.reading).collect::<Vec<_>>(),
+        )?);
+    }
     Ok(format!("{:x}", Sha256::digest(bytes)))
 }
 pub fn validate_transcript_range(
@@ -145,7 +159,11 @@ pub fn validate_segment(s: &SubtitleSegment) -> Result<()> {
         "invalid subtitle timing precision"
     );
     ensure!(
-        s.start_ms < s.end_ms && s.end_ms < 360_000_000_000,
+        s.start_ms < s.end_ms
+            && s.end_ms < 360_000_000_000
+            && s.reading
+                .is_none_or(|r| r.submission_end_ms < 360_000_000_000
+                    && r.valid_for(s.start_ms, s.end_ms, &s.timing_precision)),
         "invalid subtitle range"
     );
     ensure!(

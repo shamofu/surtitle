@@ -99,20 +99,10 @@ fn fixture_path(
             preferences.credential_id.is_none()
                 && preferences.openai_credential_id.is_none()
                 && !preferences.settings.credential_configured
-                && !preferences.settings.openai.credential_configured
-                && preferences.settings.daily_budget_usd == 0.,
-            "Transfer fixture requires a zero-budget profile without credentials"
+                && !preferences.settings.openai.credential_configured,
+            "Transfer fixture requires an isolated profile without credentials"
         );
     }
-    ensure!(
-        state.ai.budget()? == surtitle_ai::BudgetLimits::default(),
-        "Transfer fixture requires a zero-budget ledger"
-    );
-    ensure!(
-        state.ai.budget_for(surtitle_core::AiProvider::Openai)?
-            == surtitle_ai::BudgetLimits::default(),
-        "Transfer fixture requires a zero-budget OpenAI ledger"
-    );
     ensure!(
         format.is_none_or(|value| value == "zip"),
         "Transfer fixture supports only ZIP"
@@ -179,19 +169,6 @@ mod tests {
             Some("synthetic-placeholder".into());
         assert!(selected(Some("zip"), root, preset).is_err());
         state.preferences.test_value().unwrap().credential_id = None;
-        state
-            .preferences
-            .test_value()
-            .unwrap()
-            .settings
-            .daily_budget_usd = 1.;
-        assert!(selected(Some("zip"), root, preset).is_err());
-        state
-            .preferences
-            .test_value()
-            .unwrap()
-            .settings
-            .daily_budget_usd = 0.;
         std::fs::write(
             state.root.join("e2e-transfer/learning.zip"),
             b"existing destination",

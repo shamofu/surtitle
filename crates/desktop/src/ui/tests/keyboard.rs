@@ -53,7 +53,7 @@ fn review_revealed_text_has_the_values_used_by_native_accessible_names(cx: &mut 
         .unwrap()
         .card;
     card.explanation = Some("自宅にいるように安心する表現。".into());
-    Store::open(harness.root.path().join("learning.sqlite"))
+    Store::open(harness.root.path().join("data-v1/learning.sqlite"))
         .unwrap()
         .put_card(&card)
         .unwrap();
@@ -95,7 +95,7 @@ fn review_rating_focus_advances_to_the_next_prompt_and_completion(cx: &mut TestA
     next.id = "ui-card-next".into();
     next.term = "Next review prompt".into();
     next.due_at = "2001-01-01T00:00:00Z".into();
-    Store::open(harness.root.path().join("learning.sqlite"))
+    Store::open(harness.root.path().join("data-v1/learning.sqlite"))
         .unwrap()
         .put_card(&next)
         .unwrap();
@@ -160,7 +160,8 @@ fn review_rating_completion_does_not_take_focus_moved_to_navigation_while_pendin
     let harness = Harness::open(cx);
     harness.route(cx, "review");
     // Delay the actual durable rating, not its UI callback or a mock service.
-    let writer = rusqlite::Connection::open(harness.root.path().join("learning.sqlite")).unwrap();
+    let writer =
+        rusqlite::Connection::open(harness.root.path().join("data-v1/learning.sqlite")).unwrap();
     writer.execute_batch("BEGIN IMMEDIATE").unwrap();
     cx.update_window(harness.window, |_, window, app| {
         window.press("space", app);

@@ -45,17 +45,3 @@ pub(super) async fn list_models(root: &Path, mut args: Arguments) -> Result<Valu
         .map_err(ai_error)?;
     Ok(json!({"models":models,"location":location,"generationRequests":0}))
 }
-
-pub(super) async fn lookup_price(root: &Path, mut args: Arguments) -> Result<Value> {
-    let id = args.string("--credential-id")?;
-    let location = args.string("--location")?;
-    let model = args.string("--model-id")?;
-    args.finish()?;
-    let context = Context::open(root)?;
-    let discovery = VertexDiscovery::new(context.vault).map_err(ai_error)?;
-    let pricing = discovery
-        .pricing(&id, &model, &location)
-        .await
-        .map_err(ai_error)?;
-    Ok(json!({"pricing":pricing,"modelId":model,"location":location,"generationRequests":0}))
-}

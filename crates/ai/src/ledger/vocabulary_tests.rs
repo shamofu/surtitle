@@ -18,45 +18,69 @@ fn plan(count: usize) -> PreparedJob {
 }
 
 fn approve(store: &AiStore, plan: PreparedJob) -> (JobQuote, String) {
-    super::tests::enable(store);
     let quote = store.prepare(plan).unwrap();
     let approval = store
-        .approve_scope_with_retry(&quote.id, &quote.digest, false, true, None)
+        .approve_scope_with_retry(&quote.id, &quote.digest, true, None)
         .unwrap();
     (quote, approval)
 }
 
 fn reserve(store: &AiStore, quote: &JobQuote, approval: &str) -> ReservedRequest {
-    let request = store
-        .reserve_next_scoped(&quote.id, approval)
-        .unwrap()
-        .unwrap();
-    store.validate_dispatch(&request).unwrap();
-    request
+    loop {
+        match store.reserve_next_scoped(&quote.id, approval) {
+            Err(AiError::PacingWaiting(at)) => store.set_test_time(at),
+            Ok(Some(request)) => {
+                store.validate_dispatch(&request).unwrap();
+                return request;
+            }
+            other => panic!("unexpected reservation: {other:?}"),
+        }
+    }
 }
 
 fn settle(store: &AiStore, request: &ReservedRequest, rejected: bool) {
     let usage = json!({"promptTokenCount": 10, "candidatesTokenCount": 10});
     if rejected {
         store
-            .settle_rejected(
-                request,
-                Some(42),
-                &usage,
-                OutputFailureReason::InvalidFields,
-            )
+            .settle_rejected(request, &usage, OutputFailureReason::InvalidFields)
             .unwrap();
     } else {
         store
             .settle(
                 &request.attempt_id,
-                42,
                 &usage,
                 Some(&ParsedOutput::Vocabulary { items: vec![] }),
                 None,
             )
             .unwrap();
     }
+}
+
+#[test]
+fn mixed_history_preserves_reported_zero_unreported_and_unknown_across_restart() {
+    let (directory, store) = super::tests::store();
+    let (quote, approval) = approve(&store, plan(3));
+    let output = ParsedOutput::Vocabulary { items: vec![] };
+    let zero = json!({"promptTokenCount":0,"candidatesTokenCount":0});
+    for usage in [Some(&zero), None] {
+        let request = reserve(&store, &quote, &approval);
+        store
+            .settle_valid_output(&request.attempt_id, usage, &output)
+            .unwrap();
+    }
+    let in_flight = reserve(&store, &quote, &approval);
+    let expected = UsageTotals {
+        started_sends: 3,
+        token_reports: 1,
+        unreported_sends: 1,
+        ..Default::default()
+    };
+    assert_eq!(store.quote(&quote.id).unwrap().usage, expected);
+    store.mark_unknown(&in_flight.attempt_id).unwrap();
+    let reopened = AiStore::open(directory.path().join("ai.db")).unwrap();
+    let summary = reopened.summary_for(quote.execution.provider).unwrap();
+    assert_eq!(summary.totals, expected);
+    assert_eq!(summary.unknown_attempts.len(), 1);
 }
 
 #[test]
@@ -98,10 +122,6 @@ fn rejected_batches_are_skipped_once_and_drained_work_never_remains_running() {
                 in_flight: 0
             }
         );
-        assert_eq!(
-            store.summary().unwrap().monthly_actual_charged_microusd,
-            126
-        );
         let attempts: u32 = store
             .connect()
             .unwrap()
@@ -113,7 +133,7 @@ fn rejected_batches_are_skipped_once_and_drained_work_never_remains_running() {
 }
 
 #[test]
-fn separate_approval_retries_only_rejected_batches_and_retains_previous_charges() {
+fn separate_approval_retries_only_rejected_batches_and_retains_previous_usage() {
     let (_directory, store) = super::tests::store();
     let (quote, approval) = approve(&store, plan(3));
     for failed in [false, true, false] {
@@ -121,16 +141,12 @@ fn separate_approval_retries_only_rejected_batches_and_retains_previous_charges(
     }
     assert_eq!(store.quote(&quote.id).unwrap().remaining_ordinals, [1]);
     let next = store
-        .reapprove_scope_with_retry(&quote.id, &quote.digest, false, true, None)
+        .reapprove_scope_with_retry(&quote.id, &quote.digest, true, None)
         .unwrap();
     let request = reserve(&store, &quote, &next);
     assert_eq!(request.ordinal, 1);
     settle(&store, &request, false);
     assert_eq!(store.quote(&quote.id).unwrap().state, "completed");
-    assert_eq!(
-        store.summary().unwrap().monthly_actual_charged_microusd,
-        168
-    );
 }
 
 #[test]
@@ -204,12 +220,11 @@ fn skip_policy_survives_execution_changes_allows_translation_and_rejects_audio()
 
 #[test]
 fn unsettled_or_over_budget_rejections_never_allow_the_next_request() {
-    for block in ["unknown", "tokens", "cost", "usage", "paused", "cancelled"] {
+    for block in ["unknown", "tokens", "usage", "paused", "cancelled"] {
         let (_directory, store) = super::tests::store();
         let (quote, approval) = approve(&store, plan(2));
         let request = reserve(&store, &quote, &approval);
         let mut usage = json!({"promptTokenCount": 10, "candidatesTokenCount": 10});
-        let mut cost = 42;
         match block {
             "unknown" => {
                 store.mark_unknown(&request.attempt_id).unwrap();
@@ -220,19 +235,13 @@ fn unsettled_or_over_budget_rejections_never_allow_the_next_request() {
                         usage["candidatesTokenCount"] =
                             json!(request.execution.max_output_tokens + 1)
                     }
-                    "cost" => cost = request.reserved_microusd.unwrap() + 1,
                     "usage" => usage = json!({}),
                     "paused" => store.pause(&quote.id).unwrap(),
                     "cancelled" => store.cancel(&quote.id).unwrap(),
                     _ => unreachable!(),
                 }
                 store
-                    .settle_rejected(
-                        &request,
-                        Some(cost),
-                        &usage,
-                        OutputFailureReason::InvalidFields,
-                    )
+                    .settle_rejected(&request, &usage, OutputFailureReason::InvalidFields)
                     .unwrap();
             }
         }
@@ -245,27 +254,24 @@ fn unsettled_or_over_budget_rejections_never_allow_the_next_request() {
 }
 
 #[test]
-fn unpriced_but_known_usage_can_continue_within_the_approved_scope() {
+fn known_usage_can_continue_within_the_approved_scope() {
     let (_directory, store) = super::tests::store();
     let original = plan(2);
-    let mut execution = original.execution.clone();
-    execution.price = None;
+    let execution = original.execution.clone();
     let quote = store
         .prepare(original.with_execution(execution).unwrap())
         .unwrap();
     let approval = store
-        .approve_scope_with_retry(&quote.id, &quote.digest, true, true, None)
+        .approve_scope_with_retry(&quote.id, &quote.digest, true, None)
         .unwrap();
     let request = reserve(&store, &quote, &approval);
     store
         .settle_rejected(
             &request,
-            None,
             &json!({"promptTokenCount":10,"candidatesTokenCount":10}),
             OutputFailureReason::InvalidFields,
         )
         .unwrap();
     assert_eq!(store.quote(&quote.id).unwrap().state, "approved");
     assert_eq!(reserve(&store, &quote, &approval).ordinal, 1);
-    assert_eq!(store.summary().unwrap().unpriced_attempts, 2);
 }

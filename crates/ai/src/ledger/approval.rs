@@ -1,48 +1,16 @@
 //! Preparation, explicit approval, and job lifecycle changes.
-use super::accounting::{check_budget, has_unknown_attempt, read_job};
-use super::{audit, AiStore, BudgetLimits, JobQuote};
-use crate::{AiError, AiProvider, PreparedJob, Result};
+use super::accounting::{has_unknown_attempt, read_job};
+use super::{audit, AiStore, JobQuote};
+use crate::{AiError, PreparedJob, Result};
 use rusqlite::{params, OptionalExtension, TransactionBehavior};
 
 struct ApprovalOptions {
     retry: bool,
-    acknowledge_unpriced: bool,
     acknowledge_unqualified: bool,
     retry_policy_version: Option<u32>,
 }
 
 impl AiStore {
-    pub fn set_budget(&self, value: BudgetLimits) -> Result<()> {
-        self.set_budget_for(AiProvider::Vertex, value)
-    }
-
-    pub fn set_budget_for(&self, provider: AiProvider, value: BudgetLimits) -> Result<()> {
-        for n in [
-            value.per_job_microusd,
-            value.daily_microusd,
-            value.monthly_microusd,
-        ] {
-            if n > 1_000_000_000_000 {
-                return Err(AiError::Invalid("Budget exceeds supported range".into()));
-            }
-        }
-        let mut conn = self.connect()?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute(
-            "UPDATE ai_provider_settings SET limits_json=? WHERE provider=?",
-            params![serde_json::to_string(&value)?, provider.as_str()],
-        )?;
-        audit(
-            &tx,
-            self.now_ms(),
-            "budget_changed",
-            None,
-            &serde_json::to_string(&serde_json::json!({"provider":provider,"limits":value}))?,
-        )?;
-        tx.commit()?;
-        Ok(())
-    }
-
     pub fn prepare(&self, plan: PreparedJob) -> Result<JobQuote> {
         self.prepare_at(plan, self.now_ms())
     }
@@ -63,8 +31,8 @@ impl AiStore {
             id
         } else {
             let id = uuid::Uuid::new_v4().to_string();
-            tx.execute("INSERT INTO ai_jobs(id,digest,plan_json,created_at_ms,quote_expires_at_ms) VALUES (?,?,?,?,?)",
-                params![id, digest, serde_json::to_string(&plan)?, at, at + 30 * 60 * 1000])?;
+            tx.execute("INSERT INTO ai_jobs(id,digest,plan_json,created_at_ms,quote_expires_at_ms,provider) VALUES (?,?,?,?,?,?)",
+                params![id, digest, serde_json::to_string(&plan)?, at, at + 30 * 60 * 1000, plan.provider().as_str()])?;
             for ordinal in 0..plan.requests.len() {
                 tx.execute(
                     "INSERT INTO ai_requests(job_id,ordinal) VALUES (?,?)",
@@ -106,7 +74,7 @@ impl AiStore {
     }
 
     /// Explicitly approve another attempt after reviewing its new reservation. Completed
-    /// requests are never replayed. Unknown costs must be acknowledged separately first.
+    /// requests are never replayed. Unknown outcomes must be acknowledged separately first.
     pub fn reapprove(&self, job_id: &str, expected_digest: &str) -> Result<()> {
         self.approve_at(job_id, expected_digest, self.now_ms(), true)
     }
@@ -115,7 +83,6 @@ impl AiStore {
         &self,
         job_id: &str,
         digest: &str,
-        acknowledge_unpriced: bool,
         acknowledge_unqualified: bool,
     ) -> Result<()> {
         self.approve_scoped_at(
@@ -123,7 +90,6 @@ impl AiStore {
             digest,
             self.now_ms(),
             false,
-            acknowledge_unpriced,
             acknowledge_unqualified,
         )
     }
@@ -132,17 +98,9 @@ impl AiStore {
         &self,
         job_id: &str,
         digest: &str,
-        acknowledge_unpriced: bool,
         acknowledge_unqualified: bool,
     ) -> Result<()> {
-        self.approve_scoped_at(
-            job_id,
-            digest,
-            self.now_ms(),
-            true,
-            acknowledge_unpriced,
-            acknowledge_unqualified,
-        )
+        self.approve_scoped_at(job_id, digest, self.now_ms(), true, acknowledge_unqualified)
     }
 
     pub(super) fn approve_at(
@@ -152,7 +110,7 @@ impl AiStore {
         at: i64,
         retry: bool,
     ) -> Result<()> {
-        self.approve_scoped_at(job_id, digest, at, retry, false, true)
+        self.approve_scoped_at(job_id, digest, at, retry, true)
     }
 
     fn approve_scoped_at(
@@ -161,7 +119,6 @@ impl AiStore {
         expected_digest: &str,
         at: i64,
         retry: bool,
-        acknowledge_unpriced: bool,
         acknowledge_unqualified: bool,
     ) -> Result<()> {
         self.approve_retry_scoped_at(
@@ -170,7 +127,7 @@ impl AiStore {
             at,
             ApprovalOptions {
                 retry,
-                acknowledge_unpriced,
+
                 acknowledge_unqualified,
                 retry_policy_version: None,
             },
@@ -184,7 +141,6 @@ impl AiStore {
         &self,
         job_id: &str,
         digest: &str,
-        acknowledge_unpriced: bool,
         acknowledge_unqualified: bool,
         retry_policy_version: Option<u32>,
     ) -> Result<String> {
@@ -194,7 +150,6 @@ impl AiStore {
             self.now_ms(),
             ApprovalOptions {
                 retry: false,
-                acknowledge_unpriced,
                 acknowledge_unqualified,
                 retry_policy_version,
             },
@@ -205,7 +160,6 @@ impl AiStore {
         &self,
         job_id: &str,
         digest: &str,
-        acknowledge_unpriced: bool,
         acknowledge_unqualified: bool,
         retry_policy_version: Option<u32>,
     ) -> Result<String> {
@@ -215,7 +169,6 @@ impl AiStore {
             self.now_ms(),
             ApprovalOptions {
                 retry: true,
-                acknowledge_unpriced,
                 acknowledge_unqualified,
                 retry_policy_version,
             },
@@ -231,7 +184,6 @@ impl AiStore {
     ) -> Result<String> {
         let ApprovalOptions {
             retry,
-            acknowledge_unpriced,
             acknowledge_unqualified,
             retry_policy_version,
         } = options;
@@ -254,7 +206,6 @@ impl AiStore {
             || ["approved", "completed", "cancelled"].contains(&state.as_str())
             || at > expiry
             || !acknowledge_unqualified
-            || (plan.execution.price.is_none() && !acknowledge_unpriced)
         {
             return Err(AiError::ApprovalRequired);
         }
@@ -284,27 +235,11 @@ impl AiStore {
         )? as u64;
         if pending == 0 {
             return Err(AiError::Invalid(
-                "All provider requests already completed; no paid retry is needed".into(),
+                "All provider requests already completed; no retry is needed".into(),
             ));
         }
-        let mut pending_cost = 0u64;
-        for estimate in plan.estimates()? {
-            let completed: bool = tx.query_row(
-                "SELECT state='completed' FROM ai_requests WHERE job_id=? AND ordinal=?",
-                params![job_id, estimate.ordinal],
-                |r| r.get(0),
-            )?;
-            if !completed {
-                pending_cost = pending_cost
-                    .checked_add(estimate.estimated_max_microusd.unwrap_or(0))
-                    .ok_or_else(|| AiError::Invalid("Cost overflow".into()))?;
-            }
-        }
-        if plan.execution.price.is_some() {
-            check_budget(&tx, job_id, pending_cost, at)?;
-        }
         #[cfg(feature = "development-validation")]
-        self.check_development_budget(&tx, pending_cost, true)?;
+        self.check_development_scope(&tx, true)?;
         let previous: u64 = tx.query_row(
             "SELECT COUNT(*) FROM ai_attempts WHERE job_id=?",
             [job_id],
@@ -313,7 +248,7 @@ impl AiStore {
         let approval_id = uuid::Uuid::new_v4().to_string();
         let approval = serde_json::json!({"digest":digest,"max_attempts":previous + pending * u64::from(max_retries + 1),
             "approval_id":approval_id,"retry_policy_version":retry_policy_version,
-            "acknowledge_unpriced":acknowledge_unpriced,"acknowledge_unqualified":acknowledge_unqualified});
+            "acknowledge_unqualified":acknowledge_unqualified});
         if retry {
             tx.execute("UPDATE ai_requests SET state='pending',error_code=NULL WHERE job_id=? AND state IN ('failed','needs_review')",[job_id])?;
         }
@@ -348,18 +283,23 @@ impl AiStore {
     }
 
     fn stop(&self, job_id: &str, state: &str) -> Result<()> {
-        let conn = self.connect()?;
-        conn.execute(
-            "UPDATE ai_jobs SET state=? WHERE id=? AND state NOT IN ('completed','cancelled')",
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let changed=tx.execute(
+            "UPDATE ai_jobs SET state=? WHERE id=? AND deleted_at_ms IS NULL AND state NOT IN ('completed','cancelled')",
             params![state, job_id],
         )?;
+        if changed == 0 {
+            return Ok(());
+        }
         audit(
-            &conn,
+            &tx,
             self.now_ms(),
             state,
             Some(job_id),
-            "In-flight requests can still accrue charges",
+            "The provider may finish an in-flight request",
         )?;
+        tx.commit()?;
         Ok(())
     }
 }

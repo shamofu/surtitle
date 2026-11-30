@@ -18,7 +18,10 @@ pub(crate) enum WindowAction {
 
 #[derive(Debug, Clone)]
 pub(crate) enum DesktopEvent {
-    PreparationProgress(surtitle_ai::PreparationProgress),
+    PreparationProgress {
+        operation_id: String,
+        progress: surtitle_ai::PreparationProgress,
+    },
     DataChanged(crate::application::changes::DataChange),
     AiRuntime(crate::application::ai::runtime::RuntimeSnapshot),
     PlayerState(crate::player::PlayerState),

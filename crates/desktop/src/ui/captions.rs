@@ -107,6 +107,7 @@ mod tests {
             end_ms: end,
             text: id.into(),
             translation: None,
+            reading: None,
             timing_precision: "cue".into(),
             status: "confirmed".into(),
             review_issues: vec![],

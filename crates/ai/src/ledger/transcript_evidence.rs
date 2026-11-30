@@ -4,9 +4,9 @@ use super::*;
 use crate::{sha256_bytes, vertex::parse_response};
 use serde_json::{json, Value};
 
-const MAX_EVIDENCE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_EVIDENCE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_TEXT_BYTES: usize = 1024 * 1024;
-const PARSER_REVISION: &str = "transcript-response-v2";
+const PARSER_REVISION: &str = "transcript-response-v4";
 
 pub(super) fn initialize(conn: &Connection) -> Result<()> {
     conn.execute_batch(
@@ -90,6 +90,10 @@ pub struct TranscriptResultReview {
     pub evidence_sha256: Option<String>,
     pub evidence: Option<TranscriptEvidence>,
     pub reparses: Vec<TranscriptReparse>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timing_diagnostics: Option<crate::TranscriptTimingDiagnostics>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_rows: Option<Vec<crate::GeneratedCue>>,
 }
 
 fn audio(task: &RequestTask) -> Option<&crate::AudioAttachment> {
@@ -143,8 +147,11 @@ fn sanitize(provider: crate::AiProvider, response: &Value) -> (Value, bool) {
     {
         out["modelVersion"] = json!(version);
     }
-    if response.get("usageMetadata").is_some() {
-        out["usageMetadata"] = crate::vertex::sanitized_usage(&response["usageMetadata"]);
+    if let Some(usage) = response
+        .get("usageMetadata")
+        .filter(|value| !value.is_null())
+    {
+        out["usageMetadata"] = crate::vertex::sanitized_usage(usage);
     }
     if let Some(candidates) = response.get("candidates") {
         out["candidates"] = if let Some(candidates) = candidates.as_array().filter(|a| a.len() <= 8)
@@ -224,7 +231,10 @@ fn sanitize(provider: crate::AiProvider, response: &Value) -> (Value, bool) {
                                                     if let Some(words) = tx.get("words") {
                                                         tx_out["words"] = if let Some(words) = words
                                                             .as_array()
-                                                            .filter(|w| w.len() <= 20_000)
+                                                            .filter(|w| {
+                                                                w.len()
+                                                                    <= crate::transcribe::MAX_TRANSCRIBE_WORDS
+                                                            })
                                                         {
                                                             Value::Array(
                                                                 words
@@ -487,6 +497,31 @@ impl AiStore {
             .ok_or_else(invalid)
     }
 
+    pub fn transcript_comparison(
+        &self,
+        job_id: &str,
+        ordinal: u32,
+    ) -> Result<TranscriptResultReview> {
+        let mut result = self.transcript_result_detail(job_id, ordinal)?;
+        if let Some(ParsedOutput::Transcript { cues }) = self.response(job_id, ordinal)? {
+            result.original_rows = Some(cues);
+        }
+        let plan = self.prepared_job(job_id)?;
+        if let (
+            crate::AiProvider::Vertex,
+            Some(RequestTask::TranscribePreview { audio, .. }),
+            Some(evidence),
+        ) = (
+            plan.execution.provider,
+            plan.requests.get(ordinal as usize),
+            result.evidence.as_ref().filter(|e| e.complete),
+        ) {
+            result.timing_diagnostics =
+                crate::diagnose_transcribe_response(audio.duration_ms, &evidence.response);
+        }
+        Ok(result)
+    }
+
     fn read_transcript_result_reviews(
         &self,
         job_id: &str,
@@ -513,6 +548,8 @@ impl AiStore {
                 evidence_sha256: None,
                 evidence: None,
                 reparses: Vec::new(),
+                timing_diagnostics: None,
+                original_rows: None,
             };
             if let Some((attempt, attempt_state)) = latest {
                 let exists: bool = conn.query_row(
@@ -643,25 +680,32 @@ impl AiStore {
             "UPDATE ai_transcript_reparses SET selected=0 WHERE attempt_id=?",
             [&evidence.attempt_id],
         )?;
-        tx.execute(
-            "UPDATE ai_transcript_reparses SET selected=1 WHERE id=?",
-            [candidate_id],
+        let selected = tx.execute(
+            "UPDATE ai_transcript_reparses SET selected=1 WHERE id=? AND attempt_id=(
+                SELECT id FROM ai_attempts WHERE job_id=? AND ordinal=? ORDER BY created_at_ms DESC,rowid DESC LIMIT 1
+             ) AND attempt_id=?",
+            params![candidate_id, job_id, ordinal, evidence.attempt_id],
         )?;
+        if selected != 1 {
+            return Err(invalid());
+        }
         // Local recovery completes the request's work without rewriting the
-        // original response, settled attempt, charge, or usage. Quote and
+        // original response, settled attempt or usage. Quote and
         // dispatch already exclude completed requests, so it cannot be resent.
         let in_flight: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM ai_attempts WHERE job_id=? AND (state='reserved' OR (ordinal=? AND state='unknown')))",
-            params![job_id, ordinal], |row| row.get(0),
+            "SELECT EXISTS(SELECT 1 FROM ai_attempts WHERE job_id=? AND state IN ('reserved','unknown')) OR EXISTS(SELECT 1 FROM ai_jobs WHERE id=? AND state='approved')",
+            params![job_id, job_id], |row| row.get(0),
         )?;
         if in_flight {
             return Err(AiError::InFlight);
         }
-        tx.execute(
-            "UPDATE ai_requests SET state='completed',error_code=NULL WHERE job_id=? AND ordinal=?",
+        let recovered = tx.execute(
+            "UPDATE ai_requests SET state='completed',error_code=NULL WHERE job_id=? AND ordinal=? AND response_json IS NULL AND state<>'completed'",
             params![job_id, ordinal],
         )?;
-        tx.execute("UPDATE ai_jobs SET state='completed' WHERE id=? AND state!='cancelled' AND NOT EXISTS(SELECT 1 FROM ai_requests WHERE job_id=? AND state!='completed')", params![job_id, job_id])?;
+        if recovered > 0 {
+            tx.execute("UPDATE ai_jobs SET state='completed' WHERE id=? AND state!='cancelled' AND NOT EXISTS(SELECT 1 FROM ai_requests WHERE job_id=? AND state!='completed')", params![job_id, job_id])?;
+        }
         tx.commit()?;
         Ok(())
     }
@@ -671,12 +715,31 @@ impl AiStore {
         job_id: &str,
         ordinal: u32,
     ) -> Result<Option<ParsedOutput>> {
+        let selected: bool = self.connect()?.query_row(
+            "SELECT EXISTS(SELECT 1 FROM ai_transcript_reparses r JOIN ai_attempts a ON r.attempt_id=a.id WHERE a.job_id=? AND a.ordinal=? AND r.selected=1)",
+            params![job_id, ordinal], |row| row.get(0))?;
+        if !selected {
+            return Ok(None);
+        }
         let review = self.transcript_result_detail(job_id, ordinal)?;
         let Some(candidate) = review.reparses.iter().find(|c| c.selected) else {
             return Ok(None);
         };
         self.validate_transcript_candidate(job_id, ordinal, &review, candidate)?;
         Ok(candidate.output.clone())
+    }
+
+    /// Recovered requests have no original result that a background publisher
+    /// may adopt. Their selected candidate still needs explicit local application.
+    pub fn has_selected_recovery(&self, job: &str) -> Result<bool> {
+        Ok(self.connect()?.query_row(
+            "SELECT EXISTS(SELECT 1 FROM ai_transcript_reparses r
+             JOIN ai_attempts a ON a.id=r.attempt_id
+             JOIN ai_requests q ON q.job_id=a.job_id AND q.ordinal=a.ordinal
+             WHERE a.job_id=? AND r.selected=1 AND q.response_json IS NULL)",
+            [job],
+            |row| row.get(0),
+        )?)
     }
 
     fn validate_transcript_candidate(
@@ -688,10 +751,7 @@ impl AiStore {
     ) -> Result<()> {
         if candidate.output.is_none()
             || review.evidence_sha256.as_deref() != Some(&candidate.evidence_sha256)
-            || review
-                .attempt_state
-                .as_deref()
-                .is_none_or(|s| ["reserved", "unknown"].contains(&s))
+            || review.attempt_state.as_deref() != Some("settled")
         {
             return Err(invalid());
         }
@@ -702,7 +762,16 @@ impl AiStore {
             .get(ordinal as usize)
             .cloned()
             .ok_or_else(invalid)?;
-        let (_, _, mut output) = classified(&task, &evidence.response);
+        let version = match candidate.parser_revision.as_str() {
+            "transcript-response-v1" | "transcript-response-v2" => {
+                crate::transcribe::ParserVersion::V2
+            }
+            "transcript-response-v3" => crate::transcribe::ParserVersion::V3,
+            PARSER_REVISION => crate::transcribe::ParserVersion::Current,
+            _ => return Err(invalid()),
+        };
+        let mut output =
+            crate::vertex::parse_response_version(&task, &evidence.response, version).ok();
         if candidate.parser_revision == "transcript-response-v1" {
             // V1 timed candidates remain readable with their original wire shape.
             if let Some(ParsedOutput::Transcript { cues }) = &mut output {
@@ -719,8 +788,6 @@ impl AiStore {
             }
         }
         if !evidence.complete
-            || ![PARSER_REVISION, "transcript-response-v1"]
-                .contains(&candidate.parser_revision.as_str())
             || serde_json::to_value(&candidate.output)? != serde_json::to_value(output)?
         {
             return Err(invalid());

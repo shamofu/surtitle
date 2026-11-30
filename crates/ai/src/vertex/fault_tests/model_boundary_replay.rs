@@ -23,16 +23,15 @@ fn advance_pacing(store: &AiStore, job: &str) {
     }
 }
 
-fn assert_accounts(store: &AiStore, actual: u64, held: u64, unpriced: u64) {
-    let summary = store.summary().unwrap();
-    assert_eq!(summary.daily_actual_charged_microusd, actual);
-    assert_eq!(summary.monthly_actual_charged_microusd, actual);
-    assert_eq!(summary.daily_held_microusd, held);
-    assert_eq!(summary.monthly_held_microusd, held);
-    assert_eq!(summary.unpriced_attempts, unpriced);
+fn assert_usage(store: &AiStore, sends: u64, input: u64, output: u64) {
+    let usage = store.summary().unwrap().totals;
+    assert_eq!(
+        (usage.started_sends, usage.input_tokens, usage.output_tokens),
+        (sends, input, output)
+    );
 }
 
-// Catches treating authorization as HTTP start, refunding a send cancelled in
+// Catches treating authorization as HTTP start, forgetting a send cancelled in
 // that gap, or allowing a second claim while that authorized send still owns it.
 #[tokio::test]
 async fn authorize_control_start_settle_keeps_stop_and_exclusive_claim() {
@@ -74,8 +73,7 @@ async fn authorize_control_start_settle_keeps_stop_and_exclusive_claim() {
                 .unwrap();
             assert!(dispatched);
             assert!(!events.lock().unwrap().contains(&"send"));
-            let held = store.summary().unwrap().daily_held_microusd;
-            assert!(held > 0);
+            assert_usage(&store, 1, 0, 0);
             if stop == "paused" {
                 store.pause(&job).unwrap();
                 assert!(matches!(
@@ -90,7 +88,6 @@ async fn authorize_control_start_settle_keeps_stop_and_exclusive_claim() {
                 store.reserve_next(&other.id),
                 Err(AiError::InFlight)
             ));
-            assert_eq!(store.summary().unwrap().daily_held_microusd, held);
         });
         let result = execute_observed_with_io(
             &h.store,
@@ -104,23 +101,15 @@ async fn authorize_control_start_settle_keeps_stop_and_exclusive_claim() {
         .await
         .unwrap()
         .unwrap();
-        // Fixture price: ceil(1000 * .3 + (100 + 10) * 2.5) = 575 micro-USD.
-        assert_eq!(result.charged_microusd, Some(575));
-        assert_accounts(&h.store, 575, 0, 0);
+        assert_usage(&h.store, 1, 1000, 110);
         assert_eq!(h.store.quote(&h.quote.id).unwrap().state, stop);
         assert_eq!(h.store.quote(&h.quote.id).unwrap().completed_requests, 1);
         assert!(h.execute().await.is_err());
         assert!(h
             .store
-            .settle(
-                &result.attempt_id,
-                575,
-                &json!({}),
-                Some(&result.output),
-                None
-            )
+            .settle(&result.attempt_id, &json!({}), Some(&result.output), None)
             .is_err());
-        assert_accounts(&h.store, 575, 0, 0);
+        assert_usage(&h.store, 1, 1000, 110);
         assert_eq!(h.sends(), 1);
         assert_eq!(
             *actions.lock().unwrap(),
@@ -133,28 +122,25 @@ async fn authorize_control_start_settle_keeps_stop_and_exclusive_claim() {
 // settlement failure; local parsing and retrying settlement must not send again.
 #[tokio::test]
 async fn save_evidence_settlement_failure_local_reuse_then_settle_once() {
-    for unpriced in [false, true] {
+    {
         let directory = tempfile::tempdir().unwrap();
         let h = Harness::with_approval(
             vec![transcript_task(directory.path())],
             vec![Ok(FakeResponse::json(transcript_response()))],
             false,
         );
-        let h = if unpriced { unprice(h) } else { h };
         h.store
-            .approve_scope(&h.quote.id, &h.quote.digest, true, true)
+            .approve_scope(&h.quote.id, &h.quote.digest, true)
             .unwrap();
         let conn = Connection::open(&h.transport.db_path).unwrap();
         conn.execute_batch("CREATE TRIGGER delayed_settlement BEFORE UPDATE OF state ON ai_attempts WHEN NEW.state='settled' BEGIN SELECT RAISE(ABORT,'delayed settlement'); END;").unwrap();
         assert!(h.execute().await.is_err());
         let id = attempt(&h.transport.db_path, &h.quote.id);
-        let hold = h.quote.requests[0].estimated_max_microusd.unwrap_or(0);
-        assert_accounts(&h.store, 0, hold, u64::from(unpriced));
+        assert_usage(&h.store, 1, 0, 0);
         assert!(h.store.response(&h.quote.id, 0).unwrap().is_none());
         h.store.pause(&h.quote.id).unwrap();
         assert!(matches!(
-            h.store
-                .reapprove_scope(&h.quote.id, &h.quote.digest, true, true),
+            h.store.reapprove_scope(&h.quote.id, &h.quote.digest, true),
             Err(AiError::WorkerBusy)
         ));
         let detail = h.store.transcript_result_detail(&h.quote.id, 0).unwrap();
@@ -175,37 +161,21 @@ async fn save_evidence_settlement_failure_local_reuse_then_settle_once() {
             .store
             .select_transcript_reparse(&h.quote.id, 0, &candidate.id)
             .is_err());
-        assert_accounts(&h.store, 0, hold, u64::from(unpriced));
+        assert_usage(&h.store, 1, 0, 0);
         assert_eq!(h.sends(), 1);
         conn.execute_batch("DROP TRIGGER delayed_settlement")
             .unwrap();
         let settle = || {
-            if unpriced {
-                h.store.settle_unpriced(
-                    &id,
-                    &json!({"promptTokenCount":10,"candidatesTokenCount":5}),
-                    candidate.output.as_ref(),
-                    None,
-                )
-            } else {
-                // Fixture audio price: 10 * 1.5 + 5 * 9 = 60 micro-USD.
-                h.store.settle(
-                    &id,
-                    60,
-                    &json!({"promptTokenCount":10,"candidatesTokenCount":5}),
-                    candidate.output.as_ref(),
-                    None,
-                )
-            }
+            h.store.settle(
+                &id,
+                &json!({"promptTokenCount":10,"candidatesTokenCount":5}),
+                candidate.output.as_ref(),
+                None,
+            )
         };
         settle().unwrap();
         assert!(settle().is_err());
-        assert_accounts(
-            &h.store,
-            if unpriced { 0 } else { 60 },
-            0,
-            u64::from(unpriced),
-        );
+        assert_usage(&h.store, 1, 10, 5);
         assert_eq!(h.store.quote(&h.quote.id).unwrap().state, "paused");
         assert!(h.store.response(&h.quote.id, 0).unwrap().is_some());
         assert!(h.execute().await.is_err());
@@ -213,11 +183,11 @@ async fn save_evidence_settlement_failure_local_reuse_then_settle_once() {
     }
 }
 
-// Catches refunding a 429/unknown on acknowledgement or local reparse, stale
+// Catches erasing a 429/unknown on acknowledgement or local reparse, stale
 // approval reuse, or silently replacing old holds with the renewed approval.
 #[tokio::test]
 async fn reject429_unknown_local_reuse_acknowledge_reapprove_keeps_both_holds() {
-    for unpriced in [false, true] {
+    {
         let directory = tempfile::tempdir().unwrap();
         let mut unknown_usage = transcript_response();
         unknown_usage["usageMetadata"] = json!({"promptTokenCount":10});
@@ -230,10 +200,9 @@ async fn reject429_unknown_local_reuse_acknowledge_reapprove_keeps_both_holds() 
             ],
             false,
         );
-        let h = if unpriced { unprice(h) } else { h };
         let approval = h
             .store
-            .approve_scope_with_retry(&h.quote.id, &h.quote.digest, true, true, Some(1))
+            .approve_scope_with_retry(&h.quote.id, &h.quote.digest, true, Some(1))
             .unwrap();
         let retry_at = match execute_scoped_with_io(
             &h.store,
@@ -248,8 +217,7 @@ async fn reject429_unknown_local_reuse_acknowledge_reapprove_keeps_both_holds() 
             Err(AiError::RetryWaiting(at)) => at,
             result => panic!("Reject429 expected RetryWaiting: {result:?}"),
         };
-        let hold = h.quote.requests[0].estimated_max_microusd.unwrap_or(0);
-        assert_accounts(&h.store, 0, 0, 0);
+        assert_usage(&h.store, 1, 0, 0);
         assert!(matches!(
             execute_scoped_with_io(
                 &h.store,
@@ -277,10 +245,10 @@ async fn reject429_unknown_local_reuse_acknowledge_reapprove_keeps_both_holds() 
             Err(AiError::UnknownOutcome)
         ));
         let id = attempt(&h.transport.db_path, &h.quote.id);
-        assert_accounts(&h.store, 0, hold, u64::from(unpriced));
+        assert_usage(&h.store, 2, 0, 0);
         assert!(matches!(
             h.store
-                .reapprove_scope_with_retry(&h.quote.id, &h.quote.digest, true, true, Some(1)),
+                .reapprove_scope_with_retry(&h.quote.id, &h.quote.digest, true, Some(1)),
             Err(AiError::UnknownOutcome)
         ));
         let detail = h.store.transcript_result_detail(&h.quote.id, 0).unwrap();
@@ -292,15 +260,15 @@ async fn reject429_unknown_local_reuse_acknowledge_reapprove_keeps_both_holds() 
             .store
             .select_transcript_reparse(&h.quote.id, 0, &candidate.id)
             .is_err());
-        assert_accounts(&h.store, 0, hold, u64::from(unpriced));
+        assert_usage(&h.store, 2, 0, 0);
         h.store.acknowledge_unknown(&id).unwrap();
-        assert_accounts(&h.store, 0, hold, u64::from(unpriced));
+        assert_usage(&h.store, 2, 0, 0);
         let renewed = h
             .store
-            .reapprove_scope_with_retry(&h.quote.id, &h.quote.digest, true, true, Some(1))
+            .reapprove_scope_with_retry(&h.quote.id, &h.quote.digest, true, Some(1))
             .unwrap();
         assert_ne!(approval, renewed);
-        assert_accounts(&h.store, 0, hold, u64::from(unpriced));
+        assert_usage(&h.store, 2, 0, 0);
         assert!(matches!(
             execute_scoped_with_io(
                 &h.store,
@@ -327,16 +295,7 @@ async fn reject429_unknown_local_reuse_acknowledge_reapprove_keeps_both_holds() 
         .unwrap()
         .unwrap();
         assert_eq!(result.ordinal, 0);
-        assert_eq!(
-            result.charged_microusd,
-            if unpriced { None } else { Some(60) }
-        );
-        assert_accounts(
-            &h.store,
-            if unpriced { 0 } else { 60 },
-            hold,
-            if unpriced { 2 } else { 0 },
-        );
+        assert_usage(&h.store, 3, 10, 5);
         assert_eq!(h.store.quote(&h.quote.id).unwrap().state, "completed");
         assert!(execute_scoped_with_io(
             &h.store,
@@ -384,7 +343,7 @@ async fn renewed_approval_fences_old_worker_completion_before_evidence_or_settle
         .await,
         Err(AiError::Superseded)
     ));
-    assert_accounts(&h.store, 0, h.quote.estimated_max_microusd.unwrap(), 0);
+    assert_usage(&h.store, 1, 0, 0);
     assert_eq!(h.store.quote(&h.quote.id).unwrap().state, "approved");
     assert_eq!(h.store.quote(&h.quote.id).unwrap().completed_requests, 0);
     assert!(h.store.response(&h.quote.id, 0).unwrap().is_none());
@@ -410,7 +369,7 @@ fn reopen_unknown_raw_settlement_is_once_only_and_acknowledged_unknown_is_final(
         h.store.validate_dispatch(&reserved).unwrap();
         let reopened = AiStore::open(&h.transport.db_path).unwrap();
         assert_eq!(reopened.recover_interrupted().unwrap(), 1);
-        assert_accounts(&reopened, 0, reserved.reserved_microusd.unwrap(), 0);
+        assert_usage(&reopened, 1, 0, 0);
         assert!(reopened.validate_dispatch(&reserved).is_err());
         if acknowledged {
             reopened.acknowledge_unknown(&reserved.attempt_id).unwrap();
@@ -418,7 +377,6 @@ fn reopen_unknown_raw_settlement_is_once_only_and_acknowledged_unknown_is_final(
         let settle = || {
             reopened.settle(
                 &reserved.attempt_id,
-                17,
                 &json!({"promptTokenCount":1,"candidatesTokenCount":1}),
                 Some(&ParsedOutput::Vocabulary { items: vec![] }),
                 None,
@@ -426,12 +384,12 @@ fn reopen_unknown_raw_settlement_is_once_only_and_acknowledged_unknown_is_final(
         };
         if acknowledged {
             assert!(settle().is_err());
-            assert_accounts(&reopened, 0, reserved.reserved_microusd.unwrap(), 0);
+            assert_usage(&reopened, 1, 0, 0);
             assert!(reopened.response(&h.quote.id, 0).unwrap().is_none());
         } else {
             settle().unwrap();
             assert!(settle().is_err());
-            assert_accounts(&reopened, 17, 0, 0);
+            assert_usage(&reopened, 1, 1, 1);
             assert!(reopened.response(&h.quote.id, 0).unwrap().is_some());
         }
         assert_eq!(h.sends(), 0);

@@ -58,7 +58,6 @@ impl AiStore {
     ) -> Result<bool> {
         if ![
             "credentials",
-            "budget",
             "provider",
             "unknown_outcome",
             "source_changed",
@@ -92,6 +91,13 @@ impl AiStore {
         }
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if !tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM ai_jobs WHERE id=? AND deleted_at_ms IS NULL)",
+            [job_id],
+            |row| row.get::<_, bool>(0),
+        )? {
+            return Ok(false);
+        }
         if let Some(expected) = approval_id {
             if super::retries::current_approval(&tx, job_id)?.as_deref() != Some(expected) {
                 return Ok(false);
@@ -222,7 +228,6 @@ mod tests {
         store
             .settle(
                 &first.attempt_id,
-                0,
                 &serde_json::json!({}),
                 Some(&ParsedOutput::Vocabulary { items: vec![] }),
                 None,

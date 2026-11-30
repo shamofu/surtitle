@@ -108,6 +108,7 @@ impl Transport for OfflineTransport {
 
     async fn send(
         &self,
+        _: &ReservedRequest,
         _: &str,
         _: &str,
         body: &Value,

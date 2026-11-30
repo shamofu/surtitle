@@ -121,6 +121,24 @@ fn read_history(state: &AppState, job_id: &str) -> Result<Option<RuntimeSnapshot
     Ok(Some(snapshot))
 }
 
+pub(crate) fn remove_history(state: &AppState, job_id: &str) -> Result<()> {
+    let _ordering = lock(&state.ai_session.runtime.ordering)?;
+    lock(&state.ai_session.runtime.values)?.remove(job_id);
+    lock(&state.ai_session.runtime.last_published)?.remove(job_id);
+    let path = history_path(state, job_id);
+    let directory = state.root.join("ai-progress");
+    if directory.try_exists()? {
+        ensure!(
+            directory.canonicalize()? == state.root.canonicalize()?.join("ai-progress"),
+            "Progress directory changed"
+        );
+    }
+    match std::fs::remove_file(path) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
+        _ => Ok(()),
+    }
+}
+
 pub fn get_ai_runtime(
     state: AppState,
     job_id: String,
@@ -140,7 +158,7 @@ pub fn get_ai_runtime(
 
 pub(crate) fn observer(state: AppState) -> ExecutionObserver {
     Arc::new(move |event| {
-        // Progress cannot alter the charge ledger or hide an execution result.
+        // Progress cannot alter the usage history or hide an execution result.
         // Accounting and validated results are independently durable.
         let _ = record_provider(&state, event);
     })

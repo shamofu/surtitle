@@ -225,6 +225,7 @@ pub fn parse(input: &str, media_id: &str) -> Result<Vec<SubtitleSegment>> {
             continue;
         }
         segments.push(SubtitleSegment {
+            reading: None,
             timing_precision: "cue".into(),
             id: uuid::Uuid::new_v4().to_string(),
             media_id: media_id.to_owned(),
@@ -257,11 +258,12 @@ pub fn format(segments: &[SubtitleSegment], vtt: bool, translated: bool) -> Stri
     } else {
         String::new()
     };
-    for (index, segment) in segments
+    let mut timed: Vec<_> = segments
         .iter()
         .filter(|segment| segment.timing_precision == "cue")
-        .enumerate()
-    {
+        .collect();
+    timed.sort_by_key(|segment| segment.start_ms);
+    for (index, segment) in timed.into_iter().enumerate() {
         if !vtt {
             out.push_str(&format!("{}\n", index + 1));
         }

@@ -1,8 +1,7 @@
 //! These contracts also run with GPUI's unified serde_json/preserve_order feature.
 use super::*;
 
-const LEGACY_AUDIO_DIGEST: &str =
-    "acddb7010cfd071c74f010766d931e08d72f9e47f152391d71a94acd5065a33e";
+const AUDIO_DIGEST: &str = "94ef71a374613e63b6f9a17b93dfe13f4f0ef22bc2affb3232b787ee9e6773f5";
 const LEGACY_AUDIO_BODY: &str = r#"{"file":{"data":"","mime_type":"audio/flac"},"language":"en","model":"gpt-future-transcribe","response_format":"json"}"#;
 
 #[test]
@@ -12,18 +11,18 @@ fn frozen_audio_bytes_and_quote_identity_survive_json_feature_composition() {
         serde_json::to_string(plan.request_body_snapshot(0).unwrap()).unwrap(),
         LEGACY_AUDIO_BODY
     );
-    assert_eq!(plan.digest().unwrap(), LEGACY_AUDIO_DIGEST);
+    assert_eq!(plan.digest().unwrap(), AUDIO_DIGEST);
 
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("ai.sqlite");
     let store = AiStore::open(&path).unwrap();
     let quote = store.prepare(plan).unwrap();
-    assert_eq!(quote.digest, LEGACY_AUDIO_DIGEST);
+    assert_eq!(quote.digest, AUDIO_DIGEST);
     drop(store);
 
     let store = AiStore::open(path).unwrap();
     let reopened = store.prepared_job(&quote.id).unwrap();
-    assert_eq!(reopened.digest().unwrap(), LEGACY_AUDIO_DIGEST);
+    assert_eq!(reopened.digest().unwrap(), AUDIO_DIGEST);
     assert_eq!(store.prepare(openai_audio_job()).unwrap().id, quote.id);
 }
 
@@ -40,11 +39,11 @@ fn restored_frozen_requests_ignore_object_order_but_preserve_content() {
         serde_json::to_string(restored.request_body_snapshot(0).unwrap()).unwrap(),
         LEGACY_AUDIO_BODY
     );
-    assert_eq!(restored.digest().unwrap(), LEGACY_AUDIO_DIGEST);
+    assert_eq!(restored.digest().unwrap(), AUDIO_DIGEST);
 
     wire["frozen_requests"][0]["language"] = json!("ja");
     let changed: PreparedJob = serde_json::from_value(wire).unwrap();
-    assert_ne!(changed.digest().unwrap(), LEGACY_AUDIO_DIGEST);
+    assert_ne!(changed.digest().unwrap(), AUDIO_DIGEST);
     assert_eq!(changed.request_body_snapshot(0).unwrap()["language"], "ja");
 }
 

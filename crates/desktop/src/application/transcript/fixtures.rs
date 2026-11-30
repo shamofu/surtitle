@@ -17,7 +17,7 @@ pub(crate) fn seed_transcript_review_fixture(state: &AppState) -> Result<()> {
     seed_fixture_data(state)
 }
 #[cfg(feature = "e2e-test")]
-pub(super) fn fixture_wav(seconds: u32) -> Vec<u8> {
+pub(crate) fn fixture_wav(seconds: u32) -> Vec<u8> {
     let length = seconds * 32000;
     let mut bytes = b"RIFF".to_vec();
     bytes.extend_from_slice(&(length + 36).to_le_bytes());
@@ -34,7 +34,7 @@ pub(crate) fn fixture_receipt(
     preparation_id: &str,
     repair: bool,
 ) -> Result<AudioPreparationReceipt> {
-    let directory = state.root.join("prepared").join(if repair {
+    let directory = state.root.join("data-v1/prepared").join(if repair {
         "e2e-transcript-repair"
     } else {
         media_id
@@ -146,7 +146,6 @@ pub(super) fn register_fixture_job(
 pub(crate) fn seed_fixture_data(state: &AppState) -> Result<()> {
     {
         let execution = crate::application::models::fixture_execution();
-        let price = execution.price.unwrap();
         state.preferences.update(|prefs| {
             prefs
                 .settings
@@ -155,17 +154,10 @@ pub(crate) fn seed_fixture_data(state: &AppState) -> Result<()> {
                 .or_insert(surtitle_core::AiModelPreference {
                     model_id: execution.model_id,
                     transcription_mode: "transcribe".into(),
+                    recommended_output_tokens: false,
                     max_output_tokens: execution.max_output_tokens,
                     thinking_level: None,
                     thinking_budget: None,
-                    price: Some(surtitle_core::AiPricePreference {
-                        id: price.id,
-                        source: price.source,
-                        observed_at_ms: price.observed_at_ms,
-                        input_microusd_per_million: price.input_microusd_per_million,
-                        output_microusd_per_million: price.output_microusd_per_million,
-                        audio_microusd_per_minute: price.audio_microusd_per_minute,
-                    }),
                 });
             Ok(())
         })?;
@@ -212,6 +204,7 @@ pub(crate) fn seed_fixture_data(state: &AppState) -> Result<()> {
         db.set_segments(
             media_id,
             &[surtitle_core::SubtitleSegment {
+                reading: None,
                 timing_precision: "cue".into(),
                 id: format!("{media_id}-old"),
                 media_id: media_id.into(),

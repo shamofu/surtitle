@@ -30,7 +30,11 @@ pub fn confirmed_cue_range<'a>(
             && crate::is_usable_subtitle_status(&cue.status)),
         "Source subtitles must be usable, ordered and adjacent"
     );
-    let start_ms = cues[0].start_ms;
+    let start_ms = cues
+        .iter()
+        .map(|cue| cue.start_ms)
+        .min()
+        .context("Source subtitle is missing")?;
     let end_ms = cues
         .iter()
         .map(|cue| cue.end_ms)
@@ -54,6 +58,7 @@ mod tests {
     use super::*;
     fn cue(id: &str, start_ms: u64, end_ms: u64) -> SubtitleSegment {
         SubtitleSegment {
+            reading: None,
             timing_precision: "cue".into(),
             id: id.into(),
             media_id: "media".into(),

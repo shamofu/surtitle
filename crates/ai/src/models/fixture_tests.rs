@@ -432,7 +432,7 @@ fn empty_source_or_unbounded_card_field_cannot_be_accepted() {
             | RequestTask::Translation { cues, .. } => cues[0].text = "\n ".into(),
             _ => unreachable!(),
         }
-        assert!(task.estimate(0).is_err());
+        assert!(task.request_scope(0).is_err());
     }
     for (field, len) in [
         ("term", 4096),

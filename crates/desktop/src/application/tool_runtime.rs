@@ -62,6 +62,20 @@ fn set_selection(p: &mut Preferences, k: ToolKind, value: ToolSelection) {
         ToolKind::FfmpegPair => p.tools.ffmpeg = value,
     }
 }
+
+fn vad_path(state: &Services) -> PathBuf {
+    let installed = state
+        .root
+        .join("models")
+        .join(surtitle_ai::SILERO_MODEL_FILENAME);
+    #[cfg(feature = "e2e-test")]
+    if state.mock_scenario().is_some() && !installed.is_file() {
+        return std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join(surtitle_ai::SILERO_DEVELOPMENT_PATH);
+    }
+    installed
+}
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ToolStatus {
@@ -152,12 +166,7 @@ pub fn statuses(state: &Services) -> Result<Vec<ToolStatus>> {
         id: "vad".into(),
         name: "Silero VAD".into(),
         provider: "managed".into(),
-        status: if state
-            .root
-            .join("models")
-            .join(surtitle_ai::SILERO_MODEL_FILENAME)
-            .is_file()
-        {
+        status: if vad_path(state).is_file() {
             "ready"
         } else {
             "missing"
@@ -247,6 +256,11 @@ pub(crate) async fn update_managed(
     parent_id: Option<&str>,
     media_id: Option<&str>,
 ) -> Result<()> {
+    #[cfg(feature = "e2e-test")]
+    ensure!(
+        state.mock_scenario().is_none(),
+        "Mock AI runs offline. Select a local FFmpeg / ffprobe pair or set SURTITLE_TEST_FFMPEG."
+    );
     let label = match kind {
         ToolKind::FfmpegPair => "FFmpeg / ffprobe",
     };
@@ -288,6 +302,16 @@ pub(crate) async fn install_vad(
     parent_id: Option<&str>,
     media_id: Option<&str>,
 ) -> Result<PathBuf> {
+    #[cfg(feature = "e2e-test")]
+    if state.mock_scenario().is_some() {
+        let local = vad_path(state);
+        ensure!(
+            local.is_file() && surtitle_ai::hash_file(&local)? == surtitle_ai::SILERO_MODEL_SHA256,
+            "Place the pinned Silero model at {} for offline transcription",
+            local.display()
+        );
+        return Ok(local);
+    }
     let operation = state.operations.start(
         "tool",
         "Silero VAD",

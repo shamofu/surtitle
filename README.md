@@ -2,15 +2,17 @@
 
 A Windows 11 x64 desktop app for learning languages from video and audio. Read and edit subtitles, replay selected ranges, save expressions with their source audio, and review cards with spaced repetition. Built with Rust, GPUI Kit and SQLite, with Japanese/English interfaces and light/dark themes.
 
-Import local video and audio files, SRT/VTT (cleaning inline markup automatically on import), and embedded text subtitles. Playback uses bundled libmpv; extraction and conversion use independently managed or external [command-line tools](docs/tools.md). Study keeps video, subtitles and learning controls together. Settings and existing-card edits save automatically; new phrases and subtitle corrections use modal editors with in-modal audio preview, quick phrase fill from selected text or examples, `Ctrl+Enter` save, and explicit Save actions (while card editing also offers **Listen**).
+Import local video and audio files, SRT/VTT (cleaning inline markup automatically on import), and embedded text subtitles. Playback uses bundled libmpv; extraction and conversion use independently managed or external [command-line tools](docs/tools.md). Study keeps video, subtitles and learning controls together. Settings and existing-card edits save automatically. The study notebook keeps candidate edits as drafts. Its editor and the subtitle correction dialog offer source audio preview and an explicit save action.
 
-In Study, scroll up/down over the video to seek ±5 seconds, and over the volume icon, slider or percentage to adjust volume ±5 percentage points while preserving keyboard focus. When a page surface has focus, Study supports `Space` (play/pause), `Left`/`Right` (seek ±5 s), `R` (replay cue), `P`/`N` (previous/next cue), `L` (loop), `T` (translation), `M` (Meaning), `S` (save phrase), `[`/`]` (speed ±0.05×), `F` (fullscreen), and `Esc` (exit fullscreen or return focus from child controls).
+In Study, scroll up/down over the video to seek ±5 seconds, and over the volume icon, slider or percentage to adjust volume ±5 percentage points while preserving keyboard focus. When a page surface has focus, Study supports `Space` (play/pause), `Left`/`Right` (seek ±5 s), `R` (replay cue), `P`/`N` (previous/next cue), `L` (loop), `T` (translation), `M` (Meaning), `S` (save candidate), `B` (open study notebook), `[`/`]` (speed ±0.05×), `F` (fullscreen), and `Esc` (exit fullscreen or return focus from child controls).
 
-Review schedules phrases with FSRS, shows predicted intervals on rating buttons, supports language and media filtering (including from Phrases), optional audio autoplay in Settings, single-step undo, and `Space` (reveal), `1`–`4` (rate), `R` (listen), `E` (edit), and `Z` (undo) shortcuts.
+Review schedules phrases with FSRS, shows predicted intervals on rating buttons, supports language and media filtering (including from the study notebook), optional audio autoplay in Settings, single-step undo, and `Space` (reveal), `1`–`4` (rate), `R` (listen), `E` (edit), and `Z` (undo) shortcuts.
 
-Optional Vertex AI or OpenAI API requires your own credentials and explicit approval of each job's source, model, scope and estimate. Select the service in Settings; started jobs keep their original service. Each service retains its models and independent budgets, with zero meaning unlimited. Local audio preparation sends no generation request. Transcription publishes received text progressively, retains readable **Audio range** text when word timings are unavailable, and protects subtitle edits from later results. See [AI behavior](docs/ai.md) for setup, approvals, spending and recovery.
+Adding a single video or audio file opens it paused. Press **Play** to watch, or **Prepare audio for transcription** to create subtitles while it stays paused. Review the source range, provider, model and send limit before approving the request. Save the current subtitle or a selected phrase as a candidate. In the study notebook, listen to its source, edit it and choose **Make review card**. Review reveals each answer before you grade it and advances to the next card.
 
-Data lives under `%LOCALAPPDATA%\app.surtitle.desktop`. Local media is referenced; removing a library item preserves its original file, saved cards and review history. [Learning backups](docs/data-transfer.md) retain portable learning data and saved audio, while credentials, paid jobs, approvals, charge ledgers and device-local workspace state stay separate.
+Optional Vertex AI and OpenAI requests use your own credentials. In Study, review the source, service, model and maximum number of sends before approving. Audio preparation runs locally. Progress and received results have separate pages. Service history records started sends and provider-reported token or audio usage. [AI behavior](docs/ai.md)
+
+Data lives under `%LOCALAPPDATA%\app.surtitle.desktop`. Local media is referenced; removing a library item preserves its original file, saved cards and review history. [Learning backups](docs/data-transfer.md) retain portable learning data and saved audio, while credentials, paid jobs, approvals, provider usage records and device-local workspace state stay separate.
 
 ## Development
 
@@ -43,7 +45,7 @@ Build output and staged resources live under `work/` (`CARGO_TARGET_DIR = "work/
 | Topic | Guide |
 | --- | --- |
 | Application structure and editing | [Architecture](docs/architecture.md) |
-| AI requests, spending and recovery | [AI behavior](docs/ai.md) |
+| AI requests, usage and recovery | [AI behavior](docs/ai.md) |
 | Vertex application and CLI setup | [Vertex verification](docs/vertex-verification.md) |
 | Backups and portable learning data | [Export and restore](docs/data-transfer.md) |
 | External and managed command-line tools | [Tool management](docs/tools.md) |

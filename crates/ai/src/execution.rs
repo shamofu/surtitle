@@ -2,54 +2,6 @@ use crate::{AiError, AiProvider, RequestTask, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-/// A price supplied by the upstream service or explicitly entered by the user.
-/// Rates are USD micro-units per million tokens, not an invoice guarantee.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub struct PriceSnapshot {
-    pub id: String,
-    pub source: String,
-    pub observed_at_ms: i64,
-    pub input_microusd_per_million: u64,
-    pub output_microusd_per_million: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub audio_microusd_per_minute: Option<u64>,
-}
-
-impl PriceSnapshot {
-    pub fn cost(&self, input: u64, output: u64) -> Result<u64> {
-        checked_cost(
-            input,
-            output,
-            self.input_microusd_per_million,
-            self.output_microusd_per_million,
-        )
-    }
-    pub fn audio_cost(&self, duration_ms: u64) -> Result<u64> {
-        let rate = self
-            .audio_microusd_per_minute
-            .ok_or_else(|| AiError::Invalid("Audio duration price is required".into()))?;
-        u64::try_from((duration_ms as u128 * rate as u128).div_ceil(60_000))
-            .map_err(|_| AiError::Invalid("Cost calculation overflow".into()))
-    }
-    fn validate(&self) -> Result<()> {
-        if self.id.is_empty()
-            || self.id.len() > 500
-            || self.source.is_empty()
-            || self.source.len() > 2000
-            || self.observed_at_ms <= 0
-            || self.input_microusd_per_million > 1_000_000_000_000
-            || self
-                .audio_microusd_per_minute
-                .is_some_and(|rate| rate > 1_000_000_000_000)
-            || self.output_microusd_per_million > 1_000_000_000_000
-        {
-            return Err(AiError::Invalid("Invalid explicit price snapshot".into()));
-        }
-        Ok(())
-    }
-}
-
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ThinkingConfig {
@@ -64,7 +16,7 @@ pub enum ThinkingConfig {
 }
 
 /// Immutable per-job wire settings. Model IDs are syntactically checked, never
-/// selected from an application-owned model or price allowlist.
+/// selected from an application-owned model allowlist.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ResponseMode {
@@ -75,6 +27,34 @@ pub enum ResponseMode {
     StreamResponses,
     AudioTranscriptions,
 }
+pub(crate) const TRANSCRIBE_OUTPUT_TOKENS: u32 = 32_768;
+pub(crate) const GEMINI_4_STREAM_OUTPUT_TOKENS: u32 = 65_536;
+
+/// Single foreground request recommendation. Unknown models retain the conservative default.
+pub fn recommended_output_tokens(
+    provider: AiProvider,
+    model_id: &str,
+    response_mode: ResponseMode,
+) -> u32 {
+    if provider == AiProvider::Vertex {
+        match model_id.trim() {
+            "gemini-3.5-transcribe" | "gemini-3.5-transcribe-preview" => {
+                return TRANSCRIBE_OUTPUT_TOKENS
+            }
+            "gemini-4-argon" | "gemini-4-carbon"
+                if response_mode == ResponseMode::GenerateContent =>
+            {
+                return 32_768
+            }
+            "gemini-4-hydrogen" | "gemini-4-neon" | "gemini-4-argon" | "gemini-4-carbon" => {
+                return GEMINI_4_STREAM_OUTPUT_TOKENS
+            }
+            _ => {}
+        }
+    }
+    16_384
+}
+
 impl ResponseMode {
     fn is_buffered(&self) -> bool {
         *self == Self::GenerateContent
@@ -171,7 +151,6 @@ pub struct ExecutionConfig {
     pub max_output_tokens: u32,
     #[serde(default)]
     pub thinking: ThinkingConfig,
-    pub price: Option<PriceSnapshot>,
     // Omitting the legacy default preserves historical serialized plan digests.
     #[serde(default, skip_serializing_if = "ResponseMode::is_buffered")]
     pub response_mode: ResponseMode,
@@ -199,7 +178,6 @@ impl ExecutionConfig {
             location: "global".into(),
             max_output_tokens: task.max_output_tokens(),
             thinking: ThinkingConfig::Omit,
-            price: None,
             response_mode: ResponseMode::GenerateContent,
             openai_audio_chunking_strategy: None,
             openai_audio_language_hint_format: None,
@@ -300,9 +278,6 @@ impl ExecutionConfig {
             ThinkingConfig::Budget { tokens } if (-1..=1_048_576).contains(tokens) => {}
             _ => return Err(AiError::Invalid("Invalid explicit thinking setting".into())),
         }
-        if let Some(price) = &self.price {
-            price.validate()?;
-        }
         Ok(())
     }
     pub(crate) fn apply(&self, body: &mut Value) -> Result<()> {
@@ -390,30 +365,10 @@ impl ExecutionConfig {
     }
 }
 
-pub(crate) fn checked_cost(input: u64, output: u64, ir: u64, or: u64) -> Result<u64> {
-    let n = (input as u128 * ir as u128).div_ceil(1_000_000)
-        + (output as u128 * or as u128).div_ceil(1_000_000);
-    u64::try_from(n).map_err(|_| AiError::Invalid("Cost calculation overflow".into()))
-}
-
 #[cfg(test)]
 pub(crate) fn fixture_execution(task: &RequestTask) -> ExecutionConfig {
     let mut execution = ExecutionConfig::for_task(task);
     execution.model_id = task.model().into();
-    // Explicit test fixture prices; never reachable from the production defaults.
-    let (input, output) = match task {
-        RequestTask::TranscribePreview { .. } => (2_000_000, 12_000_000),
-        RequestTask::AudioTranscription { .. } => (1_500_000, 9_000_000),
-        _ => (300_000, 2_500_000),
-    };
-    execution.price = Some(PriceSnapshot {
-        id: "fixture-price".into(),
-        source: "offline fixture".into(),
-        observed_at_ms: 1_788_825_600_000,
-        input_microusd_per_million: input,
-        output_microusd_per_million: output,
-        audio_microusd_per_minute: None,
-    });
     execution
 }
 

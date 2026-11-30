@@ -18,7 +18,7 @@ impl Fixture {
         let directory = tempfile::tempdir().unwrap();
         let source_path = directory.path().join("source.wav");
         std::fs::write(&source_path, b"source fixture").unwrap();
-        let mut db = Store::open(directory.path().join("learning.sqlite")).unwrap();
+        let mut db = Store::open(directory.path().join("data-v1/learning.sqlite")).unwrap();
         let media: Media = serde_json::from_value(serde_json::json!({
             "id":"media", "title":"Source", "path":source_path, "kind":"audio",
             "durationMs":10000, "learningLanguage":"en", "explanationLanguage":"ja",

@@ -257,7 +257,7 @@ impl Render for RecoveryView {
         }
         let frozen = self.frozen(cx);
         super::keyboard::form_tab_navigation(column()).id("recovery-dialog").size_full().p_5().gap_3().bg(cx.theme().background).text_color(cx.theme().foreground)
-            .child(row().justify_between().child(title(t("未完了の入力", "Unfinished input")))
+            .child(row().justify_between().child(title("recovery-title", t("未完了の入力", "Unfinished input")))
                 .child(button("recovery-refresh").accessibility_id("recovery-refresh").label(t("更新", "Refresh")).disabled(frozen || self.loading).on_click(cx.listener(|this,_,_,cx| this.refresh(cx)))))
             .child(muted(t("以前の入力を確認して再開できます。出典が変わった内容や保存済みの記録は自動適用されません。", "Review input before continuing; changed sources and archived text are never applied automatically.")))
             .child(row().items_start().flex_1().min_h(px(0.))

@@ -36,6 +36,10 @@ fn cache_fresh(p: &Preferences, key: &str, install_id: &str, now: i64) -> bool {
 
 /// Only public release metadata is read. Installation stays an explicit command.
 async fn check(state: &Services, force: bool) -> Result<()> {
+    #[cfg(feature = "e2e-test")]
+    if state.mock_scenario().is_some() {
+        return Ok(());
+    }
     check_with(state, force, |kind| async move {
         state
             .tools

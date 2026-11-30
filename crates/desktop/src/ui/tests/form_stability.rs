@@ -106,6 +106,10 @@ fn import_language_search_keeps_file_controls_in_place(cx: &mut TestAppContext) 
             harness.wait_window(cx, dialog, "import ready", |window| {
                 window.find("import-pick").disabled() != Some(true)
             });
+            cx.update_window(dialog, |_, window, app| {
+                window.click("import-language-options", app)
+            })
+            .unwrap();
             let before = bounds(cx, dialog, "import-pick");
             for text in ["", "language-with-no-match", "a", "en"] {
                 cx.update_window(dialog, |_, window, app| {
@@ -182,7 +186,8 @@ fn source_save_completion_keeps_action_bounds(cx: &mut TestAppContext) {
             let before_save = bounds(cx, dialog, "save-source");
             let before_viewport = bounds(cx, dialog, "source-editor-scroll");
             let lock =
-                rusqlite::Connection::open(harness.root.path().join("learning.sqlite")).unwrap();
+                rusqlite::Connection::open(harness.root.path().join("data-v1/learning.sqlite"))
+                    .unwrap();
             lock.execute_batch("BEGIN IMMEDIATE").unwrap();
             cx.update_window(dialog, |_, window, app| window.click("save-source", app))
                 .unwrap();
@@ -229,7 +234,8 @@ fn settings_autosave_and_freeze_preserve_the_form_viewport(cx: &mut TestAppConte
             // Autosave persists the raw draft in workspace.sqlite before the
             // preferences.json commit; learning.sqlite does not block this save.
             let database =
-                rusqlite::Connection::open(harness.root.path().join("workspace.sqlite")).unwrap();
+                rusqlite::Connection::open(harness.root.path().join("data-v1/workspace.sqlite"))
+                    .unwrap();
             database.execute_batch("BEGIN IMMEDIATE").unwrap();
             cx.update_window(window, |_, window, app| {
                 window.click("settings-learningLanguage", app);

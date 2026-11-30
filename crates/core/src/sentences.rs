@@ -152,6 +152,7 @@ mod tests {
 
     fn cue(id: &str, start: u64, end: u64, text: &str) -> SubtitleSegment {
         SubtitleSegment {
+            reading: None,
             timing_precision: "cue".into(),
             id: id.into(),
             media_id: "media".into(),

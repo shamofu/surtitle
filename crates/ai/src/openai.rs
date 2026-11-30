@@ -15,10 +15,7 @@ mod tests {
         assert!(!value.to_string().contains("secret"));
         let mut invalid = raw;
         invalid["usage"]["output_tokens"] = json!(-1);
-        assert!(normalize_response(&invalid, None)
-            .unwrap()
-            .get("usageMetadata")
-            .is_none());
+        assert!(normalize_response(&invalid, None).is_err());
     }
     #[test]
     fn duration_usage_preserves_fractional_seconds_conservatively_without_inventing_cues() {
@@ -38,9 +35,60 @@ mod tests {
                 &json!({"text":"hello","usage":{"type":"duration","seconds":seconds}}),
                 Some(2)
             )
-            .unwrap()
-            .get("usageMetadata")
-            .is_none());
+            .is_err());
+        }
+    }
+
+    #[test]
+    fn ten_minutes_of_openai_file_text_produces_individual_reading_rows_for_both_audio_tasks() {
+        let source = format!("First sentence. Second sentence! {}", "語".repeat(1200));
+        let response = normalize_response(
+            &json!({"text":source,"usage":{"type":"duration","seconds":600}}),
+            Some(600),
+        )
+        .unwrap();
+        let audio = crate::AudioAttachment {
+            path: "local.flac".into(),
+            sha256: crate::sha256_bytes(b"audio"),
+            byte_len: 5,
+            mime_type: "audio/flac".into(),
+            source_start_ms: 1000,
+            duration_ms: 600_000,
+        };
+        for task in [
+            RequestTask::AudioTranscription {
+                language: "ja".into(),
+                audio: audio.clone(),
+            },
+            RequestTask::TranscribePreview {
+                language: "ja".into(),
+                audio,
+            },
+        ] {
+            let crate::ParsedOutput::Transcript { cues } =
+                crate::vertex::parse_response(&task, &response).unwrap()
+            else {
+                panic!("expected transcript")
+            };
+            assert_eq!(cues[0].text, "First sentence.");
+            assert_eq!(cues[1].text, "Second sentence!");
+            assert_eq!(
+                cues[2..]
+                    .iter()
+                    .map(|c| c.text.as_str())
+                    .collect::<String>(),
+                "語".repeat(1200)
+            );
+            for (index, cue) in cues.iter().enumerate() {
+                assert!(
+                    cue.text.chars().count() <= 160
+                        && cue.timing_precision == "source_block"
+                        && cue.word_anchors.is_empty()
+                );
+                assert_eq!((cue.start_ms, cue.end_ms), (1000, 601000));
+                assert_eq!(cue.reading.unwrap().ordinal, index as u32);
+                assert!(cue.reading.unwrap().listen_range_ms.is_none());
+            }
         }
     }
     #[test]
@@ -154,6 +202,14 @@ fn strict_schema(value: &mut Value) -> Result<()> {
     Ok(())
 }
 
+// OpenAI output_tokens already includes reasoning tokens.
+fn reported_tokens(usage: &Value) -> Option<Value> {
+    Some(json!({
+        "promptTokenCount": usage["input_tokens"].as_u64()?,
+        "candidatesTokenCount": usage["output_tokens"].as_u64()?
+    }))
+}
+
 pub(crate) fn normalize_response(raw: &Value, submitted_seconds: Option<u64>) -> Result<Value> {
     let (parts, finish, usage) = if let Some(submitted) = submitted_seconds {
         let text = raw
@@ -164,7 +220,16 @@ pub(crate) fn normalize_response(raw: &Value, submitted_seconds: Option<u64>) ->
             .pointer("/usage/seconds")
             .and_then(Value::as_f64)
             .filter(|n| n.is_finite() && *n >= 0.0 && *n <= 86_400.0);
-        let usage=duration.filter(|_|raw["usage"]["type"]=="duration").map(|n|json!({"audioDurationMillis":(n*1000.0).ceil() as u64,"audioSubmittedSeconds":submitted,"promptTokenCount":0,"candidatesTokenCount":0}));
+        let usage = match raw["usage"]["type"].as_str() {
+            Some("duration") => duration.map(|seconds| {
+                json!({
+                    "audioDurationMillis": (seconds * 1000.0).ceil() as u64,
+                    "audioSubmittedSeconds": submitted
+                })
+            }),
+            Some("tokens") => reported_tokens(&raw["usage"]),
+            _ => None,
+        };
         (
             json!([{"audioTranscription":{"text":text,"finished":true}}]),
             "STOP",
@@ -208,13 +273,15 @@ pub(crate) fn normalize_response(raw: &Value, submitted_seconds: Option<u64>) ->
                 _ => "OTHER",
             }
         };
-        let usage=raw.pointer("/usage/input_tokens").and_then(Value::as_u64).zip(raw.pointer("/usage/output_tokens").and_then(Value::as_u64)).map(|(input,output)|json!({"promptTokenCount":input,"candidatesTokenCount":output,"thoughtsTokenCount":0}));
+        let usage = reported_tokens(&raw["usage"]);
         (json!([{"text":text}]), finish, usage)
     };
     let mut out =
         json!({"candidates":[{"finishReason":finish,"content":{"role":"model","parts":parts}}]});
     if let Some(usage) = usage {
         out["usageMetadata"] = usage;
+    } else if raw.get("usage").is_some_and(|value| !value.is_null()) {
+        return Err(AiError::UnknownOutcome);
     }
     if let Some(model) = raw
         .get("model")

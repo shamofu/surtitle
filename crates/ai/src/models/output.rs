@@ -73,6 +73,8 @@ pub struct GeneratedCue {
         skip_serializing_if = "is_cue_precision"
     )]
     pub timing_precision: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reading: Option<surtitle_core::TranscriptReading>,
     #[serde(rename = "wordAnchors", default, skip_serializing_if = "Vec::is_empty")]
     pub word_anchors: Vec<WordAnchor>,
 }
@@ -101,6 +103,7 @@ impl Default for GeneratedCue {
             end_ms: 0,
             text: String::new(),
             timing_precision: cue_precision(),
+            reading: None,
             word_anchors: vec![],
         }
     }
@@ -192,6 +195,7 @@ pub(crate) fn parse_output(task: &RequestTask, text: &str) -> Result<ParsedOutpu
             for c in &mut cues {
                 // General audio JSON cannot assert word-level provenance.
                 c.timing_precision = cue_precision();
+                c.reading = None;
                 c.word_anchors.clear();
                 if c.start_ms >= c.end_ms
                     || c.end_ms > audio.duration_ms

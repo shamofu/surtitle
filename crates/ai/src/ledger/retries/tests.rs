@@ -1,5 +1,5 @@
 use super::*;
-use crate::{AudioAttachment, BudgetLimits, ParsedOutput, RequestTask};
+use crate::{AudioAttachment, ParsedOutput, RequestTask};
 use std::sync::atomic::Ordering;
 
 struct Fixture {
@@ -9,9 +9,8 @@ struct Fixture {
 }
 
 impl Fixture {
-    fn new(count: usize, unpriced: bool) -> Self {
+    fn new(count: usize) -> Self {
         let (directory, store) = super::super::tests::store();
-        super::super::tests::enable(&store);
         let source = super::super::tests::plan();
         let path = directory.path().join("audio.wav");
         std::fs::write(&path, b"offline-audio").unwrap();
@@ -22,18 +21,13 @@ impl Fixture {
                     .unwrap(),
             })
             .collect();
-        let mut plan = PreparedJob::fixture(
+        let plan = PreparedJob::fixture(
             source.title,
             source.project_id,
             source.credential_id,
             source.binding,
             requests,
         );
-        if unpriced {
-            let mut execution = plan.execution.clone();
-            execution.price = None;
-            plan = plan.with_execution(execution).unwrap();
-        }
         let quote = store.prepare(plan).unwrap();
         Self {
             directory,
@@ -44,7 +38,7 @@ impl Fixture {
 
     fn approve(&self, policy: Option<u32>) -> String {
         self.store
-            .approve_scope_with_retry(&self.quote.id, &self.quote.digest, true, true, policy)
+            .approve_scope_with_retry(&self.quote.id, &self.quote.digest, true, policy)
             .unwrap()
     }
 
@@ -76,9 +70,9 @@ impl Fixture {
 }
 
 #[test]
-fn retry_scope_preserves_digest_counts_and_financial_holds_through_exhaustion() {
-    for unpriced in [false, true] {
-        let f = Fixture::new(2, unpriced);
+fn retry_scope_preserves_digest_and_send_counts_through_exhaustion() {
+    {
+        let f = Fixture::new(2);
         let approval = f.approve(Some(1));
         assert_eq!(
             f.store.prepared_job(&f.quote.id).unwrap().digest().unwrap(),
@@ -109,10 +103,9 @@ fn retry_scope_preserves_digest_counts_and_financial_holds_through_exhaustion() 
             assert!(f.store.handle_429(&reserved, None).is_err());
         }
         let summary = f.store.summary().unwrap();
+        assert_eq!(summary.totals.started_sends, 3);
+        assert_eq!(summary.totals.token_reports, 0);
         assert!(summary.unknown_attempts.is_empty());
-        assert_eq!(summary.unpriced_attempts, 0);
-        assert_eq!(summary.daily_actual_charged_microusd, 0);
-        assert_eq!(summary.daily_held_microusd, 0);
         assert_eq!(
             f.store.retry_status(&f.quote.id).unwrap().unwrap().state,
             "exhausted"
@@ -133,7 +126,7 @@ fn retry_scope_preserves_digest_counts_and_financial_holds_through_exhaustion() 
 
 #[test]
 fn retry_success_advances_to_next_chunk_without_replaying_received_output() {
-    let f = Fixture::new(2, true);
+    let f = Fixture::new(2);
     let approval = f.approve(Some(1));
     let first = f.reserve(&approval);
     let retry = f.reject(&first, None);
@@ -145,7 +138,7 @@ fn retry_success_advances_to_next_chunk_without_replaying_received_output() {
         ("retrying", 1)
     );
     f.store
-        .settle_unpriced(
+        .settle(
             &second.attempt_id,
             &serde_json::json!({}),
             Some(&ParsedOutput::Transcript { cues: vec![] }),
@@ -158,7 +151,7 @@ fn retry_success_advances_to_next_chunk_without_replaying_received_output() {
 
 #[test]
 fn legacy_scope_and_historical_unknown_never_gain_automatic_retries() {
-    let f = Fixture::new(1, true);
+    let f = Fixture::new(1);
     let approval = f.approve(None);
     let reservation = f.reserve(&approval);
     let status = f.reject(&reservation, None);
@@ -167,41 +160,15 @@ fn legacy_scope_and_historical_unknown_never_gain_automatic_retries() {
     assert_eq!(f.store.quote(&f.quote.id).unwrap().state, "needs_review");
     let renewed = f
         .store
-        .reapprove_scope_with_retry(&f.quote.id, &f.quote.digest, true, true, Some(1))
+        .reapprove_scope_with_retry(&f.quote.id, &f.quote.digest, true, Some(1))
         .unwrap();
     assert_ne!(renewed, approval);
     assert_eq!(f.reserve(&renewed).ordinal, 0);
-    assert_eq!(f.store.summary().unwrap().unpriced_attempts, 1);
 }
 
 #[test]
-fn approval_checks_worst_case_budget_and_limits_policy_to_transcription() {
-    let f = Fixture::new(1, false);
-    let cost = f.quote.estimated_max_microusd.unwrap();
-    f.store
-        .set_budget(BudgetLimits {
-            per_job_microusd: cost - 1,
-            daily_microusd: 0,
-            monthly_microusd: 0,
-        })
-        .unwrap();
-    assert!(matches!(
-        f.store
-            .approve_scope_with_retry(&f.quote.id, &f.quote.digest, false, true, Some(1)),
-        Err(AiError::BudgetExceeded("job"))
-    ));
-    f.store
-        .set_budget(BudgetLimits {
-            per_job_microusd: cost,
-            daily_microusd: 0,
-            monthly_microusd: 0,
-        })
-        .unwrap();
-    assert!(f
-        .store
-        .approve_scope_with_retry(&f.quote.id, &f.quote.digest, false, true, Some(2))
-        .is_err());
-    assert_eq!(f.store.quote(&f.quote.id).unwrap().state, "prepared");
+fn text_jobs_can_explicitly_approve_the_bounded_retry_policy() {
+    let f = Fixture::new(1);
     let text = f.store.prepare(super::super::tests::plan()).unwrap();
     assert!(f
         .store
@@ -210,14 +177,14 @@ fn approval_checks_worst_case_budget_and_limits_policy_to_transcription() {
         .is_some());
     assert!(f
         .store
-        .approve_scope_with_retry(&text.id, &text.digest, false, true, Some(1))
+        .approve_scope_with_retry(&text.id, &text.digest, true, Some(1))
         .is_ok());
 }
 
 #[test]
-fn pause_cancel_restart_and_new_approval_invalidate_waiters_without_refunding() {
+fn pause_cancel_restart_and_new_approval_invalidate_waiters_without_resending() {
     for action in ["pause", "cancel", "restart"] {
-        let f = Fixture::new(1, true);
+        let f = Fixture::new(1);
         let approval = f.approve(Some(1));
         let reservation = f.reserve(&approval);
         let retry = f.reject(&reservation, None);
@@ -231,14 +198,13 @@ fn pause_cancel_restart_and_new_approval_invalidate_waiters_without_refunding() 
             }
         }
         assert!(f.store.reserve_next_scoped(&f.quote.id, &approval).is_err());
-        assert_eq!(f.store.summary().unwrap().unpriced_attempts, 0);
         assert!(f.store.summary().unwrap().unknown_attempts.is_empty());
         if action == "cancel" {
             continue;
         }
         let next = f
             .store
-            .reapprove_scope_with_retry(&f.quote.id, &f.quote.digest, true, true, Some(1))
+            .reapprove_scope_with_retry(&f.quote.id, &f.quote.digest, true, Some(1))
             .unwrap();
         assert!(matches!(
             f.store.reserve_next_scoped(&f.quote.id, &approval),
@@ -277,7 +243,7 @@ fn pause_cancel_restart_and_new_approval_invalidate_waiters_without_refunding() 
 
 #[test]
 fn simultaneous_workers_claim_one_attempt_and_leave_winner_approved() {
-    let f = Fixture::new(1, true);
+    let f = Fixture::new(1);
     let approval = f.approve(Some(1));
     let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
     let threads = (0..2)
@@ -307,7 +273,7 @@ fn simultaneous_workers_claim_one_attempt_and_leave_winner_approved() {
 
 #[test]
 fn retry_after_is_bounded_and_invalid_headers_cannot_reduce_local_backoff() {
-    let f = Fixture::new(1, true);
+    let f = Fixture::new(1);
     let at = f.store.now_ms();
     assert_eq!(retry_after_delay(Some("30"), at), Some(30_000));
     let date = chrono::DateTime::from_timestamp_millis(at + 45_000)
@@ -334,42 +300,22 @@ fn retry_after_is_bounded_and_invalid_headers_cannot_reduce_local_backoff() {
     assert!(f.store.summary().unwrap().unknown_attempts.is_empty());
     assert_eq!(f.store.retry_not_before(&f.quote.id).unwrap(), Some(floor));
     assert!(
-        matches!(f.store.reapprove_scope_with_retry(&f.quote.id,&f.quote.digest,true,true,Some(1)),Err(AiError::RetryWaiting(at)) if at==floor)
+        matches!(f.store.reapprove_scope_with_retry(&f.quote.id,&f.quote.digest,true,Some(1)),Err(AiError::RetryWaiting(at)) if at==floor)
     );
     assert!(
-        matches!(f.store.reapprove_scope_with_retry(&f.quote.id,&f.quote.digest,true,true,None),Err(AiError::RetryWaiting(at)) if at==floor)
+        matches!(f.store.reapprove_scope_with_retry(&f.quote.id,&f.quote.digest,true,None),Err(AiError::RetryWaiting(at)) if at==floor)
     );
     f.advance_to(status.next_retry_at.as_deref().unwrap());
     let next = f
         .store
-        .reapprove_scope_with_retry(&f.quote.id, &f.quote.digest, true, true, Some(1))
+        .reapprove_scope_with_retry(&f.quote.id, &f.quote.digest, true, Some(1))
         .unwrap();
     assert_eq!(f.reserve(&next).ordinal, 0);
 }
 
 #[test]
-fn lowering_budget_during_wait_prevents_another_reservation() {
-    let f = Fixture::new(1, false);
-    let approval = f.approve(Some(1));
-    let reservation = f.reserve(&approval);
-    let status = f.reject(&reservation, None);
-    f.advance_to(status.next_retry_at.as_deref().unwrap());
-    f.store
-        .set_budget(BudgetLimits {
-            per_job_microusd: reservation.reserved_microusd.unwrap() - 1,
-            daily_microusd: 0,
-            monthly_microusd: 0,
-        })
-        .unwrap();
-    assert!(matches!(
-        f.store.reserve_next_scoped(&f.quote.id, &approval),
-        Err(AiError::BudgetExceeded("job"))
-    ));
-}
-
-#[test]
 fn persisted_legacy_approval_without_generation_remains_one_send_only() {
-    let mut f = Fixture::new(1, true);
+    let mut f = Fixture::new(1);
     f.approve(None);
     let conn = f.store.connect().unwrap();
     conn.execute("UPDATE ai_jobs SET approval_json=json_remove(approval_json,'$.approval_id','$.retry_policy_version') WHERE id=?", [&f.quote.id]).unwrap();
@@ -413,7 +359,7 @@ fn jitter_bounds_apply_to_both_retry_delays_without_exceeding_twenty_percent() {
     for (first_jitter, second_jitter, first_delay, second_delay) in
         [(0, 0, 10_000, 20_000), (2000, 4000, 12_000, 24_000)]
     {
-        let f = Fixture::new(1, true);
+        let f = Fixture::new(1);
         let approval = f.approve(Some(1));
         for (index, (jitter, delay)) in [(first_jitter, first_delay), (second_jitter, second_delay)]
             .into_iter()
@@ -431,8 +377,8 @@ fn jitter_bounds_apply_to_both_retry_delays_without_exceeding_twenty_percent() {
                 chrono::DateTime::parse_from_rfc3339(retry.next_retry_at.as_deref().unwrap())
                     .unwrap()
                     .timestamp_millis();
-            // The shared lane's 20/40s cooldown is stronger than this
-            // individual retry's still-bounded 10/20s plus jitter floor.
+            // The shared lane's 20/40s cooldown is stronger than
+            // this individual retry's still-bounded 10/20s plus jitter floor.
             assert_eq!(
                 next,
                 at + if index == 0 { 20_000 } else { 40_000 } + i64::from(jitter)
@@ -447,7 +393,7 @@ fn jitter_bounds_apply_to_both_retry_delays_without_exceeding_twenty_percent() {
 
 #[test]
 fn http_date_sets_the_persisted_retry_floor_and_reservation_time() {
-    let f = Fixture::new(1, true);
+    let f = Fixture::new(1);
     let approval = f.approve(Some(1));
     let reservation = f.reserve(&approval);
     let until = f.store.now_ms() + 45_000;
@@ -475,8 +421,8 @@ fn http_date_sets_the_persisted_retry_floor_and_reservation_time() {
 }
 
 #[test]
-fn paused_response_retains_server_floor_and_priced_holds_across_calendar_days() {
-    let f = Fixture::new(1, false);
+fn paused_response_retains_server_floor_across_calendar_days() {
+    let f = Fixture::new(1);
     let approval = f.approve(Some(1));
     let reservation = f.reserve(&approval);
     f.store.pause(&f.quote.id).unwrap();
@@ -485,16 +431,15 @@ fn paused_response_retains_server_floor_and_priced_holds_across_calendar_days() 
     assert_eq!(f.store.quote(&f.quote.id).unwrap().state, "paused");
     assert!(matches!(
         f.store
-            .reapprove_scope_with_retry(&f.quote.id, &f.quote.digest, false, true, Some(1)),
+            .reapprove_scope_with_retry(&f.quote.id, &f.quote.digest, true, Some(1)),
         Err(AiError::RetryWaiting(_))
     ));
     f.store.clock.fetch_add(86_400_000, Ordering::SeqCst);
-    assert_eq!(f.store.summary().unwrap().daily_held_microusd, 0);
     assert!(f.store.retry_not_before(&f.quote.id).unwrap().is_none());
     let quote = f.store.refresh_quote(&f.quote.id).unwrap();
     let renewed = f
         .store
-        .reapprove_scope_with_retry(&quote.id, &quote.digest, false, true, Some(1))
+        .reapprove_scope_with_retry(&quote.id, &quote.digest, true, Some(1))
         .unwrap();
     assert_eq!(f.reserve(&renewed).ordinal, 0);
 }

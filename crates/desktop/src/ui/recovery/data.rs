@@ -214,8 +214,6 @@ fn field_label(key: &str, ja: bool) -> &str {
         "targetRetention" | "retentionInput" => t("目標記憶率", "Target retention"),
         "newPerDay" | "newCardsPerDay" => t("1日の新規カード数", "New cards per day"),
         "activeProvider" => t("AI サービス", "AI provider"),
-        "aiMonthlyLimitUsd" => t("Vertex 月間上限 (USD)", "Vertex monthly limit (USD)"),
-        "openaiMonthlyLimitUsd" => t("OpenAI 月間上限 (USD)", "OpenAI monthly limit (USD)"),
         "vertexProjectId" => t("Vertex プロジェクト ID", "Vertex project ID"),
         "vertexLocation" => t("Vertex リージョン", "Vertex location"),
         "term" => t("フレーズ", "Phrase"),

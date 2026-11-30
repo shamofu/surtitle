@@ -16,6 +16,8 @@ pub struct TimedText {
         skip_serializing_if = "crate::is_cue_precision"
     )]
     pub timing_precision: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reading: Option<surtitle_core::TranscriptReading>,
     #[serde(rename = "wordAnchors", default, skip_serializing_if = "Vec::is_empty")]
     pub word_anchors: Vec<crate::WordAnchor>,
 }
@@ -27,6 +29,7 @@ impl Default for TimedText {
             end_ms: 0,
             text: String::new(),
             timing_precision: crate::cue_precision(),
+            reading: None,
             word_anchors: vec![],
         }
     }
@@ -88,11 +91,14 @@ pub fn stitch_chunks(mut transcripts: Vec<ChunkTranscript>) -> Result<StitchedTr
                 "Transcript core spans must be continuous".into(),
             ));
         }
-        let mut previous = 0;
+        let mut previous = (0, 0);
         for s in &t.segments {
+            let key = surtitle_core::TranscriptReading::key(s.reading, s.start_ms);
             if s.start_ms >= s.end_ms
                 || s.text.trim().is_empty()
-                || s.start_ms < previous
+                || key < previous
+                || s.reading
+                    .is_some_and(|r| !r.valid_for(s.start_ms, s.end_ms, &s.timing_precision))
                 || s.start_ms < c.request_start_ms()
                 || s.end_ms > c.request_start_ms() + c.request_duration_ms() + 1
                 || !crate::valid_timing_metadata(
@@ -107,7 +113,7 @@ pub fn stitch_chunks(mut transcripts: Vec<ChunkTranscript>) -> Result<StitchedTr
                     "Transcript timestamps lie outside the prepared request".into(),
                 ));
             }
-            previous = s.start_ms;
+            previous = key;
         }
     }
     if transcripts.iter().any(|chunk| {
@@ -197,7 +203,7 @@ pub fn stitch_chunks(mut transcripts: Vec<ChunkTranscript>) -> Result<StitchedTr
             }
         }
         if (!l.is_empty() || !r.is_empty()) && !all_match {
-            conflicts.push(BoundaryConflict{at_ms:at,left_chunk:left.chunk.index,right_chunk:right.chunk.index,reason:"Boundary transcriptions disagree. Review the retained alternatives; no automatic paid retry was made.".into(),left_alternative:l,right_alternative:r});
+            conflicts.push(BoundaryConflict{at_ms:at,left_chunk:left.chunk.index,right_chunk:right.chunk.index,reason:"Boundary transcriptions disagree. Review the retained alternatives; no automatic retry was made.".into(),left_alternative:l,right_alternative:r});
         }
     }
     let mut output: Vec<TimedText> = Vec::new();
@@ -247,7 +253,7 @@ pub fn stitch_chunks(mut transcripts: Vec<ChunkTranscript>) -> Result<StitchedTr
     }
     output.extend(group_joins.iter().map(|join| join.joined.clone()));
     select_legacy_overlaps(&mut output, &conflicts, &transcripts);
-    output.sort_by_key(|s| s.start_ms);
+    output.sort_by_key(|s| surtitle_core::TranscriptReading::key(s.reading, s.start_ms));
     Ok(StitchedTranscript {
         segments: output,
         boundary_conflicts: conflicts,

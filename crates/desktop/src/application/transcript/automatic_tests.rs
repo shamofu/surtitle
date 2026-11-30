@@ -44,7 +44,8 @@ impl Fixture {
 
         // Authored saved provider results only: no transport or credentials.
         // Equal, untimed text in overlapping source blocks must remain intact.
-        let charges = rusqlite::Connection::open(directory.path().join("charges.sqlite")).unwrap();
+        let charges =
+            rusqlite::Connection::open(directory.path().join("data-v1/ai-usage.sqlite")).unwrap();
         for ordinal in 0..2 {
             let output = ParsedOutput::Transcript {
                 cues: if empty {
@@ -92,13 +93,13 @@ impl Fixture {
     }
 
     fn charges(&self) -> rusqlite::Connection {
-        rusqlite::Connection::open(self.directory.path().join("charges.sqlite")).unwrap()
+        rusqlite::Connection::open(self.directory.path().join("data-v1/ai-usage.sqlite")).unwrap()
     }
 
     fn ledger_snapshot(&self) -> Vec<String> {
         let charges = self.charges();
         [
-            "SELECT json_group_array(json_array(id,job_id,ordinal,state,reserve_microusd,charged_microusd,usage_json)) FROM (SELECT * FROM ai_attempts ORDER BY id)",
+            "SELECT json_group_array(json_array(id,job_id,ordinal,state,usage_json)) FROM (SELECT * FROM ai_attempts ORDER BY id)",
             "SELECT json_group_array(json_array(job_id,ordinal,state,response_json,error_code)) FROM (SELECT * FROM ai_requests ORDER BY job_id,ordinal)",
             "SELECT json_group_array(json_array(id,digest,approved_at_ms,approval_json)) FROM (SELECT * FROM ai_jobs ORDER BY id)",
             "SELECT json_group_array(json_array(attempt_id,evidence_json,evidence_sha256)) FROM (SELECT * FROM ai_transcript_evidence ORDER BY attempt_id)",
@@ -172,6 +173,178 @@ fn keep_conflict_alternatives(state: &AppState, job_id: &str) -> TranscriptDraft
             .draft;
     }
     draft
+}
+
+#[test]
+fn retired_result_finishes_cleanup_after_restart_and_preserves_editable_local_content() {
+    use surtitle_core::workspace::{SaveUiDraft, transcript_review_draft_id};
+    let f = Fixture::new(false);
+    let id = f.quote.id.clone();
+    let media = f.quote.binding.media_id.clone();
+    apply_completed(&f.state, &id).unwrap();
+    let published = serde_json::to_value(f.rows()).unwrap();
+    let receipt = load_receipt(&f.state, "11111111-1111-4111-8111-111111111111").unwrap();
+    let digest = f.draft().digest;
+    let input = SaveUiDraft {
+        kind: "transcript_review".into(),
+        entity_id: transcript_review_draft_id(&id, &digest, "range:0", 0),
+        expected_revision: 0,
+        fields: [
+            ("jobId".into(), id.clone()),
+            ("draftDigest".into(), digest),
+            ("target".into(), "range:0".into()),
+            ("rangeVersion".into(), "0".into()),
+            (
+                "rows".into(),
+                r#"[{"start":"1.","end":"unfinished","text":"My unpublished edit"}]"#.into(),
+            ),
+        ]
+        .into(),
+    };
+    crate::application::ui_drafts::save_ui_draft(f.state.clone(), input.clone()).unwrap();
+    let now = surtitle_core::now();
+    let selection:surtitle_core::DraftStudySelection=serde_json::from_value(json!({"id":"keep-excerpt","mediaId":media,"jobId":id,
+        "version":1,"text":"My saved excerpt","startMs":1100,"endMs":1900,"sourceStartMs":1000,"sourceEndMs":2000,
+        "cueIds":[],"ordinal":0,"origin":"manual","timing":"manual","confirmed":true,
+        "createdAt":now,"updatedAt":now,"sourceSnapshot":{"fixture":"source"}})).unwrap();
+    lock(&f.state.db)
+        .unwrap()
+        .insert_draft_study_selection(&selection)
+        .unwrap();
+    let billing = f.ledger_snapshot()[0].clone();
+    // Simulate process exit immediately after the authoritative SQLite transaction.
+    f.state
+        .ai
+        .retire_jobs(
+            std::slice::from_ref(&id),
+            Some(&receipt.id),
+            receipt.directory.file_name().unwrap().to_str(),
+            false,
+        )
+        .unwrap();
+    let f = f.reopen();
+    assert!(f.state.ai.pending_job_cleanup().unwrap().is_empty());
+    assert!(!f.state.ai.job_exists(&id).unwrap());
+    assert!(
+        binding_path(&f.state, &id)
+            .unwrap()
+            .try_exists()
+            .is_ok_and(|exists| !exists)
+    );
+    assert!(
+        receipt.directory.exists(),
+        "Another live job shares this audio"
+    );
+    assert!(apply_progress(&f.state, &id).is_err());
+    assert_eq!(serde_json::to_value(f.rows()).unwrap(), published);
+    assert_eq!(f.ledger_snapshot()[0], billing);
+    assert!(crate::application::ui_drafts::save_ui_draft(f.state.clone(), input).is_err());
+    {
+        let db = lock(&f.state.db).unwrap();
+        let selected = db.draft_study_selection("keep-excerpt").unwrap();
+        assert!(
+            selected.job_id.is_none() && selected.source_snapshot.is_null() && !selected.confirmed
+        );
+        let edit = surtitle_core::DraftStudySelectionEdit {
+            text: "An edited excerpt".into(),
+            start_ms: 1200,
+            end_ms: 1800,
+            confirmed: false,
+        };
+        db.update_draft_study_selection(&selected.id, selected.version, &edit)
+            .unwrap();
+        let draft = db
+            .list_editor_drafts(&media)
+            .unwrap()
+            .into_iter()
+            .find(|view| view.draft.fields["text"] == "My unpublished edit")
+            .unwrap()
+            .draft;
+        assert_eq!(draft.fields["end"], "unfinished");
+        let mut fields = draft.fields;
+        fields.insert("text".into(), "Edited after deletion".into());
+        db.save_editor_draft(&surtitle_core::SaveEditorDraft {
+            id: draft.id,
+            media_id: media.clone(),
+            kind: draft.kind,
+            source_key: draft.source_key,
+            expected_version: draft.version,
+            fields,
+            source_cues: vec![],
+        })
+        .unwrap();
+    }
+    let f = f.reopen();
+    let db = lock(&f.state.db).unwrap();
+    assert_eq!(
+        db.draft_study_selection("keep-excerpt").unwrap().text,
+        "An edited excerpt"
+    );
+    assert!(
+        db.list_editor_drafts(&media)
+            .unwrap()
+            .iter()
+            .any(|view| view.draft.fields["text"] == "Edited after deletion")
+    );
+}
+
+#[test]
+fn deleting_prepared_audio_identifies_paid_references_and_discards_free_estimates_together() {
+    let f = Fixture::new(false);
+    let receipt = load_receipt(&f.state, "22222222-2222-4222-8222-222222222222").unwrap();
+    let owner = job_bindings(&f.state)
+        .unwrap()
+        .into_iter()
+        .find(|b| b.preparation_id == receipt.id)
+        .unwrap();
+    let repair = job_bindings(&f.state)
+        .unwrap()
+        .into_iter()
+        .find(|b| b.repair_parent.is_some())
+        .unwrap();
+    let parent = repair.repair_parent.as_ref().unwrap();
+    let blocked = super::super::deletion::delete_job(&f.state, &parent.job_id).unwrap_err();
+    assert!(blocked.to_string().contains(&repair.job_id));
+    let (_, draft, _) = load_draft(&f.state, &owner).unwrap();
+    save_manual_range(
+        &f.state,
+        &owner.job_id,
+        &draft.digest,
+        1,
+        0,
+        ManualTranscriptContent::Subtitles {
+            segments: vec![ReviewText {
+                start_ms: 1250,
+                end_ms: 1750,
+                text: "Unpublished manual subtitle".into(),
+                ..Default::default()
+            }],
+        },
+    )
+    .unwrap();
+    let error = super::super::deletion::delete_preparation(&f.state, &receipt.id).unwrap_err();
+    assert!(error.to_string().contains(&owner.job_id), "{error}");
+    assert!(receipt.directory.is_dir());
+    let mut plan = receipt.prepared_job.clone();
+    plan.title = "Free estimate".into();
+    let free = f.state.ai.prepare(plan).unwrap();
+    register_fixture_job(&f.state, &receipt, &free, None).unwrap();
+    super::super::deletion::delete_job(&f.state, &owner.job_id).unwrap();
+    assert!(receipt.directory.is_dir() && f.state.ai.job_exists(&free.id).unwrap());
+    assert!(super::super::deletion::discard_quote(&f.state, &f.quote.id).is_err());
+    super::super::deletion::delete_preparation(&f.state, &receipt.id).unwrap();
+    let f = f.reopen();
+    assert!(!receipt.directory.exists());
+    assert!(!f.state.ai.job_exists(&free.id).unwrap());
+    assert!(f.state.ai.pending_job_cleanup().unwrap().is_empty());
+    let edits = lock(&f.state.db)
+        .unwrap()
+        .list_editor_drafts(&receipt.prepared_job.binding.media_id)
+        .unwrap();
+    assert!(edits.iter().any(
+        |edit| edit.draft.fields["text"] == "Unpublished manual subtitle"
+            && edit.draft.fields["start"] == "1.250"
+    ));
 }
 
 #[test]
@@ -343,6 +516,8 @@ fn forced_boundary_warning_survives_selected_local_reparse_and_publication() {
     );
     let ledger = fixture.ledger_snapshot();
     apply_progress(&fixture.state, &fixture.quote.id).unwrap();
+    assert!(!fixture.rows().iter().any(|row| row.text == "Recovered."));
+    apply_review(&fixture.state, &fixture.quote.id, &reparsed.digest).unwrap();
     assert_eq!(fixture.issues().len(), 1);
     assert_eq!(fixture.issues()[0].kind, "forced_chunk_boundary");
     assert!(fixture.rows().iter().any(|row| row.text == "Recovered."

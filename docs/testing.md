@@ -42,6 +42,20 @@ Before publishing platform-dependent Rust changes, run the build, workspace test
 
 Fixture-enabled development builds (`cargo build -p surtitle --features e2e-test --locked`) require an explicit absolute `SURTITLE_E2E_DATA_DIR` and refuse startup without it. Never point a fixture build or `cargo run -p surtitle-core --example seed_fixture` at normal `%LOCALAPPDATA%\app.surtitle.desktop` learning data.
 
+### Windows desktop operation tests
+
+On an interactive Windows desktop, stage the runtime and model with `pwsh native/windows/native-prepare.ps1 -WithDevModel`. Set `SURTITLE_TEST_FFMPEG` to the absolute path of an FFmpeg executable with ffprobe alongside it, then run:
+
+```powershell
+pwsh -NoProfile -STA -File native/windows/ui-e2e.ps1
+```
+
+This is the Windows CI desktop test. It opens the Windows file dialog, registers a generated video, checks the playhead stays at zero through audio preparation, approves a simulated provider request and uses the returned subtitles. It also exercises learning, settings, media management, data transfer and recovery after an interrupted send. Use `-Scenario core` for the first registration and transcription flow, `-Scenario multi` for multi-file selection or `-Scenario faults` for interruption and restart. Each run writes disposable profiles under `work/ui-e2e` and diagnostic evidence under `work/test-results/ui-e2e`.
+
+For hands-on testing, use that build with a fresh absolute `SURTITLE_E2E_DATA_DIR` and `SURTITLE_E2E_AI_SCENARIO=success`. The app sets up test models for Vertex AI and OpenAI. Other scenarios are `missing-usage`, `rate-limited-once`, `unknown-outcome`, `hold-response` and `partial-failure` (requires multiple requests). Local audio preparation and approval use the normal application flow. Provider responses and the model catalogue come from the fixture transport.
+
+To run the complete candidate and review flow with a real local FFmpeg/ffprobe pair, set `SURTITLE_TEST_FFMPEG` to the FFmpeg executable and run `cargo test -p surtitle --locked --features e2e-test notebook_flow -- --ignored`. It exercises mouse and keyboard input in actual GPUI components on the test platform and creates the three card clips in a disposable profile.
+
 Motion regressions in `ui/tests/*motion.rs` use the fake clock to inspect intermediate geometry, interrupted navigation, reveal reversal, fixed button hit regions, list reordering, current-only review input and reduced-motion settling. `ui/tests/native_aperture.rs` checks ordered apertures, clipping and cached replay at 100/125/150% fake DPI. The Windows renderer's hidden GPU test reads alpha and later-overlay pixels through both ClearView and the forced overwrite fallback. A native HWND regression checks the GDI-backed opaque parent after child movement and resize. Accessibility assertions use an activated AccessKit tree, not the test observer's static element-role metadata. Dialog tests cover guarded close, reactivation and handoff ordering; `gpui-pre-windows` tests distinguish a skipped draw from a submitted first frame.
 
 The Windows backend's `composition_video_tests` uses an isolated inactive window and Desktop Duplication, copying only its owned client crop to CPU memory. A deliberately split submission must first produce a detectable video/UI marker mismatch; shared production submissions then exercise reversals and check marker alignment, aspect, clipping and black backing in acquired compositor frames. A separate GPU test covers published ownership through detach, lease invalidation and target retirement. The ignored desktop `composition_tests` require `SURTITLE_RESOURCE_DIR` with the patched DLL and local D3D11 support.

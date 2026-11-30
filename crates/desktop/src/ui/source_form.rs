@@ -63,19 +63,12 @@ pub(crate) fn open_with_term(
             ("explanation".into(), String::new()),
         ]
         .into();
-        if cues
-            .iter()
-            .any(|cue| cue.timing_precision == "source_block")
-        {
-            fields.insert("audioStart".into(), precise(first.start_ms));
+        if cues.len() == 1 && first.timing_precision == "source_block" {
+            let [start, end] = first.listen_range();
+            fields.insert("audioStart".into(), precise(start));
             fields.insert(
                 "audioEnd".into(),
-                precise(
-                    cues.last()
-                        .unwrap()
-                        .end_ms
-                        .min(first.start_ms.saturating_add(180_000)),
-                ),
+                precise(end.min(start.saturating_add(180_000))),
             );
         }
         fields
@@ -102,7 +95,15 @@ pub(crate) fn open_saved(
 ) -> anyhow::Result<()> {
     let saved = draft.draft;
     let kind = saved.kind.clone();
-    let options = SourceOptions {
+    let options = saved_options(saved);
+    let key = editors
+        .update(cx, |editors, cx| editors.ensure(options, cx))
+        .map_err(anyhow::Error::msg)?;
+    open_key(session, editors, key, &kind, cx)
+}
+
+fn saved_options(saved: surtitle_core::EditorDraft) -> SourceOptions {
+    SourceOptions {
         media_id: saved.media_id,
         kind: saved.kind,
         source_key: saved.source_key,
@@ -112,11 +113,18 @@ pub(crate) fn open_saved(
             id: saved.id,
             version: saved.version,
         }),
-    };
-    let key = editors
-        .update(cx, |editors, cx| editors.ensure(options, cx))
-        .map_err(anyhow::Error::msg)?;
-    open_key(session, editors, key, &kind, cx)
+    }
+}
+
+pub(super) fn notebook_form(
+    session: Entity<Session>,
+    editors: Entity<SourceEditors>,
+    draft: surtitle_core::EditorDraft,
+    window: &mut Window,
+    cx: &mut gpui_kit::App,
+) -> Result<Entity<SourceForm>, String> {
+    let key = editors.update(cx, |editors, cx| editors.ensure(saved_options(draft), cx))?;
+    Ok(cx.new(|cx| SourceForm::new(session, editors, key, true, window, cx)))
 }
 
 fn open_key(
@@ -144,16 +152,19 @@ fn open_key(
             ..crate::desktop::dialog::options(size(px(640.), px(680.)), None, cx)
         },
         cx,
-        move |window, cx| cx.new(|cx| SourceForm::new(session, editors, key, window, cx)),
+        move |window, cx| cx.new(|cx| SourceForm::new(session, editors, key, false, window, cx)),
     )?;
     Ok(())
 }
 
-struct SourceForm {
+pub(super) struct SourceForm {
+    inline: bool,
+    edit_context: bool,
     session: Entity<Session>,
     editors: Entity<SourceEditors>,
     window: gpui_kit::AnyWindowHandle,
     close_focus: gpui_kit::FocusHandle,
+    save_focus: gpui_kit::FocusHandle,
     key: SourceKey,
     inputs: BTreeMap<String, Entity<TextareaState>>,
     delivered: BTreeMap<String, String>,
@@ -172,6 +183,7 @@ impl SourceForm {
         session: Entity<Session>,
         editors: Entity<SourceEditors>,
         key: SourceKey,
+        inline: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -184,7 +196,15 @@ impl SourceForm {
         let delivered = fields.clone();
         let mut subscriptions = vec![];
         for (name, value) in fields {
-            let input = cx.new(|cx| TextareaState::new(window, cx).default_value(value));
+            let input = cx.new(|cx| {
+                let input = TextareaState::new(window, cx);
+                let input = if inline {
+                    input.auto_grow(1, usize::MAX)
+                } else {
+                    input
+                };
+                input.default_value(value)
+            });
             let field = name.clone();
             subscriptions.push(cx.subscribe(
                 &input,
@@ -233,10 +253,12 @@ impl SourceForm {
             }
             cx.notify();
         }));
-        let weak = cx.entity().downgrade();
-        crate::desktop::dialog::set_close_guard(window, cx, move |_, cx| {
-            weak.update(cx, |this, _| !this.busy).unwrap_or(true)
-        });
+        if !inline {
+            let weak = cx.entity().downgrade();
+            crate::desktop::dialog::set_close_guard(window, cx, move |_, cx| {
+                weak.update(cx, |this, _| !this.busy).unwrap_or(true)
+            });
+        }
         let release_editors = editors.clone();
         let release_key = key.clone();
         cx.on_release(move |_, cx| {
@@ -244,10 +266,13 @@ impl SourceForm {
         })
         .detach();
         Self {
+            inline,
+            edit_context: false,
             session,
             editors,
             window: window.window_handle(),
             close_focus: cx.focus_handle(),
+            save_focus: cx.focus_handle(),
             key,
             inputs,
             delivered,
@@ -351,16 +376,40 @@ impl SourceForm {
             t("元の字幕が見つかりません", "Subtitle source is missing").to_owned()
         })?;
         if options.kind == "subtitle" {
-            let start_ms = parse_time(&get("start"))
-                .ok_or(t("開始時刻を確認してください", "Check start time"))?;
-            let end_ms =
-                parse_time(&get("end")).ok_or(t("終了時刻を確認してください", "Check end time"))?;
-            if end_ms <= start_ms {
-                return Err(t("終了は開始より後にしてください", "End must follow start").into());
-            }
             let mut cue = first.clone();
-            cue.start_ms = start_ms;
-            cue.end_ms = end_ms;
+            let start = get("start");
+            let end = get("end");
+            let untimed = first.timing_precision == "source_block";
+            // Older editor drafts prefilled the submitted interval without user timing.
+            let inherited_bounds = view.draft.is_some()
+                && untimed
+                && parse_time(&start) == Some(first.start_ms)
+                && parse_time(&end) == Some(first.end_ms)
+                && !fields.contains_key("authorTimes");
+            if !(untimed && start.trim().is_empty() && end.trim().is_empty() || inherited_bounds) {
+                let start_ms = parse_time(&start)
+                    .ok_or(t("開始時刻を確認してください", "Check start time"))?;
+                let end_ms =
+                    parse_time(&end).ok_or(t("終了時刻を確認してください", "Check end time"))?;
+                if end_ms <= start_ms
+                    || untimed && (start_ms < first.start_ms || end_ms > first.end_ms)
+                {
+                    return Err(t(
+                        "元音声の範囲内で開始より後の終了時刻を入力してください",
+                        "Enter an end after the start, within the source audio",
+                    )
+                    .into());
+                }
+                cue.start_ms = start_ms;
+                cue.end_ms = end_ms;
+                cue.timing_precision = "cue".into();
+                if let Some(reading) = &mut cue.reading {
+                    reading.listen_range_ms = None;
+                    if !reading.valid_for(start_ms, end_ms, "cue") {
+                        cue.reading = None;
+                    }
+                }
+            }
             cue.text = get("text").trim().into();
             if cue.text.is_empty() {
                 return Err(t("字幕を入力してください", "Enter subtitle text").into());
@@ -497,26 +546,21 @@ impl SourceForm {
         };
         let media_id = options.media_id.clone();
         let backend = self.session.read(cx).backend.clone();
-        let state = backend.state.clone();
-        let host = backend.host.clone();
+        let preview = crate::commands::playback::preview_media_range(
+            backend.host.clone(),
+            &backend.state,
+            media_id,
+            start_ms,
+            end_ms,
+        );
         self.previewing = true;
         self.error = None;
-        run(
-            &backend,
-            cx,
-            async move {
-                crate::commands::playback::preview_media_range(
-                    host, &state, media_id, start_ms, end_ms,
-                )
-                .await
-            },
-            |this, result, _| {
-                this.previewing = false;
-                if let Err(error) = result {
-                    this.error = Some(error);
-                }
-            },
-        );
+        run(&backend, cx, preview, |this, result, _| {
+            this.previewing = false;
+            if let Err(error) = result {
+                this.error = Some(error);
+            }
+        });
     }
     fn set_term_from_text(&mut self, value: String, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy || self.done || self.editors.read(cx).frozen() {
@@ -566,6 +610,9 @@ impl SourceForm {
                     this.done = true;
                     this.error = None;
                     this.session.update(cx, |session, cx| session.refresh(cx));
+                    if this.inline {
+                        return;
+                    }
                     let handle = this.window;
                     let _ = handle.update(cx, |_, window, cx| {
                         crate::desktop::dialog::request_close(window, cx);
@@ -703,12 +750,30 @@ impl Render for SourceForm {
                     .map(|options| options.source_cues.clone())
             })
             .unwrap_or_default();
+        let source_title = source.first().and_then(|cue| {
+            let snapshot = self.session.read(cx).snapshot.as_ref()?;
+            snapshot
+                .media
+                .iter()
+                .find(|m| m.id == cue.media_id)
+                .map(|m| m.title.clone())
+        });
+        let saved_silence = self
+            .editors
+            .read(cx)
+            .view(&self.key)
+            .and_then(|view| view.fields.get("confirmedNoSpeech"))
+            .is_some_and(|value| value == "true");
         let is_subtitle = self
             .editors
             .read(cx)
             .options(&self.key)
             .is_some_and(|options| options.kind == "subtitle");
-        if ready && !disabled && !self.focused_initial {
+        if self.inline && ready && !disabled && !self.focused_initial {
+            self.focused_initial = true;
+            self.save_focus.focus(window, cx);
+        }
+        if !self.inline && ready && !disabled && !self.focused_initial {
             self.focused_initial = true;
             let any_focused = self
                 .inputs
@@ -746,7 +811,8 @@ impl Render for SourceForm {
                         .accessibility_id(format!("source-{name}"))
                         .aria_label(label)
                         .disabled(disabled)
-                        .h(px(height))
+                        .when(self.inline, |input| input.min_h(px(height)))
+                        .when(!self.inline, |input| input.h(px(height)))
                 }))
         };
         let statuses = [
@@ -895,7 +961,7 @@ impl Render for SourceForm {
                 .absolute()
                 .size_0()
             })
-            .child(column().flex_shrink_0().px_5().py_4().gap_1()
+            .when(!self.inline, |page|page.child(column().flex_shrink_0().px_5().py_4().gap_1()
                 .border_b_1().border_color(cx.theme().border)
                 .child(dialog_title(if is_subtitle { t("字幕を編集", "Edit subtitle") } else { t("フレーズを保存", "Save phrase") }))
                 .child(muted(if is_subtitle {
@@ -903,13 +969,14 @@ impl Render for SourceForm {
                 } else {
                     t("音声と元の文脈を残して、覚えておきたい表現を復習します。", "Keep audio and original context with a phrase worth remembering.")
                 })))
+            )
             .child(column().id("source-editor-scroll").test_support().flex_1().min_h_0().overflow_y_scroll().p_5().gap_4()
             .when(is_subtitle, |body| body.child(column().gap_2().p_3().rounded(px(8.)).border_1().border_color(cx.theme().border)
                 .child(row().justify_between().gap_2()
                     .child(muted(t("元の字幕・出典", "Original subtitle and source")))
                     .child(self.preview_audio_button(ready, cx)))
                 .children(source.iter().map(|cue|div().child(format!("{}–{}  {}", precise(cue.start_ms), precise(cue.end_ms), cue.text))))
-                .when(source.iter().any(|cue|cue.timing_precision=="source_block"), |body|body.child(muted(t("この時刻は取得元の音声範囲です。本文の修正だけでは正確な字幕時刻には変わりません。", "These times identify the source audio range; editing text does not establish precise subtitle timing."))))))
+                .when(source.iter().any(|cue|cue.timing_precision=="source_block"), |body|body.child(muted(t("開始と終了を両方入力して保存すると同期字幕になります。本文だけを修正するときは時刻を空欄にしてください。", "Enter and save both times to synchronize this subtitle. Leave them blank to edit only the text."))))))
             .when(is_subtitle, |body|body
                 .children(source.iter().flat_map(|cue|cue.review_issues.iter()).enumerate().map(|(issue_index, issue)| {
                     column().p_3().border_1().border_color(cx.theme().border)
@@ -928,10 +995,21 @@ impl Render for SourceForm {
                 .child(field("text", t("字幕", "Subtitle"), 112.))
                 .child(field("translation", t("翻訳", "Translation"), 88.)))
             .when(!is_subtitle, |body| body
+                .when(self.inline, |body| body
+                    .child(row().justify_between().gap_2()
+                        .child(section_title(t("候補を編集", "Edit candidate")))
+                        .child(self.preview_audio_button(ready, cx)))
+                    .child(field("term", t("語彙・フレーズ", "Word or phrase"), 40.))
+                    .child(field("meaning", t("意味", "Meaning"), 72.)))
                 .child(column().gap_2().p_3().rounded(px(8.)).border_1().border_color(cx.theme().border)
                     .child(row().justify_between().gap_2()
                         .child(muted(t("復習に残す音声と出典", "Audio and source for review")))
-                        .child(self.preview_audio_button(ready, cx)))
+                        .when(!self.inline, |row| row.child(self.preview_audio_button(ready, cx))))
+                    .when_some(source_title.filter(|_| self.inline), |body, title| {
+                        body.child(section_title(title.clone()).id("notebook-source-title")
+                            .role(gpui_kit::accesskit::Role::Label).aria_label(title.clone()).aria_value(title)
+                            .w_full().min_w_0().whitespace_normal().test_support())
+                    })
                     .children(source.iter().enumerate().map(|(cue_index, cue)| {
                         row().items_start().gap_2()
                             .child(div().text_size(px(TEXT_CAPTION)).text_color(cx.theme().muted_foreground).font_features(tabular_numbers()).child(format!("{}–{}", precise(cue.start_ms), precise(cue.end_ms))))
@@ -947,7 +1025,7 @@ impl Render for SourceForm {
                                     )),
                             )
                     }))
-                    .child(row().flex_wrap().gap_2()
+                    .when(!self.inline, |body|body.child(row().flex_wrap().gap_2()
                         .child(compact_button("source-use-selection").ghost().accessibility_id("source-use-selection").label(t("選択箇所を語句に入れる", "Use selection as phrase")).disabled(disabled || !has_selected_text).on_click(cx.listener(|this, _, window, cx| {
                             let live = gpui_kit::base::TextSelection::selected_text(window, cx)
                                 .trim()
@@ -964,22 +1042,28 @@ impl Render for SourceForm {
                         .child(compact_button("source-use-example").ghost().accessibility_id("source-use-example").label(t("例文全体を語句に入れる", "Use example as phrase")).disabled(disabled || !example_nonempty).on_click(cx.listener(|this, _, window, cx| {
                             let example = this.editors.read(cx).view(&this.key).and_then(|v| v.fields.get("example").cloned()).unwrap_or_default();
                             this.set_term_from_text(example, window, cx);
-                        }))))
+                        })))))
                     .when(self.inputs.contains_key("audioStart"), |body| body
                         .child(muted(t("発話の正確な時刻は未確定です。取得元の範囲内で、保存する音声を選んでください（3分以内）。", "Exact speech timing is unavailable. Select up to 3 minutes within the source audio range to save.")))
                         .child(row().items_start().flex_shrink_0()
                             .child(field("audioStart", t("音声の開始", "Audio from"), 40.).flex_1())
                             .child(field("audioEnd", t("音声の終了", "Audio to"), 40.).flex_1()))))
-                .child(field("term", t("語彙・フレーズ", "Word or phrase"), 40.))
-                .child(field("meaning", t("意味", "Meaning"), 72.))
-                .child(field("example", t("例文・元の文脈", "Example and original context"), 96.))
-                .child(field("explanation", t("解説・メモ（任意）", "Explanation or notes (optional)"), 72.)))
-            .when(stale, |body| {
+                .when(!self.inline, |body| body
+                    .child(field("term", t("語彙・フレーズ", "Word or phrase"), 40.))
+                    .child(field("meaning", t("意味", "Meaning"), 72.)))
+                .when(self.inline, |body|body.child(compact_button("candidate-edit-context").ghost().self_start()
+                    .label(if self.edit_context { t("例文とメモを閉じる", "Hide example and notes") } else { t("例文とメモを編集", "Edit example and notes") })
+                    .on_click(cx.listener(|this,_,_,cx|{this.edit_context = !this.edit_context; cx.notify();}))))
+                .when(!self.inline || self.edit_context, |body|body.child(field("example", t("例文・元の文脈", "Example and original context"), 96.))
+                .child(field("explanation", t("解説・メモ（任意）", "Explanation or notes (optional)"), 72.))))
+            .when(saved_silence, |body| body.child(muted(t("発話なしと記録", "Marked as no speech"))))
+            .when(stale && source.is_empty(), |body| body.child(muted(t("この下書きは教材に保存されています。本文と時刻を引き続き編集できます。", "This draft is saved with the media. You can keep editing its text and times."))))
+            .when(stale && !source.is_empty(), |body| {
                 body.child(
                     div().child(t("出典が変わっています。関連付け前に現在の字幕を確認してください。", "The source changed. Review the current subtitles before rebinding.")),
                 )
             })
-            .when(!self.done && (stale || self.rebind_preview.is_some()), |body| {
+            .when(!self.done && !source.is_empty() && (stale || self.rebind_preview.is_some()), |body| {
                 body.child(
                     compact_button("inspect-source").self_start().ghost().accessibility_id("inspect-source")
                         .label(t("現在の出典を確認", "Review current source"))
@@ -1012,13 +1096,16 @@ impl Render for SourceForm {
                 )
             })
             .when_some(error, |body, error| {
-                body.child(div().text_color(cx.theme().danger).child(error))
+                body.child(div().id("source-error").test_support().role(gpui_kit::accesskit::Role::Alert)
+                    .accessibility_id("source-error").aria_label(error.clone()).aria_value(error.clone())
+                    .text_color(cx.theme().danger).child(error))
             }))
             .child(
                 column().flex_shrink_0().px_5().py_4().gap_3().border_t_1().border_color(cx.theme().border)
+                    .when(self.inline && window.viewport_size().height < px(600.), |footer| footer.flex_row().items_center().justify_between().flex_wrap().py_2())
                     .child(state_message(status, &statuses).text_size(px(13.)).text_color(cx.theme().muted_foreground))
-                    .child(row().justify_end()
-                    .child(
+                    .child(row().justify_end().flex_wrap()
+                    .when(!self.inline, |row|row.child(
                         button("close-source")
                             .track_focus(&self.close_focus)
                             .accessibility_id("close-source")
@@ -1026,9 +1113,9 @@ impl Render for SourceForm {
                             .accessibility_label(close_label)
                             .disabled(self.busy)
                             .on_click(|_, window, cx| { crate::desktop::dialog::request_close(window, cx); }),
-                    )
+                    ))
                     .child({
-                        let save_label = if is_subtitle {
+                        let save_label = if self.inline { t("復習カードにする", "Make review card") } else if is_subtitle {
                             t("内容を確認して保存", "Confirm and save")
                         } else {
                             t("フレーズを保存", "Save phrase")
@@ -1038,7 +1125,7 @@ impl Render for SourceForm {
                         } else {
                             "Ctrl+Enter"
                         };
-                        button("save-source")
+                        button("save-source").track_focus(&self.save_focus)
                             .accessibility_id("save-source")
                             .primary()
                             .accessibility_label(save_label)

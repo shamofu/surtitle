@@ -123,6 +123,8 @@ pub(super) struct ImportWorkspace {
     pub(super) backend: Backend,
     shared: Arc<Workspace>,
 }
+pub(super) struct WatchFiles(pub Option<Vec<String>>);
+impl gpui_kit::EventEmitter<WatchFiles> for ImportWorkspace {}
 impl ImportWorkspace {
     pub fn new(backend: Backend, cx: &mut Context<Self>) -> Self {
         let shared = Workspace::new(backend.generation.clone());

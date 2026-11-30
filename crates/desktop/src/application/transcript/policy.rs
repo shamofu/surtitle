@@ -61,12 +61,7 @@ pub(crate) fn compatible(
         .preparation_context
         .as_ref()
         .map_or(AiProvider::Vertex, |c| c.provider);
-    let generation = receipt
-        .preparation_context
-        .as_ref()
-        .map_or(0, |c| c.configuration_generation);
     provider == settings.active_provider
-        && generation == settings.ai_configuration_generation
         && if provider == AiProvider::Vertex && !boundary_repair {
             matches!(
                 receipt.chunk_profile,

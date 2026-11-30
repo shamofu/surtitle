@@ -11,6 +11,11 @@ pub(super) fn apply_received_output(
         crate::application::transcript::automatic::apply_progress(state, job_id)?;
         return Ok(());
     }
+    let _review_guard = lock(&state.ai_session.transcript_review)?;
+    ensure!(
+        state.ai.job_exists(job_id)?,
+        "This saved result was deleted"
+    );
     let response_hash = sha256_bytes(&serde_json::to_vec(&output)?);
     // An already applied response is a completed local operation. Its durable
     // marker takes precedence over later source edits, and this path writes nothing.
@@ -163,13 +168,21 @@ pub fn list_vocabulary_candidates(
     state: AppState,
     media_id: String,
 ) -> std::result::Result<Vec<VocabularyCandidate>, String> {
+    vocabulary_candidates(state, media_id, None)
+}
+
+pub fn vocabulary_candidates(
+    state: AppState,
+    media_id: String,
+    job_id: Option<&str>,
+) -> std::result::Result<Vec<VocabularyCandidate>, String> {
     (|| {
         let mut out = Vec::new();
         for q in state
             .ai
             .list_jobs()?
             .into_iter()
-            .filter(|q| q.binding.media_id == media_id)
+            .filter(|q| q.binding.media_id == media_id && job_id.is_none_or(|id| q.id == id))
         {
             let plan = state.ai.prepared_job(&q.id)?;
             if crate::application::transcript::study::quote_selection(&plan)?.is_some() {
@@ -188,7 +201,13 @@ pub fn list_vocabulary_candidates(
                             .iter()
                             .map(|id| lock(&state.db)?.segment(id))
                             .collect::<Result<Vec<_>>>()?;
-                        sources.sort_by_key(|source| source.start_ms);
+                        sources.sort_by(|a, b| {
+                            surtitle_core::TranscriptReading::key(a.reading, a.start_ms)
+                                .cmp(&surtitle_core::TranscriptReading::key(
+                                    b.reading, b.start_ms,
+                                ))
+                                .then_with(|| a.id.cmp(&b.id))
+                        });
                         let segment_id = sources
                             .first()
                             .context("candidate has no source")?

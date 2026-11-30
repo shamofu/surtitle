@@ -69,6 +69,15 @@ pub(super) fn original_transcript_text(response: &serde_json::Value) -> Option<S
         .join("\n");
     (!text.trim().is_empty() && text.len() <= 16000).then_some(text)
 }
+pub(super) fn progress_time(ms: u64) -> String {
+    let secs = ms / 1000;
+    if secs >= 3600 {
+        format!("{}:{:02}:{:02}", secs / 3600, secs / 60 % 60, secs % 60)
+    } else {
+        format!("{:02}:{:02}", secs / 60, secs % 60)
+    }
+}
+
 pub(super) fn timestamp(ms: u64) -> String {
     format!(
         "{:02}:{:02}:{:02}.{:03}",
@@ -114,8 +123,16 @@ pub(super) fn rows(segments: &[ReviewText]) -> Vec<RawRow> {
     segments
         .iter()
         .map(|s| RawRow {
-            start: timestamp(s.start_ms),
-            end: timestamp(s.end_ms),
+            start: if s.timing_precision == "cue" {
+                timestamp(s.start_ms)
+            } else {
+                String::new()
+            },
+            end: if s.timing_precision == "cue" {
+                timestamp(s.end_ms)
+            } else {
+                String::new()
+            },
             text: s.text.clone(),
         })
         .collect()
@@ -177,6 +194,7 @@ pub(super) fn manual(
             start_ms: a,
             end_ms: b,
             text: row.text.trim().into(),
+            reading: None,
             timing_precision: "cue".into(),
             word_anchors: vec![],
         });
@@ -193,7 +211,7 @@ pub(super) fn approval_error(
         && (quote.provider != provider || quote.ai_configuration_generation != generation)
     {
         return Some(
-            "AI設定が変更されました。新しい見積もりを作成してください。 / AI settings changed. Prepare a new estimate."
+            "AI設定が変更されました。送信内容を再確認してください。 / AI settings changed. Review the request again."
                 .into(),
         );
     }
@@ -201,18 +219,18 @@ pub(super) fn approval_error(
         .map_or(true, |expiry| expiry.timestamp_millis() <= now)
     {
         return Some(
-            "見積もりの有効期限が切れました。更新してから承認してください。 / This estimate expired. Refresh it before approving."
+            "送信内容の有効期限が切れました。更新して再度確認してください。 / This confirmation expired. Refresh the request."
                 .into(),
         );
     }
     if !quote.can_approve {
         return Some(quote.blocked_reason.clone().unwrap_or_else(|| {
-            "この見積もりは承認できません。 / This estimate cannot be approved.".into()
+            "この内容は送信できません。 / This request cannot be sent.".into()
         }));
     }
     if quote.digest.is_empty() {
         return Some(
-            "この見積もりの承認情報が不足しています。再見積もりしてください。 / This estimate has no approval digest."
+            "送信情報が不足しています。内容を更新してください。 / Refresh the request to prepare a complete confirmation."
                 .into(),
         );
     }
@@ -278,6 +296,8 @@ mod approval_tests {
     use super::*;
     fn quote() -> crate::application::ai::AiQuote {
         crate::application::ai::AiQuote {
+            approved_scope: None,
+            translation_target: None,
             ai_configuration_generation: 3,
             provider: surtitle_core::AiProvider::Vertex,
             id: "quote".into(),
@@ -286,9 +306,7 @@ mod approval_tests {
             start_ms: 0,
             end_ms: 1000,
             model: "model".into(),
-            estimated_usd: Some(0.01),
-            maximum_usd: Some(0.02),
-            input_tokens: 10,
+
             max_output_tokens: 100,
             expires_at: "2030-01-01T00:00:00Z".into(),
             warnings: vec![],
@@ -307,8 +325,7 @@ mod approval_tests {
             maximum_request_count: 3,
             maximum_send_duration_ms: 0,
             maximum_total_output_tokens: 300,
-            pricing_source: None,
-            unpriced: false,
+
             location: "global".into(),
             apply_policy: surtitle_ai::TranscriptApplyPolicy::Manual,
             target_cue_count: 1,
@@ -394,7 +411,7 @@ mod source_rebind_tests {
         let mut value:crate::application::continuations::AiContinuation=serde_json::from_value(serde_json::json!({
             "id":"same-request","mediaId":"media","kind":"vocabulary","start":"00:","end":"1.","wholeMedia":true,
             "focusTerm":"focus unchanged","preparationId":"old-audio","quoteId":"old-quote",
-            "modelInputs":{"vertex:vocabulary":{"enabled":"true","inputPrice":"1.","thinkingBudget":"-"}}
+            "modelInputs":{"vertex:vocabulary":{"enabled":"true","maxOutputTokens":"1.","thinkingBudget":"-"}}
         })).unwrap();
         let media:surtitle_core::Media=serde_json::from_value(serde_json::json!({
             "id":"media","title":"fixture","path":"C:/current.mp4","kind":"video","durationMs":5000,
@@ -409,6 +426,7 @@ mod source_rebind_tests {
             text: "Current exact source".into(),
             translation: None,
             status: "confirmed".into(),
+            reading: None,
             timing_precision: "cue".into(),
             review_issues: vec![],
         };

@@ -47,6 +47,8 @@ pub struct Services {
 }
 #[derive(Default)]
 struct AiSession {
+    #[cfg(feature = "e2e-test")]
+    mock_scenario: std::sync::OnceLock<surtitle_ai::MockScenario>,
     runtime: ai::runtime::RuntimeRegistry,
     dispatch: ai::scheduler::DispatchQueue,
     preparation: Mutex<Option<PreparationCancellation>>,
@@ -78,6 +80,11 @@ pub fn err(error: anyhow::Error) -> String {
 }
 
 impl Services {
+    #[cfg(feature = "e2e-test")]
+    pub(crate) fn mock_scenario(&self) -> Option<surtitle_ai::MockScenario> {
+        self.ai_session.mock_scenario.get().copied()
+    }
+
     #[cfg(test)]
     pub(crate) fn test_operations(&self) -> operations::OperationRegistry {
         self.operations.clone()
@@ -134,18 +141,27 @@ impl Services {
             .open(root.join("instance.lock"))?;
         instance_lock.try_lock().context("Surtitle is already using this data directory. Close the other window before restarting.")?;
         crate::restore_snapshot::remove_abandoned(&root)?;
-        for dir in ["card-audio", "backups", "prepared", "tools", "credentials"] {
+        for dir in [
+            "card-audio",
+            "backups",
+            "data-v1/prepared",
+            "tools",
+            "credentials",
+        ] {
             std::fs::create_dir_all(root.join(dir))?;
         }
         let preferences = PreferencesStore::open(root.join("preferences.json"))?;
         models::reconcile_credential_project(&preferences, &root)?;
-        let db = Store::open(root.join("learning.sqlite"))?;
+        let db = Store::open(root.join("data-v1/learning.sqlite"))?;
         let workspace =
-            surtitle_core::workspace::WorkspaceStore::open(root.join("workspace.sqlite"))?;
-        let ai = surtitle_ai::AiStore::open(root.join("charges.sqlite"))?;
+            surtitle_core::workspace::WorkspaceStore::open(root.join("data-v1/workspace.sqlite"))?;
+        let ai = surtitle_ai::AiStore::open(root.join("data-v1/ai-usage.sqlite"))?;
         let tools = ToolRuntime::open(root.join("tools"), tool_path)?;
         let changes = changes::Changes::default();
         let operations = operations::OperationRegistry::with_changes(changes.clone());
+        ai.set_pacing_interval_ms(u64::from(
+            preferences.read()?.settings.ai_pacing_interval_ms,
+        ))?;
         ai.recover_interrupted()?;
         let state = Arc::new(Self {
             runtime,
@@ -164,6 +180,7 @@ impl Services {
             ai_session: AiSession::default(),
             operations,
         });
+        transcript::deletion::recover(&state)?;
         transcript::automatic::recover(&state)?;
         Ok(state)
     }
@@ -172,15 +189,6 @@ impl Services {
         let mut settings = p.settings.clone();
         settings.credential_configured = p.credential_id.is_some();
         settings.openai.credential_configured = p.openai_credential_id.is_some();
-        // JSON keeps the wire field; operational spending limits belong to the ledger.
-        let budget = self.ai.budget()?;
-        settings.daily_budget_usd = budget.daily_microusd as f64 / 1_000_000.;
-        settings.monthly_budget_usd = Some(budget.monthly_microusd as f64 / 1_000_000.);
-        settings.per_job_budget_usd = Some(budget.per_job_microusd as f64 / 1_000_000.);
-        let openai_budget = self.ai.budget_for(surtitle_core::AiProvider::Openai)?;
-        settings.openai.daily_budget_usd = openai_budget.daily_microusd as f64 / 1_000_000.;
-        settings.openai.monthly_budget_usd = openai_budget.monthly_microusd as f64 / 1_000_000.;
-        settings.openai.per_job_budget_usd = openai_budget.per_job_microusd as f64 / 1_000_000.;
         Ok(settings)
     }
     pub fn player_state(&self) -> Result<PlayerState> {
@@ -198,7 +206,7 @@ impl Services {
         })
     }
     pub fn playback_tick(&self, persist: bool) -> Result<PlayerState> {
-        self.playback.tick(&self.db, persist)
+        self.playback.tick(self, persist)
     }
     /// Stage native geometry during prepaint; the Windows owner applies it after
     /// GPU encoding immediately before its corresponding frame is submitted.

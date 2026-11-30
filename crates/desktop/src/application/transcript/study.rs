@@ -241,20 +241,32 @@ fn prepare_selection(state: &AppState, request: PrepareSelection) -> Result<Sele
     } else {
         "ai"
     };
+    let replay = request
+        .cue_ids
+        .as_deref()
+        .and_then(|ids| match ids {
+            [id] => draft
+                .segments
+                .iter()
+                .find(|cue| cue.id == *id && cue.timing_precision == "source_block")
+                .and_then(|cue| cue.reading?.listen_range_ms),
+            _ => None,
+        })
+        .unwrap_or([snapshot.range.start_ms, snapshot.range.end_ms]);
     let selected = DraftStudySelection {
         id: surtitle_core::id(),
         media_id: draft.media_id,
         job_id: Some(request.job_id),
         version: 1,
         text,
-        start_ms: snapshot.range.start_ms,
-        end_ms: snapshot.range.end_ms,
+        start_ms: replay[0],
+        end_ms: replay[1],
         source_start_ms: snapshot.range.start_ms,
         source_end_ms: snapshot.range.end_ms,
         cue_ids: request.cue_ids.unwrap_or_default(),
         ordinal: request.ordinal,
         origin: origin.into(),
-        timing: if request.ordinal.is_some() {
+        timing: if snapshot.precision == surtitle_ai::StudySelectionPrecision::SourceBlock {
             "source_block"
         } else {
             "cue"
@@ -325,7 +337,9 @@ fn update_selection(state: &AppState, request: UpdateSelection) -> Result<Select
         selected.version == request.version,
         "This bookmark changed; reopen it"
     );
-    validate_source(state, &selected, request.confirm)?;
+    if request.confirm || selected.job_id.is_some() {
+        validate_source(state, &selected, request.confirm)?;
+    }
     let saved = lock(&state.db)?.update_draft_study_selection(
         &request.id,
         request.version,
@@ -639,7 +653,7 @@ pub async fn create_draft_selection_quote(
             } else {
                 quote
             };
-            let retry = quote.state != "prepared" || quote.already_charged_or_held_microusd > 0;
+            let retry = quote.state != "prepared" || quote.usage.started_sends > 0;
             crate::application::ai::quotes::quote_for_ui(&state, quote, retry)
         })
         .await

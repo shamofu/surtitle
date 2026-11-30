@@ -71,6 +71,13 @@ struct Candidate {
     #[serde(default)]
     translation: Option<String>,
 }
+struct DetachedEdit {
+    id: String,
+    version: u64,
+    text: Entity<TextareaState>,
+    start: Entity<InputState>,
+    end: Entity<InputState>,
+}
 pub(super) struct DraftStudyDialog {
     session: Entity<Session>,
     editors: Entity<EditorRegistry>,
@@ -85,6 +92,7 @@ pub(super) struct DraftStudyDialog {
     forms: BTreeMap<String, Entity<SelectionEditor>>,
     selected: Option<String>,
     detached: Option<Bookmark>,
+    detached_edit: Option<DetachedEdit>,
     pending: Option<(Bookmark, String)>,
     pending_prepare: Option<PrepareSelection>,
     requested_bookmark: Option<String>,
@@ -94,6 +102,25 @@ pub(super) struct DraftStudyDialog {
     _subscriptions: Vec<Subscription>,
 }
 impl DraftStudyDialog {
+    pub fn forget_job(&mut self, job: &str, cx: &mut Context<Self>) {
+        self.forms
+            .retain(|_, form| form.read(cx).bookmark.data.job_id.as_deref() != Some(job));
+        if self
+            .selected
+            .as_ref()
+            .is_some_and(|id| !self.forms.contains_key(id))
+        {
+            self.selected = None;
+        }
+        if self.job.as_deref() == Some(job) {
+            self.job = None;
+            self.review = None;
+            self.selected_cues.clear();
+            self.pending = None;
+            self.pending_prepare = None;
+        }
+        self.refresh(cx);
+    }
     pub fn retire_continuation(&mut self, id: &str, cx: &mut Context<Self>) {
         self.forms
             .retain(|_, form| form.read(cx).model_continuation.id != id);
@@ -188,6 +215,7 @@ impl DraftStudyDialog {
             forms: BTreeMap::new(),
             selected: None,
             detached: None,
+            detached_edit: None,
             pending: None,
             pending_prepare: None,
             requested_bookmark: None,
@@ -353,6 +381,62 @@ impl DraftStudyDialog {
             cx.notify();
         }
     }
+    fn edit_detached(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(bookmark) = self.detached.as_ref() else {
+            return;
+        };
+        self.detached_edit = Some(DetachedEdit {
+            id: bookmark.data.id.clone(),
+            version: bookmark.data.version,
+            text: cx
+                .new(|cx| TextareaState::new(window, cx).default_value(bookmark.data.text.clone())),
+            start: cx.new(|cx| {
+                InputState::new(window, cx).default_value(policy::timestamp(bookmark.data.start_ms))
+            }),
+            end: cx.new(|cx| {
+                InputState::new(window, cx).default_value(policy::timestamp(bookmark.data.end_ms))
+            }),
+        });
+        cx.notify();
+    }
+    fn save_detached(&mut self, cx: &mut Context<Self>) {
+        let Some(edit) = &self.detached_edit else {
+            return;
+        };
+        let (Some(start_ms), Some(end_ms)) = (
+            policy::parse_time(&edit.start.read(cx).value()),
+            policy::parse_time(&edit.end.read(cx).value()),
+        ) else {
+            self.error = Some(localized(
+                cx,
+                "開始と終了の時刻を確認してください。 / Check the start and end times.",
+            ));
+            cx.notify();
+            return;
+        };
+        let request = UpdateSelection {
+            id: edit.id.clone(),
+            version: edit.version,
+            text: edit.text.read(cx).value().to_string(),
+            start_ms,
+            end_ms,
+            confirm: false,
+        };
+        let state = self.session.read(cx).backend.state.clone();
+        self.perform(
+            cx,
+            async move {
+                Bookmark::from(
+                    commands::transcript_study::update_draft_selection(&state, request).await?,
+                )
+            },
+            |this, bookmark, cx| {
+                this.detached_edit = None;
+                this.detached = Some(bookmark);
+                this.refresh(cx);
+            },
+        );
+    }
     fn detached_action(&mut self, remove: bool, cx: &mut Context<Self>) {
         let Some(bookmark) = self.detached.clone() else {
             return;
@@ -473,7 +557,7 @@ impl Render for DraftStudyDialog {
             {
                 let id = job.id.clone();
                 let status_label = super::job_status_label(&job.status, cx);
-                let result_label = super::result_state_label(&job.result_state, cx);
+                let result_label = super::result_state_label(job.result_state, cx);
                 content = content.child(
                     Button::new(("draft-study-job", index))
                         .label(format!(
@@ -678,7 +762,7 @@ impl Render for DraftStudyDialog {
                     .p_4()
                     .child(localized(
                         cx,
-                        "復元されたブックマーク / Restored bookmark · original job unavailable",
+                        "教材に保存した抜粋 / Excerpt saved with this media",
                     ))
                     .child(bookmark.data.text.clone())
                     .child(locale_format!(
@@ -692,10 +776,12 @@ impl Render for DraftStudyDialog {
                     ))
                     .child(localized(
                         cx,
-                        "保存した本文と出典をJSONで書き出せます。学習用の確認には受信済みの本文から新しく範囲を選んでください。 / Export this preserved text and provenance as JSON. Select a new received source before confirming it for study.",
+                        "元の処理を削除した後も、本文と再生範囲をここで編集できます。 / You can edit the text and replay range after deleting the original job.",
                     ))
                     .child(
-                        row()
+                        row().flex_wrap()
+                            .child(Button::new("detached-edit").label(localized(cx, "抜粋を編集 / Edit excerpt"))
+                                .disabled(frozen).on_click(cx.listener(|this, _, window, cx| this.edit_detached(window, cx))))
                             .child(
                                 Button::new("detached-json")
                                     .label(localized(cx, "JSONを書き出す / Export JSON"))
@@ -712,6 +798,39 @@ impl Render for DraftStudyDialog {
                                         this.detached_action(true, cx)
                                     })),
                             ),
+                    ),
+            );
+        }
+        if let Some(edit) = &self.detached_edit
+            && self.detached.as_ref().is_some_and(|b| b.data.id == edit.id)
+        {
+            content = content.child(
+                column()
+                    .child(
+                        Textarea::new(&edit.text)
+                            .aria_label(localized(cx, "抜粋の本文 / Excerpt text"))
+                            .h(px(110.)),
+                    )
+                    .child(
+                        row()
+                            .child(
+                                Input::new(&edit.start)
+                                    .aria_label(localized(cx, "再生開始 / Replay start"))
+                                    .flex_1(),
+                            )
+                            .child(
+                                Input::new(&edit.end)
+                                    .aria_label(localized(cx, "再生終了 / Replay end"))
+                                    .flex_1(),
+                            ),
+                    )
+                    .child(
+                        Button::new("save-detached-excerpt")
+                            .primary()
+                            .self_start()
+                            .label(localized(cx, "抜粋を保存 / Save excerpt"))
+                            .disabled(frozen)
+                            .on_click(cx.listener(|this, _, _, cx| this.save_detached(cx))),
                     ),
             );
         }
@@ -736,10 +855,12 @@ impl Render for DraftStudyDialog {
             .child(
                 row().justify_end().flex_wrap().gap_2().child(
                     Button::new("close-draft-study")
-                        .label(localized(cx, "入力を残して閉じる / Close and keep input"))
-                        .on_click(|_, window, cx| {
-                            crate::desktop::dialog::request_close(window, cx);
-                        }),
+                        .label(localized(cx, "閉じる / Close"))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.session.update(cx, |session, cx| {
+                                super::close_detail(session, Some(&this.media), cx)
+                            });
+                        })),
                 ),
             );
         super::super::keyboard::form_tab_navigation(
@@ -1431,7 +1552,8 @@ impl SelectionEditor {
         }
         let backend = self.session.read(cx).backend.clone();
         let state = backend.state.clone();
-        let unpriced = quote.unpriced || quote.maximum_usd.is_none();
+
+        let job_id = quote.id.clone();
         self.perform(
             cx,
             async move {
@@ -1439,16 +1561,21 @@ impl SelectionEditor {
                     &state,
                     quote.id.clone(),
                     quote.digest.clone(),
-                    unpriced,
                     true,
                     quote.retry_policy.as_ref().map(|p| p.version),
                     Some(quote.ai_configuration_generation),
                 )
                 .await
             },
-            |this, _, cx| {
+            move |this, _, cx| {
                 this.quote = None;
-                this.session.update(cx, |session, cx| session.refresh(cx));
+                this.session.update(cx, |session, cx| {
+                    session.refresh(cx);
+                    cx.emit(crate::ui::session::UiEvent::AiApproved {
+                        source: super::AiPanel::Drafts(this.bookmark.data.media_id.clone()),
+                        job_id,
+                    });
+                });
                 this.load_candidates(cx);
             },
         );
@@ -1626,7 +1753,7 @@ impl Render for SelectionEditor {
         for reason in &self.bookmark.reasons {
             content = content.child(reason.clone());
         }
-        content=content.child(row().child(Input::new(&self.start).aria_label(localized(cx, "ブックマークの再生開始時刻 / Bookmark replay start time")).disabled(frozen||self.bookmark.stale).w(px(200.))).child(Input::new(&self.end).aria_label(localized(cx, "ブックマークの再生終了時刻 / Bookmark replay end time")).disabled(frozen||self.bookmark.stale).w(px(200.))).child(Button::new("play-bookmark").label(localized(cx, "原音 / Play original audio")).disabled(frozen).on_click(cx.listener(|this,_,_,cx|this.play(cx))))).child(Textarea::new(&self.text).aria_label(localized(cx, "ブックマークの本文 / Bookmark excerpt text")).disabled(frozen||self.bookmark.stale).h(px(135.))).child(row().child(Button::new("save-bookmark").label(localized(cx, "未確認のまま保存 / Save unconfirmed bookmark")).disabled(frozen||self.bookmark.stale).on_click(cx.listener(|this,_,_,cx|this.save(false,cx)))).child(Button::new("confirm-bookmark").primary().label(localized(cx, "本文と再生区間を学習用に確認 / Confirm text and replay interval for learning")).disabled(frozen||!self.bookmark.can_confirm||self.bookmark.stale).on_click(cx.listener(|this,_,_,cx|this.save(true,cx)))));
+        content=content.child(row().flex_wrap().child(Input::new(&self.start).aria_label(localized(cx, "ブックマークの再生開始時刻 / Bookmark replay start time")).disabled(frozen||self.bookmark.stale).flex_1().min_w(px(96.))).child(Input::new(&self.end).aria_label(localized(cx, "ブックマークの再生終了時刻 / Bookmark replay end time")).disabled(frozen||self.bookmark.stale).flex_1().min_w(px(96.))).child(Button::new("play-bookmark").label(localized(cx, "原音 / Play original audio")).disabled(frozen).on_click(cx.listener(|this,_,_,cx|this.play(cx))))).child(Textarea::new(&self.text).aria_label(localized(cx, "ブックマークの本文 / Bookmark excerpt text")).disabled(frozen||self.bookmark.stale).h(px(135.))).child(row().flex_wrap().child(Button::new("save-bookmark").label(localized(cx, "未確認のまま保存 / Save unconfirmed bookmark")).disabled(frozen||self.bookmark.stale).on_click(cx.listener(|this,_,_,cx|this.save(false,cx)))).child(Button::new("confirm-bookmark").primary().label(localized(cx, "本文と再生区間を学習用に確認 / Confirm text and replay interval for learning")).disabled(frozen||!self.bookmark.can_confirm||self.bookmark.stale).on_click(cx.listener(|this,_,_,cx|this.save(true,cx)))));
         for (index, draft) in self.recovery.iter().enumerate() {
             let fields = draft.fields.clone();
             content = content.child(
@@ -1728,7 +1855,34 @@ impl Render for SelectionEditor {
                 content = content.child(Alert::error("bookmark-card-error", error.clone()).small());
             }
         }
-        content=content.child(model_form).child(row().child(Button::new("save-bookmark-card").primary().label(localized(cx, "カードと選択範囲の音声を保存 / Save card and excerpt audio")).disabled(frozen||!confirmed||!ready).on_click(cx.listener(|this,_,_,cx|this.save_card(cx)))).child(Button::new("estimate-bookmark-ai").label(localized(cx, "この確認済み本文の語彙・解説を見積もる / Estimate vocabulary or explanation for confirmed text")).disabled(frozen||!confirmed).on_click(cx.listener(|this,_,_,cx|this.estimate(cx)))).child(Button::new("refresh-bookmark-candidates").label(localized(cx, "保存済み提案を再読込 / Refresh received suggestions")).disabled(frozen||!confirmed).on_click(cx.listener(|this,_,_,cx|this.load_candidates(cx)))));
+        content = content.child(model_form).child(
+            row()
+                .child(
+                    Button::new("save-bookmark-card")
+                        .primary()
+                        .label(localized(
+                            cx,
+                            "カードと選択範囲の音声を保存 / Save card and excerpt audio",
+                        ))
+                        .disabled(frozen || !confirmed || !ready)
+                        .on_click(cx.listener(|this, _, _, cx| this.save_card(cx))),
+                )
+                .child(
+                    Button::new("estimate-bookmark-ai")
+                        .label(localized(cx, "AIに送る内容を確認 / Review AI request"))
+                        .disabled(frozen || !confirmed)
+                        .on_click(cx.listener(|this, _, _, cx| this.estimate(cx))),
+                )
+                .child(
+                    Button::new("refresh-bookmark-candidates")
+                        .label(localized(
+                            cx,
+                            "保存済み提案を再読込 / Refresh received suggestions",
+                        ))
+                        .disabled(frozen || !confirmed)
+                        .on_click(cx.listener(|this, _, _, cx| this.load_candidates(cx))),
+                ),
+        );
         for (index, candidate) in self.candidates.iter().cloned().enumerate() {
             content = content.child(
                 column()
@@ -1793,10 +1947,7 @@ impl Render for SelectionEditor {
                 Button::new("bookmark-approve-ai")
                     .self_start()
                     .primary()
-                    .label(localized(
-                        cx,
-                        "表示した見積もりを承認して開始 / Approve displayed estimate and start",
-                    ))
+                    .label(localized(cx, "有料で表現を調べる / Look up phrases (paid)"))
                     .disabled(frozen || !confirmed || block.is_some())
                     .on_click(cx.listener(|this, _, _, cx| this.approve(cx))),
             );

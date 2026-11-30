@@ -298,7 +298,7 @@ fn transcript_filter_fixture(harness: &Harness) -> Vec<SubtitleSegment> {
         ..template.clone()
     })
     .collect::<Vec<_>>();
-    Store::open(harness.root.path().join("learning.sqlite"))
+    Store::open(harness.root.path().join("data-v1/learning.sqlite"))
         .unwrap()
         .set_segments("ui-media", &cues)
         .unwrap();
@@ -411,7 +411,7 @@ fn transcript_follow_and_background_updates_adopt_current_rows_immediately(
     })
     .unwrap();
     cues[1].text = "Keep incoming middle".into();
-    Store::open(harness.root.path().join("learning.sqlite"))
+    Store::open(harness.root.path().join("data-v1/learning.sqlite"))
         .unwrap()
         .set_segments("ui-media", &cues)
         .unwrap();
@@ -458,7 +458,7 @@ fn transcript_scroll_and_resize_keep_variable_height_rows_contiguous(cx: &mut Te
             ..cues[1].clone()
         });
     }
-    Store::open(harness.root.path().join("learning.sqlite"))
+    Store::open(harness.root.path().join("data-v1/learning.sqlite"))
         .unwrap()
         .set_segments("ui-media", &cues)
         .unwrap();
@@ -822,7 +822,8 @@ fn viewport_resize_settles_active_companion_and_caption_exits(cx: &mut TestAppCo
         assert!(window.try_find("caption-translation-text").is_none());
         let video = window.find("player-viewport").bounds();
         let rail = window.find("study-activity-rail").bounds();
-        assert!(video.size.width >= px(990.) && video.right() < rail.left());
+        assert!(video.size.width > window.viewport_size().width * 0.8);
+        assert!(video.right() < rail.left() && rail.left() - video.right() <= px(12.));
     })
     .unwrap();
     harness.close(cx);

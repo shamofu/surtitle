@@ -1,12 +1,135 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::*;
 
+#[gpui_kit::test]
+fn fresh_library_keyboard_can_open_media_without_a_pointer(cx: &mut TestAppContext) {
+    let harness = Harness::open(cx);
+    cx.update_window(harness.window, |_, window, app| {
+        window.render_frame(app);
+        assert_eq!(window.find("library-watch-file").focused(), Some(true));
+        for _ in 0..24 {
+            window.press("tab", app);
+            if window.find(("study", 0usize)).focused() == Some(true) {
+                break;
+            }
+        }
+        assert_eq!(window.find(("study", 0usize)).focused(), Some(true));
+        window.press("enter", app);
+    })
+    .unwrap();
+    harness.wait(cx, "keyboard opened media", |root, _| {
+        root.route == Route::Study("ui-media".into())
+    });
+    harness.close(cx);
+}
+
+#[gpui_kit::test]
+fn library_drop_opens_one_media_but_leaves_a_batch_in_import(cx: &mut TestAppContext) {
+    let harness = Harness::open(cx);
+    let files: Vec<_> = ["one", "two", "three"]
+        .into_iter()
+        .map(|stem| {
+            let file = harness.root.path().join(format!("{stem}.mp4"));
+            std::fs::write(&file, b"import fixture; never decoded").unwrap();
+            file.to_string_lossy().into_owned()
+        })
+        .collect();
+    harness.update(cx, |root, _, cx| {
+        root.library.update(cx, |library, cx| {
+            library.watch_files(Some(vec![files[0].clone()]), cx);
+        })
+    });
+    harness.wait(cx,"single-file import opened Study", |root, app| {
+        matches!(&root.route, Route::Study(id) if root.session.read(app).snapshot.as_ref().is_some_and(|snapshot|
+            snapshot.media.iter().any(|media| &media.id==id && media.title=="one")))
+    });
+    harness.route(cx, "library");
+    harness.update(cx, |root, _, cx| {
+        root.library.update(cx, |library, cx| {
+            library.watch_files(Some(files[1..].to_vec()), cx)
+        })
+    });
+    harness.wait(cx, "batch completed in import", |root, app| {
+        root.route == Route::Library
+            && root
+                .session
+                .read(app)
+                .snapshot
+                .as_ref()
+                .is_some_and(|snapshot| snapshot.media.len() == 4)
+            && app.windows().len() == 2
+    });
+    harness.close(cx);
+}
+
 fn open_study(harness: &Harness, cx: &mut TestAppContext) {
     cx.update_window(harness.window, |_, window, app| {
         window.click(("study", 0usize), app)
     })
     .unwrap();
     harness.drain_callbacks(cx);
+}
+
+#[cfg(all(not(windows), feature = "e2e-test"))]
+#[gpui_kit::test]
+fn newly_registered_media_reports_its_duration_while_paused(cx: &mut TestAppContext) {
+    let harness = Harness::open(cx);
+    harness
+        .state
+        .initialize_player(harness.root.path(), 0, || {})
+        .unwrap();
+    let file = harness.root.path().join("new recording.wav");
+    std::fs::write(
+        &file,
+        crate::application::transcript::fixtures::fixture_wav(1),
+    )
+    .unwrap();
+    harness.update(cx, |root, _, cx| {
+        root.library.update(cx, |library, cx| {
+            library.watch_files(Some(vec![file.to_string_lossy().into_owned()]), cx);
+        })
+    });
+    harness.wait(cx, "registered recording loaded", |root, _| {
+        matches!(&root.route, Route::Study(id) if harness.state.player_state().is_ok_and(|player|
+            player.ready && player.media_id.as_ref() == Some(id)))
+    });
+    let player = harness.state.playback_tick(true).unwrap();
+    let id = player.media_id.clone().unwrap();
+    let duration = player.duration_ms;
+    harness.host.emit(DesktopEvent::PlayerState(player));
+    harness.wait(
+        cx,
+        "duration published to the open study page",
+        |root, app| {
+            duration > 0
+                && root.session.read(app).snapshot.as_ref().is_some_and(|s| {
+                    s.media
+                        .iter()
+                        .any(|m| m.id == id && m.duration_ms == duration)
+                })
+        },
+    );
+    harness.drain_callbacks(cx);
+    let player = harness.state.player_state().unwrap();
+    assert!(player.paused);
+    assert_eq!(player.position_ms, 0);
+    let before = commands::synchronization::get_change_checkpoint(&harness.state).unwrap();
+    harness.state.playback_tick(true).unwrap();
+    assert_eq!(
+        commands::synchronization::get_change_checkpoint(&harness.state).unwrap(),
+        before
+    );
+    cx.update_window(harness.window, |_, window, app| {
+        window.click("play-toggle", app)
+    })
+    .unwrap();
+    harness.wait(cx, "explicit play starts playback", |_, _| {
+        harness
+            .state
+            .player_state()
+            .is_ok_and(|player| !player.paused)
+    });
+    harness.close(cx);
 }
 
 fn wait_for_library_playback(
@@ -45,7 +168,7 @@ fn library_navigation_refreshes_persisted_playback_without_using_unrelated_playe
     open_study(&harness, cx);
     // Persist through the real store, just as a successful playback tick does.
     // No native Windows player is installed by this fake-platform harness.
-    let store = Store::open(harness.root.path().join("learning.sqlite")).unwrap();
+    let store = Store::open(harness.root.path().join("data-v1/learning.sqlite")).unwrap();
     let mut media = store.media("ui-media").unwrap();
     media.duration_ms = 8000;
     media.last_position_ms = 6500;
@@ -115,6 +238,10 @@ fn library_navigation_persists_the_latest_player_clock_before_refresh_and_resume
     harness.wait_window(cx, harness.window, "ready seek action", |window| {
         window.find("forward-five").disabled() != Some(true)
     });
+    // The native host normally publishes the initial duration before this seek.
+    // Only subsequent position changes should leave the media revision alone.
+    harness.pause_playback_at(cx, 0);
+    harness.state.playback_tick(true).unwrap();
     cx.update_window(harness.window, |_, window, app| {
         window.click("forward-five", app)
     })
@@ -122,7 +249,7 @@ fn library_navigation_persists_the_latest_player_clock_before_refresh_and_resume
     harness.drain_callbacks(cx);
     let player = harness.state.player_state().unwrap();
     assert_eq!(player.position_ms, 5000);
-    let store = Store::open(harness.root.path().join("learning.sqlite")).unwrap();
+    let store = Store::open(harness.root.path().join("data-v1/learning.sqlite")).unwrap();
     assert_eq!(store.media("ui-media").unwrap().last_position_ms, 0);
     let checkpoint = commands::synchronization::get_change_checkpoint(&harness.state).unwrap();
     // There is no periodic native tick in this harness. Navigation must save the
@@ -143,7 +270,8 @@ fn library_navigation_persists_the_latest_player_clock_before_refresh_and_resume
     })
     .unwrap();
     harness.drain_callbacks(cx);
-    assert_eq!(harness.state.player_state().unwrap().position_ms, 5000);
+    let resumed = harness.state.player_state().unwrap();
+    assert!(resumed.position_ms >= 5000 && !resumed.paused);
     harness.close(cx);
 }
 
@@ -152,7 +280,7 @@ fn library_row_manage_button_filters_and_error_dismiss_preserve_study_click(
     cx: &mut TestAppContext,
 ) {
     let harness = Harness::open(cx);
-    let store = Store::open(harness.root.path().join("learning.sqlite")).unwrap();
+    let store = Store::open(harness.root.path().join("data-v1/learning.sqlite")).unwrap();
     let mut media = store.media("ui-media").unwrap();
     media.duration_ms = 8000;
     media.last_position_ms = 4000;
@@ -224,7 +352,7 @@ fn library_shows_contextual_alert_for_missing_media_and_segmented_controls_work_
     cx: &mut TestAppContext,
 ) {
     let harness = Harness::open(cx);
-    let store = Store::open(harness.root.path().join("learning.sqlite")).unwrap();
+    let store = Store::open(harness.root.path().join("data-v1/learning.sqlite")).unwrap();
     let mut media = store.media("ui-media").unwrap();
     media.status = "missing".into();
     store.put_media(&media).unwrap();

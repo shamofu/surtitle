@@ -41,10 +41,50 @@ pub struct SubtitleSegment {
     pub translation: Option<String>,
     #[serde(default = "cue_timing", skip_serializing_if = "is_cue_timing")]
     pub timing_precision: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reading: Option<TranscriptReading>,
     #[serde(default = "confirmed")]
     pub status: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub review_issues: Vec<SubtitleReviewIssue>,
+}
+
+impl SubtitleSegment {
+    /// Bounds for listening or initializing a user-reviewed excerpt editor.
+    pub fn listen_range(&self) -> [u64; 2] {
+        self.reading
+            .filter(|_| self.timing_precision == "source_block")
+            .and_then(|reading| reading.listen_range_ms)
+            .unwrap_or([self.start_ms, self.end_ms])
+    }
+}
+
+/// Position within the submitted audio's transcript; a preview is only a listening aid.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TranscriptReading {
+    pub submission_start_ms: u64,
+    pub submission_end_ms: u64,
+    pub ordinal: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listen_range_ms: Option<[u64; 2]>,
+}
+impl TranscriptReading {
+    pub fn key(reading: Option<Self>, fallback_start_ms: u64) -> (u64, u32) {
+        reading.map_or((fallback_start_ms, 0), |r| {
+            (r.submission_start_ms, r.ordinal)
+        })
+    }
+    pub fn valid_for(self, start: u64, end: u64, precision: &str) -> bool {
+        self.submission_start_ms <= start
+            && start < end
+            && end <= self.submission_end_ms
+            && (precision != "source_block"
+                || (start, end) == (self.submission_start_ms, self.submission_end_ms))
+            && self
+                .listen_range_ms
+                .is_none_or(|[a, b]| precision == "source_block" && start <= a && a < b && b <= end)
+    }
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -207,9 +247,6 @@ impl AiProvider {
 pub struct OpenAiSettings {
     pub credential_configured: bool,
     pub ai_models: std::collections::BTreeMap<String, AiModelPreference>,
-    pub daily_budget_usd: f64,
-    pub monthly_budget_usd: f64,
-    pub per_job_budget_usd: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -229,11 +266,6 @@ pub struct AppSettings {
     pub locale: String,
     pub learning_language: String,
     pub explanation_language: String,
-    pub daily_budget_usd: f64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub monthly_budget_usd: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub per_job_budget_usd: Option<f64>,
     pub vertex_project: String,
     pub vertex_location: String,
     pub credential_configured: bool,
@@ -248,6 +280,8 @@ pub struct AppSettings {
     pub proficiency: String,
     #[serde(default)]
     pub ai_models: std::collections::BTreeMap<String, AiModelPreference>,
+    #[serde(default = "default_ai_pacing_interval_ms")]
+    pub ai_pacing_interval_ms: u32,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -255,24 +289,15 @@ pub struct AiModelPreference {
     pub model_id: String,
     #[serde(default = "default_transcription_mode")]
     pub transcription_mode: String,
+    /// Legacy saved numbers remain explicit until the user selects the model recommendation.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub recommended_output_tokens: bool,
     pub max_output_tokens: u32,
     pub thinking_level: Option<String>,
     pub thinking_budget: Option<i32>,
-    pub price: Option<AiPricePreference>,
 }
 fn default_transcription_mode() -> String {
     "transcribe".into()
-}
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AiPricePreference {
-    pub id: String,
-    pub source: String,
-    pub observed_at_ms: i64,
-    pub input_microusd_per_million: u64,
-    pub output_microusd_per_million: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub audio_microusd_per_minute: Option<u64>,
 }
 fn default_proficiency() -> String {
     "B1".into()
@@ -303,6 +328,10 @@ fn default_motion_preference() -> String {
 fn default_caption_gap_mode() -> String {
     "review".into()
 }
+pub const DEFAULT_AI_PACING_INTERVAL_MS: u32 = 15_000;
+fn default_ai_pacing_interval_ms() -> u32 {
+    DEFAULT_AI_PACING_INTERVAL_MS
+}
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
@@ -315,9 +344,6 @@ impl Default for AppSettings {
             locale: "ja".into(),
             learning_language: "en".into(),
             explanation_language: "ja".into(),
-            daily_budget_usd: 0.,
-            monthly_budget_usd: Some(0.),
-            per_job_budget_usd: Some(0.),
             vertex_project: String::new(),
             vertex_location: "global".into(),
             credential_configured: false,
@@ -327,6 +353,7 @@ impl Default for AppSettings {
             replay_context_ms: default_replay_context(),
             proficiency: default_proficiency(),
             ai_models: Default::default(),
+            ai_pacing_interval_ms: default_ai_pacing_interval_ms(),
         }
     }
 }
@@ -484,19 +511,6 @@ mod settings_tests {
             serde_json::to_value(reduced).unwrap()["motionPreference"],
             "reduce"
         );
-    }
-
-    #[test]
-    fn legacy_settings_preserve_budget_fallback() {
-        let mut value = serde_json::to_value(AppSettings::default()).unwrap();
-        for field in ["monthlyBudgetUsd", "perJobBudgetUsd"] {
-            value.as_object_mut().unwrap().remove(field);
-        }
-        value["dailyBudgetUsd"] = serde_json::json!(12.);
-        let legacy: AppSettings = serde_json::from_value(value.clone()).unwrap();
-        assert_eq!(legacy.daily_budget_usd, 12.);
-        assert_eq!(legacy.monthly_budget_usd, None);
-        assert_eq!(legacy.per_job_budget_usd, None);
     }
 
     #[test]

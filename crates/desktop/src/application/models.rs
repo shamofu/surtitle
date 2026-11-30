@@ -3,10 +3,9 @@ use crate::application::*;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use surtitle_ai::{
-    CredentialMetadata, CredentialVault, ExecutionConfig, PriceSnapshot, ThinkingConfig,
-    VertexDiscovery,
+    CredentialMetadata, CredentialVault, ExecutionConfig, ThinkingConfig, VertexDiscovery,
 };
-use surtitle_core::{AiModelPreference, AiPricePreference, AiProvider, AppSettings};
+use surtitle_core::{AiModelPreference, AiProvider, AppSettings};
 
 pub(crate) fn execution_for(
     settings: &AppSettings,
@@ -28,20 +27,12 @@ pub(crate) fn execution_for(
         settings.active_provider,
         purpose,
     )?;
-    let mut execution = to_execution_for(
+    Ok(to_execution_for(
         &model,
         &settings.vertex_location,
         settings.active_provider,
         purpose,
-    );
-    if settings.active_provider == AiProvider::Vertex
-        && purpose == "transcription"
-        && model.transcription_mode == "transcribe"
-    {
-        // Word timestamps are only supported by Transcribe's synchronous API.
-        execution.response_mode = surtitle_ai::ResponseMode::GenerateContent;
-    }
-    Ok(execution)
+    ))
 }
 
 pub(crate) fn to_execution(model: &AiModelPreference, location: &str) -> ExecutionConfig {
@@ -62,14 +53,6 @@ pub(crate) fn to_execution(model: &AiModelPreference, location: &str) -> Executi
             (_, Some(tokens)) => ThinkingConfig::Budget { tokens },
             _ => ThinkingConfig::Omit,
         },
-        price: model.price.as_ref().map(|price| PriceSnapshot {
-            id: price.id.clone(),
-            source: price.source.clone(),
-            observed_at_ms: price.observed_at_ms,
-            input_microusd_per_million: price.input_microusd_per_million,
-            output_microusd_per_million: price.output_microusd_per_million,
-            audio_microusd_per_minute: price.audio_microusd_per_minute,
-        }),
     }
 }
 
@@ -81,16 +64,42 @@ fn to_execution_for(
 ) -> ExecutionConfig {
     let mut execution = to_execution(model, location);
     execution.provider = provider;
+    execution.response_mode = response_mode(provider, purpose, &model.transcription_mode);
+    if model.recommended_output_tokens {
+        execution.max_output_tokens = surtitle_ai::recommended_output_tokens(
+            provider,
+            &model.model_id,
+            execution.response_mode,
+        );
+    }
     if provider == AiProvider::Openai {
         execution.location = "global".into();
         execution.thinking = ThinkingConfig::Omit;
-        execution.response_mode = if purpose == "transcription" {
-            surtitle_ai::ResponseMode::AudioTranscriptions
-        } else {
-            surtitle_ai::ResponseMode::StreamResponses
-        };
     }
     execution
+}
+
+fn response_mode(provider: AiProvider, purpose: &str, mode: &str) -> surtitle_ai::ResponseMode {
+    use surtitle_ai::ResponseMode::*;
+    match (provider, purpose, mode) {
+        (AiProvider::Openai, "transcription", _) => AudioTranscriptions,
+        (AiProvider::Openai, _, _) => StreamResponses,
+        (AiProvider::Vertex, "transcription", "transcribe") => GenerateContent,
+        (AiProvider::Vertex, _, _) => StreamGenerateContent,
+    }
+}
+
+pub(crate) fn recommended_tokens(
+    provider: AiProvider,
+    purpose: &str,
+    model_id: &str,
+    mode: &str,
+) -> u32 {
+    surtitle_ai::recommended_output_tokens(
+        provider,
+        model_id,
+        response_mode(provider, purpose, mode),
+    )
 }
 
 pub(crate) fn preference_for(execution: &ExecutionConfig, transcribe: bool) -> AiModelPreference {
@@ -102,6 +111,7 @@ pub(crate) fn preference_for(execution: &ExecutionConfig, transcribe: bool) -> A
             "subtitles"
         }
         .into(),
+        recommended_output_tokens: false,
         max_output_tokens: execution.max_output_tokens,
         thinking_level: match &execution.thinking {
             ThinkingConfig::Level { level } => Some(level.clone()),
@@ -111,14 +121,6 @@ pub(crate) fn preference_for(execution: &ExecutionConfig, transcribe: bool) -> A
             ThinkingConfig::Budget { tokens } => Some(tokens),
             _ => None,
         },
-        price: execution.price.as_ref().map(|p| AiPricePreference {
-            id: p.id.clone(),
-            source: p.source.clone(),
-            observed_at_ms: p.observed_at_ms,
-            input_microusd_per_million: p.input_microusd_per_million,
-            output_microusd_per_million: p.output_microusd_per_million,
-            audio_microusd_per_minute: p.audio_microusd_per_minute,
-        }),
     }
 }
 
@@ -215,14 +217,6 @@ pub(crate) fn fixture_execution() -> ExecutionConfig {
         location: "global".into(),
         max_output_tokens: 12288,
         thinking: ThinkingConfig::Omit,
-        price: Some(PriceSnapshot {
-            id: "offline-fixture".into(),
-            source: "offline".into(),
-            observed_at_ms: 1_788_825_600_000,
-            input_microusd_per_million: 2_000_000,
-            output_microusd_per_million: 12_000_000,
-            audio_microusd_per_minute: None,
-        }),
     }
 }
 
@@ -230,6 +224,10 @@ pub async fn list_vertex_models(
     state: AppState,
     location: Option<String>,
 ) -> std::result::Result<Vec<surtitle_ai::DiscoveredModel>, String> {
+    #[cfg(feature = "e2e-test")]
+    if state.mock_scenario().is_some() {
+        return Ok(super::ai::fixtures::mock_models(AiProvider::Vertex));
+    }
     async {
         let (credential, location) = {
             let prefs = state.preferences.read()?;
@@ -249,52 +247,6 @@ pub async fn list_vertex_models(
     .map_err(err)
 }
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PriceLookup {
-    pub(crate) price: Option<AiPricePreference>,
-    pub(crate) candidates: Vec<surtitle_ai::PriceCandidate>,
-    pub(crate) observed_at_ms: i64,
-    pub(crate) complete: bool,
-}
-
-pub async fn lookup_vertex_price(
-    state: AppState,
-    model_id: String,
-    location: Option<String>,
-) -> std::result::Result<PriceLookup, String> {
-    async {
-        let (credential, location) = {
-            let prefs = state.preferences.read()?;
-            (
-                prefs
-                    .credential_id
-                    .clone()
-                    .context("Import a service-account key in Settings")?,
-                location.unwrap_or_else(|| prefs.settings.vertex_location.clone()),
-            )
-        };
-        let lookup = VertexDiscovery::new(CredentialVault::new(state.root.join("credentials"))?)?
-            .pricing(&credential, &model_id, &location)
-            .await?;
-        Ok(PriceLookup {
-            price: lookup.price.map(|p| AiPricePreference {
-                id: p.id,
-                source: p.source,
-                observed_at_ms: p.observed_at_ms,
-                input_microusd_per_million: p.input_microusd_per_million,
-                output_microusd_per_million: p.output_microusd_per_million,
-                audio_microusd_per_minute: p.audio_microusd_per_minute,
-            }),
-            candidates: lookup.candidates,
-            observed_at_ms: lookup.observed_at_ms,
-            complete: lookup.complete,
-        })
-    }
-    .await
-    .map_err(err)
-}
-
 use super::playback::configure_sentence_pause;
 type IpcResult<T> = std::result::Result<T, String>;
 
@@ -302,6 +254,10 @@ pub(super) fn reconcile_credential_project(
     preferences: &PreferencesStore,
     root: &std::path::Path,
 ) -> Result<()> {
+    #[cfg(feature = "e2e-test")]
+    if preferences.read()?.mock_profile {
+        return Ok(());
+    }
     let credential_id = preferences.read()?.credential_id.clone();
     let Some(credential_id) = credential_id else {
         return Ok(());
@@ -333,25 +289,6 @@ fn apply_credential_metadata(
     })
 }
 
-fn budget_limits(settings: &AppSettings) -> Result<surtitle_ai::BudgetLimits> {
-    // Missing new fields denote the old single-cap request format.
-    let daily = settings.daily_budget_usd;
-    let monthly = settings.monthly_budget_usd.unwrap_or(daily);
-    let per_job = settings.per_job_budget_usd.unwrap_or(daily);
-    ensure!(
-        [daily, monthly, per_job]
-            .into_iter()
-            .all(|amount| amount.is_finite() && (0.0..=1000.).contains(&amount)),
-        "invalid budget"
-    );
-    let microusd = |amount: f64| (amount * 1_000_000.).floor() as u64;
-    Ok(surtitle_ai::BudgetLimits {
-        per_job_microusd: microusd(per_job),
-        daily_microusd: microusd(daily),
-        monthly_microusd: microusd(monthly),
-    })
-}
-
 fn validate_application_settings(settings: &AppSettings) -> Result<()> {
     ensure!(
         ["dark", "light", "system"].contains(&settings.theme.as_str())
@@ -371,19 +308,16 @@ fn validate_application_settings(settings: &AppSettings) -> Result<()> {
             && !settings.explanation_language.trim().is_empty(),
         "language is required"
     );
+    ensure!(
+        u64::from(settings.ai_pacing_interval_ms) <= surtitle_ai::MAX_PACING_INTERVAL_MS,
+        "Block pacing interval must be between 0 and 60000 ms"
+    );
     crate::application::models::validate_settings(settings)?;
     Ok(())
 }
 
 fn save_application_settings(state: &AppState, mut settings: AppSettings) -> Result<()> {
-    // Monetary limits live only in charges.sqlite. Wire fields are filled
-    // from the ledger by Services::settings, never persisted as a second cap.
-    settings.daily_budget_usd = 0.;
-    settings.monthly_budget_usd = None;
-    settings.per_job_budget_usd = None;
-    settings.openai.daily_budget_usd = 0.;
-    settings.openai.monthly_budget_usd = 0.;
-    settings.openai.per_job_budget_usd = 0.;
+    let interval_ms = settings.ai_pacing_interval_ms;
     state.preferences.update(|preferences| {
         // Credential identity is owned by JSON import, never by a stale form.
         settings.vertex_project = preferences.settings.vertex_project.clone();
@@ -402,6 +336,7 @@ fn save_application_settings(state: &AppState, mut settings: AppSettings) -> Res
         preferences.settings = settings;
         Ok(())
     })?;
+    state.ai.set_pacing_interval_ms(u64::from(interval_ms))?;
     Ok(())
 }
 
@@ -416,17 +351,13 @@ fn refresh_playback_settings(state: &AppState) -> Result<()> {
 }
 
 /// Full-settings setup retained for service regression fixtures. Native autosave
-/// uses budget-only and preference-only patches with separate durable authorities.
+/// updates individual settings under a revision check.
 #[cfg(test)]
 pub fn update_settings(state: AppState, settings: AppSettings) -> IpcResult<()> {
     (|| {
         let _transition = state.preferences.settings_transition()?;
         validate_application_settings(&settings)?;
-        let limits = budget_limits(&settings)?;
-        let openai_limits = openai_budget_limits(&settings)?;
         save_application_settings(&state, settings)?;
-        state.ai.set_budget(limits)?;
-        state.ai.set_budget_for(AiProvider::Openai, openai_limits)?;
         refresh_playback_settings(&state)
     })()
     .map_err(err)
@@ -453,16 +384,6 @@ pub fn get_settings_state(state: AppState) -> IpcResult<SettingsState> {
     .map_err(err)
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct BudgetPatch {
-    #[serde(default)]
-    pub(crate) provider: AiProvider,
-    pub(crate) daily_budget_usd: f64,
-    pub(crate) monthly_budget_usd: f64,
-    pub(crate) per_job_budget_usd: f64,
-}
-
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct SettingsPatch {
@@ -481,7 +402,7 @@ pub struct SettingsPatch {
     pub(crate) replay_context_ms: Option<u16>,
     pub(crate) proficiency: Option<String>,
     pub(crate) ai_models: Option<std::collections::BTreeMap<String, AiModelPreference>>,
-    pub(crate) budgets: Option<BudgetPatch>,
+    pub(crate) ai_pacing_interval_ms: Option<u32>,
 }
 
 impl SettingsPatch {
@@ -501,12 +422,9 @@ impl SettingsPatch {
             || self.replay_context_ms.is_some()
             || self.proficiency.is_some()
             || self.ai_models.is_some()
+            || self.ai_pacing_interval_ms.is_some()
     }
     fn apply(self, settings: &mut AppSettings) {
-        let location_changed = self
-            .vertex_location
-            .as_ref()
-            .is_some_and(|value| value != &settings.vertex_location);
         macro_rules! assign {
             ($($name:ident),+ $(,)?) => { $(if let Some(value) = self.$name { settings.$name = value; })+ };
         }
@@ -523,18 +441,14 @@ impl SettingsPatch {
             sentence_pause,
             review_autoplay_audio,
             replay_context_ms,
-            proficiency
+            proficiency,
+            ai_pacing_interval_ms
         );
         if let Some(models) = self.ai_models {
             settings.ai_models.extend(models);
         }
         if let Some(models) = self.openai_models {
             settings.openai.ai_models.extend(models);
-        }
-        if location_changed {
-            for model in settings.ai_models.values_mut() {
-                model.price = None;
-            }
         }
     }
 }
@@ -551,19 +465,7 @@ pub fn update_settings_patch(
             current.revision == expected_revision,
             "Settings changed; reload before saving"
         );
-        ensure!(
-            patch.budgets.is_none() || !patch.has_preferences(),
-            "Save budgets separately from other settings"
-        );
-        if let Some(budgets) = patch.budgets {
-            let mut settings = current.settings;
-            settings.daily_budget_usd = budgets.daily_budget_usd;
-            settings.monthly_budget_usd = Some(budgets.monthly_budget_usd);
-            settings.per_job_budget_usd = Some(budgets.per_job_budget_usd);
-            state
-                .ai
-                .set_budget_for(budgets.provider, budget_limits(&settings)?)?;
-        } else if patch.has_preferences() {
+        if patch.has_preferences() {
             let playback_changed = patch
                 .sentence_pause
                 .is_some_and(|value| value != current.settings.sentence_pause);
@@ -592,6 +494,11 @@ fn import_credential_file(state: &AppState, file: Option<&std::path::Path>) -> R
     let Some(file) = file else {
         return Ok(false);
     };
+    #[cfg(feature = "e2e-test")]
+    ensure!(
+        state.mock_scenario().is_none(),
+        "Mock AI uses a local fixture credential."
+    );
     let _transition = state.preferences.settings_transition()?;
     let vault = CredentialVault::new(state.root.join("credentials"))?;
     let credential = vault.import_service_account(file)?;
@@ -623,17 +530,12 @@ pub(crate) fn verify_ai_selection(
     Ok(())
 }
 
-#[cfg(test)]
-fn openai_budget_limits(settings: &AppSettings) -> Result<surtitle_ai::BudgetLimits> {
-    let mut projected = settings.clone();
-    projected.daily_budget_usd = settings.openai.daily_budget_usd;
-    projected.monthly_budget_usd = Some(settings.openai.monthly_budget_usd);
-    projected.per_job_budget_usd = Some(settings.openai.per_job_budget_usd);
-    budget_limits(&projected)
-}
-
 pub fn save_openai_api_key(state: AppState, api_key: String) -> IpcResult<()> {
     let key = zeroize::Zeroizing::new(api_key);
+    #[cfg(feature = "e2e-test")]
+    if state.mock_scenario().is_some() {
+        return Err("Mock AI uses a local fixture credential.".into());
+    }
     (|| -> Result<()> {
         let _transition = state.preferences.settings_transition()?;
         let vault = CredentialVault::new(state.root.join("credentials"))?;
@@ -653,6 +555,10 @@ pub fn save_openai_api_key(state: AppState, api_key: String) -> IpcResult<()> {
 }
 
 pub fn remove_openai_api_key(state: AppState) -> IpcResult<()> {
+    #[cfg(feature = "e2e-test")]
+    if state.mock_scenario().is_some() {
+        return Err("Mock AI uses a local fixture credential.".into());
+    }
     (|| -> Result<()> {
         let _transition = state.preferences.settings_transition()?;
         let id = state.preferences.read()?.openai_credential_id.clone();
@@ -675,6 +581,10 @@ pub fn remove_openai_api_key(state: AppState) -> IpcResult<()> {
 }
 
 pub async fn list_openai_models(state: AppState) -> IpcResult<Vec<surtitle_ai::DiscoveredModel>> {
+    #[cfg(feature = "e2e-test")]
+    if state.mock_scenario().is_some() {
+        return Ok(super::ai::fixtures::mock_models(AiProvider::Openai));
+    }
     async {
         let id = state
             .preferences
@@ -780,76 +690,6 @@ mod settings_tests {
         assert!(!root.path().join("preferences.json").exists());
     }
 
-    fn assert_displayed_budget(state: &Services, daily: f64, monthly: f64, per_job: f64) {
-        let settings = state.settings().unwrap();
-        assert_eq!(settings.daily_budget_usd, daily);
-        assert_eq!(settings.monthly_budget_usd, Some(monthly));
-        assert_eq!(settings.per_job_budget_usd, Some(per_job));
-    }
-
-    #[test]
-    fn legacy_preferences_do_not_replace_independent_ledger_limits() {
-        let root = tempfile::tempdir().unwrap();
-        let state = Services::open(root.path().to_path_buf()).unwrap();
-        state
-            .preferences
-            .update(|p| {
-                p.settings.daily_budget_usd = 99.;
-                p.settings.monthly_budget_usd = None;
-                p.settings.per_job_budget_usd = None;
-                Ok(())
-            })
-            .unwrap();
-        state
-            .ai
-            .set_budget(surtitle_ai::BudgetLimits {
-                daily_microusd: 3_000_000,
-                monthly_microusd: 20_000_000,
-                per_job_microusd: 1_000_000,
-            })
-            .unwrap();
-        drop(state);
-        let reopened = Services::open(root.path().to_path_buf()).unwrap();
-        assert_displayed_budget(&reopened, 3., 20., 1.);
-        let mut settings = reopened.settings().unwrap();
-        settings.monthly_budget_usd = Some(30.);
-        settings.per_job_budget_usd = Some(0.);
-        update_settings(reopened.clone(), settings).unwrap();
-        assert_displayed_budget(&reopened, 3., 30., 0.);
-        assert_eq!(
-            reopened.ai.budget().unwrap(),
-            surtitle_ai::BudgetLimits {
-                daily_microusd: 3_000_000,
-                monthly_microusd: 30_000_000,
-                per_job_microusd: 0,
-            }
-        );
-    }
-
-    #[test]
-    fn legacy_save_sets_all_caps_and_every_explicit_cap_is_validated() {
-        let root = tempfile::tempdir().unwrap();
-        let state = Services::open(root.path().to_path_buf()).unwrap();
-        let mut wire = serde_json::to_value(state.settings().unwrap()).unwrap();
-        wire.as_object_mut().unwrap().remove("monthlyBudgetUsd");
-        wire.as_object_mut().unwrap().remove("perJobBudgetUsd");
-        wire["dailyBudgetUsd"] = serde_json::json!(7.);
-        update_settings(state.clone(), serde_json::from_value(wire).unwrap()).unwrap();
-        assert_displayed_budget(&state, 7., 7., 7.);
-        for field in ["daily", "monthly", "per_job"] {
-            for invalid in [-0.01, 1000.01, f64::INFINITY, f64::NAN] {
-                let mut settings = state.settings().unwrap();
-                match field {
-                    "daily" => settings.daily_budget_usd = invalid,
-                    "monthly" => settings.monthly_budget_usd = Some(invalid),
-                    _ => settings.per_job_budget_usd = Some(invalid),
-                }
-                assert!(update_settings(state.clone(), settings).is_err());
-                assert_displayed_budget(&state, 7., 7., 7.);
-            }
-        }
-    }
-
     #[test]
     fn old_form_cannot_replace_a_newly_imported_credential_identity() {
         let root = tempfile::tempdir().unwrap();
@@ -914,64 +754,12 @@ mod settings_tests {
         );
         assert!(reopened.read().unwrap().settings.credential_configured);
     }
-    #[test]
-    fn failed_preferences_save_cannot_raise_the_ledger_or_displayed_budget() {
-        let root = tempfile::tempdir().unwrap();
-        let state = Services::open(root.path().to_path_buf()).unwrap();
-        let previous = state.ai.budget().unwrap();
-        std::fs::create_dir(root.path().join("preferences.json")).unwrap();
-        let mut settings = state.settings().unwrap();
-        settings.daily_budget_usd = 10.;
-        settings.monthly_budget_usd = Some(100.);
-        settings.per_job_budget_usd = Some(1.);
-        assert!(update_settings(state.clone(), settings).is_err());
-        assert_eq!(state.ai.budget().unwrap(), previous);
-        assert_displayed_budget(&state, 0., 0., 0.);
-        assert_eq!(
-            state.preferences.read().unwrap().settings.daily_budget_usd,
-            0.
-        );
-    }
-    #[test]
-    fn failed_ledger_update_never_advertises_the_uncommitted_budget_after_reopen() {
-        let root = tempfile::tempdir().unwrap();
-        let state = Services::open(root.path().to_path_buf()).unwrap();
-        let connection = rusqlite::Connection::open(root.path().join("charges.sqlite")).unwrap();
-        connection.execute_batch("CREATE TRIGGER reject_budget BEFORE UPDATE ON ai_provider_settings BEGIN SELECT RAISE(ABORT, 'fixture rejects budget'); END;").unwrap();
-        let mut settings = state.settings().unwrap();
-        settings.daily_budget_usd = 10.;
-        settings.monthly_budget_usd = Some(100.);
-        settings.per_job_budget_usd = Some(1.);
-        assert!(update_settings(state.clone(), settings).is_err());
-        assert_eq!(
-            state.preferences.read().unwrap().settings.daily_budget_usd,
-            0.
-        );
-        assert_displayed_budget(&state, 0., 0., 0.);
-        drop(state);
-        let reopened = Services::open(root.path().to_path_buf()).unwrap();
-        assert_displayed_budget(&reopened, 0., 0., 0.);
-        assert_eq!(
-            reopened.ai.budget().unwrap(),
-            surtitle_ai::BudgetLimits::default()
-        );
-        connection
-            .execute_batch("DROP TRIGGER reject_budget;")
-            .unwrap();
-        let mut settings = reopened.settings().unwrap();
-        settings.daily_budget_usd = 2.;
-        settings.monthly_budget_usd = Some(20.);
-        settings.per_job_budget_usd = Some(0.5);
-        update_settings(reopened.clone(), settings).unwrap();
-        assert_displayed_budget(&reopened, 2., 20., 0.5);
-        assert_eq!(reopened.ai.budget().unwrap().daily_microusd, 2_000_000);
-    }
     fn patch(json: serde_json::Value) -> SettingsPatch {
         serde_json::from_value(json).unwrap()
     }
 
     #[test]
-    fn provider_profiles_and_caps_survive_switches_and_restart() {
+    fn provider_profiles_survive_switches_and_restart() {
         let root = tempfile::tempdir().unwrap();
         let state = Services::open(root.path().to_path_buf()).unwrap();
         let initial = get_settings_state(state.clone()).unwrap();
@@ -979,7 +767,6 @@ mod settings_tests {
         assert!(initial.settings.openai.ai_models.is_empty());
         let mut openai_model = preference_for(&fixture_execution(), false);
         openai_model.model_id = "openai-text-fixture".into();
-        openai_model.price = None;
         let selected = update_settings_patch(
             state.clone(),
             initial.revision,
@@ -989,20 +776,9 @@ mod settings_tests {
         )
         .unwrap();
         assert_eq!(selected.settings.ai_configuration_generation, 1);
-        let with_vertex_budget = update_settings_patch(state.clone(), selected.revision, patch(serde_json::json!({
-            "budgets":{"provider":"vertex","dailyBudgetUsd":1.,"monthlyBudgetUsd":5.,"perJobBudgetUsd":0.5}
-        }))).unwrap();
-        assert_eq!(
-            with_vertex_budget.settings.active_provider,
-            AiProvider::Openai
-        );
-        assert_eq!(with_vertex_budget.settings.ai_configuration_generation, 1);
-        let with_both_budgets = update_settings_patch(state.clone(), with_vertex_budget.revision, patch(serde_json::json!({
-            "budgets":{"provider":"openai","dailyBudgetUsd":2.,"monthlyBudgetUsd":10.,"perJobBudgetUsd":1.}
-        }))).unwrap();
         let switched = update_settings_patch(
             state.clone(),
-            with_both_budgets.revision,
+            selected.revision,
             patch(serde_json::json!({"activeProvider":"vertex"})),
         )
         .unwrap();
@@ -1021,8 +797,6 @@ mod settings_tests {
         }
         drop(state);
         let reopened = Services::open(root.path().to_path_buf()).unwrap();
-        assert_displayed_budget(&reopened, 1., 5., 0.5);
-        assert_eq!(reopened.settings().unwrap().openai.monthly_budget_usd, 10.);
         assert_eq!(
             reopened.settings().unwrap().openai.ai_models["translation"].model_id,
             "openai-text-fixture"
@@ -1171,93 +945,34 @@ mod settings_tests {
     }
 
     #[test]
-    fn budgets_are_atomic_separate_and_never_written_to_preferences() {
+    fn pacing_preference_survives_restart_and_only_changes_the_local_dispatch_interval() {
         let root = tempfile::tempdir().unwrap();
         let state = Services::open(root.path().to_path_buf()).unwrap();
         let initial = get_settings_state(state.clone()).unwrap();
-        let budgets =
-            serde_json::json!({"dailyBudgetUsd":1.,"monthlyBudgetUsd":5.,"perJobBudgetUsd":0.5});
+        assert_eq!(state.ai.pacing_interval_ms(), 15_000);
+        let updated = update_settings_patch(
+            state.clone(),
+            initial.revision,
+            patch(serde_json::json!({"aiPacingIntervalMs": 42_000})),
+        )
+        .unwrap();
+        assert_eq!(state.ai.pacing_interval_ms(), 42_000);
+        assert_eq!(
+            updated.settings.ai_configuration_generation,
+            initial.settings.ai_configuration_generation
+        );
         assert!(
             update_settings_patch(
                 state.clone(),
-                initial.revision.clone(),
-                patch(serde_json::json!({"budgets":budgets,"theme":"light"}))
+                updated.revision,
+                patch(serde_json::json!({"aiPacingIntervalMs": 60_001})),
             )
             .is_err()
         );
-        let saved = update_settings_patch(
-            state.clone(),
-            initial.revision,
-            patch(serde_json::json!({"budgets":budgets})),
-        )
-        .unwrap();
-        assert_displayed_budget(&state, 1., 5., 0.5);
-        assert!(
-            !root.path().join("preferences.json").exists(),
-            "budget-only saves must not touch JSON"
-        );
-        update_settings_patch(
-            state.clone(),
-            saved.revision,
-            patch(serde_json::json!({"theme":"light"})),
-        )
-        .unwrap();
-        let disk: serde_json::Value = serde_json::from_reader(
-            std::fs::File::open(root.path().join("preferences.json")).unwrap(),
-        )
-        .unwrap();
-        for field in ["dailyBudgetUsd", "monthlyBudgetUsd", "perJobBudgetUsd"] {
-            assert!(disk["settings"].get(field).is_none());
-        }
         drop(state);
         let reopened = Services::open(root.path().to_path_buf()).unwrap();
-        assert_displayed_budget(&reopened, 1., 5., 0.5);
-    }
-
-    #[test]
-    fn failed_budget_patch_leaves_both_readback_and_revision_unchanged() {
-        let root = tempfile::tempdir().unwrap();
-        let state = Services::open(root.path().to_path_buf()).unwrap();
-        let initial = get_settings_state(state.clone()).unwrap();
-        let connection = rusqlite::Connection::open(root.path().join("charges.sqlite")).unwrap();
-        connection.execute_batch("CREATE TRIGGER reject_budget BEFORE UPDATE ON ai_provider_settings BEGIN SELECT RAISE(ABORT,'fixture failure'); END;").unwrap();
-        assert!(update_settings_patch(state.clone(),initial.revision.clone(),patch(serde_json::json!({"budgets":{"dailyBudgetUsd":3.,"monthlyBudgetUsd":8.,"perJobBudgetUsd":1.}}))).is_err());
-        assert_eq!(
-            get_settings_state(state.clone()).unwrap().revision,
-            initial.revision
-        );
-        assert!(!root.path().join("preferences.json").exists());
-    }
-
-    #[test]
-    fn location_patch_invalidates_all_model_prices_without_changing_credential_identity() {
-        let root = tempfile::tempdir().unwrap();
-        let state = Services::open(root.path().to_path_buf()).unwrap();
-        let mut model = preference_for(&fixture_execution(), false);
-        model.price = Some(AiPricePreference {
-            id: "price".into(),
-            source: "user".into(),
-            observed_at_ms: 1,
-            input_microusd_per_million: 1,
-            output_microusd_per_million: 1,
-            audio_microusd_per_minute: None,
-        });
-        state
-            .preferences
-            .update(|p| {
-                p.settings.ai_models.insert("translation".into(), model);
-                Ok(())
-            })
-            .unwrap();
-        let before = get_settings_state(state.clone()).unwrap();
-        let next = update_settings_patch(
-            state.clone(),
-            before.revision,
-            patch(serde_json::json!({"vertexLocation":"us-central1"})),
-        )
-        .unwrap();
-        assert!(next.settings.ai_models["translation"].price.is_none());
-        assert!(!next.settings.credential_configured);
+        assert_eq!(reopened.settings().unwrap().ai_pacing_interval_ms, 42_000);
+        assert_eq!(reopened.ai.pacing_interval_ms(), 42_000);
     }
 
     #[test]

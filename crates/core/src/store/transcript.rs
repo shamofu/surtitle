@@ -1,6 +1,82 @@
 use super::*;
 
 impl Store {
+    /// Read authored review history before detaching a job's learning material.
+    pub fn authored_transcript_history<R: DeserializeOwned, D: DeserializeOwned>(
+        &self,
+        job_id: &str,
+    ) -> Result<(Vec<R>, Vec<D>)> {
+        fn values<T: DeserializeOwned>(conn: &Connection, sql: &str, id: &str) -> Result<Vec<T>> {
+            let mut query = conn.prepare(sql)?;
+            let mut rows = query.query([id])?;
+            let mut result = Vec::new();
+            while let Some(row) = rows.next()? {
+                result.push(serde_json::from_str(&row.get::<_, String>(0)?)?);
+            }
+            Ok(result)
+        }
+        Ok((
+            values(
+                &self.conn,
+                "SELECT data FROM transcript_range_revisions WHERE job_id=?",
+                job_id,
+            )?,
+            values(
+                &self.conn,
+                "SELECT data FROM transcript_drafts WHERE job_id=? AND EXISTS(SELECT 1 FROM json_each(data,'$.conflicts') WHERE json_extract(value,'$.resolution.kind')='manual')",
+                job_id,
+            )?,
+        ))
+    }
+
+    /// Publish independent editable drafts and revoke the deleted job's projection atomically.
+    pub fn detach_ai_result(&mut self, job_id: &str, drafts: &[EditorDraft]) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        for draft in drafts {
+            super::editor_drafts::validate(draft)?;
+            ensure!(
+                !draft.binding_verified && draft.kind == "subtitle",
+                "Unexpected retained draft"
+            );
+            tx.execute("INSERT INTO editor_drafts(id,media_id,kind,source_key,version,data) VALUES(?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING",
+                params![draft.id,draft.media_id,draft.kind,draft.source_key,i64::try_from(draft.version)?,serde_json::to_string(draft)?])?;
+        }
+        let mut query = tx.prepare(
+            "SELECT data FROM draft_study_selections WHERE json_extract(data,'$.jobId')=?",
+        )?;
+        let bookmarks = query
+            .query_map([job_id], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(query);
+        for json in bookmarks {
+            let mut selected = serde_json::from_str::<DraftStudySelection>(&json)?.detached();
+            selected.version = selected
+                .version
+                .checked_add(1)
+                .context("Bookmark version overflow")?;
+            tx.execute(
+                "UPDATE draft_study_selections SET version=?,data=? WHERE id=?",
+                params![
+                    i64::try_from(selected.version)?,
+                    serde_json::to_string(&selected)?,
+                    selected.id
+                ],
+            )?;
+        }
+        for sql in [
+            "DELETE FROM transcript_range_selections WHERE job_id=?",
+            "DELETE FROM transcript_range_revisions WHERE job_id=?",
+            "DELETE FROM transcript_draft_heads WHERE job_id=?",
+            "DELETE FROM transcript_drafts WHERE job_id=?",
+            "DELETE FROM transcript_publications WHERE job_id=?",
+            "DELETE FROM transcript_adoptions WHERE job_id=?",
+            "DELETE FROM ai_result_applications WHERE job_id=?",
+        ] {
+            tx.execute(sql, [job_id])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
     /// Operational markers stay on this device and are excluded from learning exports.
     pub fn ai_result_applied(
         &self,
@@ -231,16 +307,7 @@ impl Store {
             })? == 1,
             "transcript media is missing"
         );
-        let current = {
-            let mut statement =
-                tx.prepare("SELECT data FROM segments WHERE media_id=? ORDER BY start_ms,id")?;
-            let json = statement
-                .query_map([media_id], |row| row.get::<_, String>(0))?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            json.iter()
-                .map(|value| Ok(serde_json::from_str::<SubtitleSegment>(value)?))
-                .collect::<Result<Vec<_>>>()?
-        };
+        let current = super::transcript_publication::read_segments(&tx, media_id)?;
         ensure!(
             subtitle_revision(&current)? == expected_revision,
             "source subtitles changed; review a new preparation"

@@ -58,13 +58,24 @@ fn activity_shows_real_local_parent_child_progress_and_cancels_only_its_preparat
     harness.wait_window(
         cx,
         activity_window,
-        "actual local operations in Activity",
-        |window| {
-            window.try_find(parent_row.clone()).is_some()
-                && window.try_find(child_row.clone()).is_some()
-                && window.try_find(failed_row.clone()).is_some()
-        },
+        "failed operation needs attention",
+        |window| window.try_find(failed_row.clone()).is_some(),
     );
+    cx.update_window(activity_window, |_, window, app| {
+        assert!(
+            window
+                .find(failed_row.clone())
+                .label()
+                .unwrap()
+                .contains("Fixture tool check failure")
+        );
+        window.click("activity-tab-running", app);
+    })
+    .unwrap();
+    harness.wait_window(cx, activity_window, "running parent and child", |window| {
+        window.try_find(parent_row.clone()).is_some()
+            && window.try_find(child_row.clone()).is_some()
+    });
     cx.update_window(activity_window, |_, window, app| {
         assert!(
             window
@@ -73,13 +84,6 @@ fn activity_shows_real_local_parent_child_progress_and_cancels_only_its_preparat
                 .label()
                 .unwrap()
                 .contains("17 / 100 bytes")
-        );
-        assert!(
-            window
-                .find(failed_row.clone())
-                .label()
-                .unwrap()
-                .contains("Fixture tool check failure")
         );
         assert!(
             window
@@ -98,16 +102,20 @@ fn activity_shows_real_local_parent_child_progress_and_cancels_only_its_preparat
         None,
     );
     child.finish(&Ok(()), false, None);
+    cx.update_window(activity_window, |_, window, app| {
+        window.click("activity-tab-history", app)
+    })
+    .unwrap();
     harness.wait_window(
         cx,
         activity_window,
         "terminal operation status refresh",
         |window| {
             window
-                .find(parent_row.clone())
-                .label()
-                .unwrap()
-                .contains("Cancelled")
+                .try_find(parent_row.clone())
+                .and_then(|item| item.label().map(str::to_owned))
+                .as_deref()
+                .is_some_and(|label| label.contains("Cancelled"))
                 && window
                     .find(child_row.clone())
                     .label()
@@ -121,6 +129,8 @@ fn activity_shows_real_local_parent_child_progress_and_cancels_only_its_preparat
                 .try_find(format!("cancel-operation-{preparation_id}"))
                 .is_none_or(|item| !item.visible())
         );
+        window.click("activity-tab-attention", app);
+        window.render_frame(app);
         window.click(format!("open-operation-{failed_id}"), app);
     })
     .unwrap();
@@ -175,15 +185,16 @@ fn activity_entry_and_local_dialog_save_reload_durable_unfinished_requests(
             )
         });
     });
-    harness.wait(cx, "actual AI request dialog", |_, app| {
-        app.windows().len() == 2
+    harness.wait(cx, "AI request panel alongside the page", |root, app| {
+        matches!(root.route, Route::Study(_))
+            && root.ai.read(app).current_panel().is_some()
+            && app.windows().len() == 1
     });
-    let dialog = cx.read(|app| {
-        app.windows()
-            .into_iter()
-            .find(|window| *window != harness.window)
-            .unwrap()
-    });
+    let dialog = harness.window;
+    cx.update_window(dialog, |_, window, app| {
+        window.click("ai-request-options", app)
+    })
+    .unwrap();
     let label = "Phrase to explain; blank finds expressions";
     harness.wait_window(cx, dialog, "accessible request input", |window| {
         window.try_find_by_label(label).is_some()
@@ -201,9 +212,11 @@ fn activity_entry_and_local_dialog_save_reload_durable_unfinished_requests(
     })
     .unwrap();
     cx.run_until_parked();
-    cx.update_window(dialog, |_, window, _| window.remove_window())
-        .unwrap();
-    // Activity is already selected: local save/close must invalidate its list.
+    cx.update_window(dialog, |_, window, app| {
+        window.click("close-ai-request", app)
+    })
+    .unwrap();
+    harness.route(cx, "activity");
     let mut new_id = None;
     harness.wait(cx, "actual dialog input persisted", |_, _| {
         commands::continuations::list_ai_continuations(&harness.state)
@@ -267,88 +280,33 @@ fn activity_entry_and_local_dialog_save_reload_durable_unfinished_requests(
 }
 
 #[gpui_kit::test]
-fn activity_displays_monthly_budget_with_provider_names_and_unlimited_label(
-    cx: &mut TestAppContext,
-) {
+fn activity_groups_show_the_selected_work_and_report_provider_usage(cx: &mut TestAppContext) {
     let harness = Harness::open(cx);
-    let mut settings = harness.state.settings().unwrap();
-    settings.locale = "en".into();
-    settings.monthly_budget_usd = Some(0.0);
-    settings.openai.monthly_budget_usd = 12.5;
-    commands::models::update_settings(&harness.state, settings).unwrap();
-    harness.update(cx, |root, _, cx| {
-        root.session.update(cx, |session, cx| session.refresh(cx));
-    });
-    harness.wait(cx, "updated budgets in en", |root, app| {
-        root.session
-            .read(app)
-            .snapshot
-            .as_ref()
-            .is_some_and(|snapshot| {
-                snapshot.settings.locale == "en"
-                    && snapshot
-                        .budgets
-                        .get(&surtitle_core::AiProvider::Vertex)
-                        .is_some_and(|budget| budget.limit_usd == 0.0)
-                    && snapshot
-                        .budgets
-                        .get(&surtitle_core::AiProvider::Openai)
-                        .is_some_and(|budget| (budget.limit_usd - 12.5).abs() < 1e-6)
-            })
-    });
     harness.route(cx, "activity");
-    let activity_window = harness.activity_window(cx);
-    harness.wait_window(cx, activity_window, "budget rows in en", |window| {
-        window.try_find("ai-budget-vertex").is_some()
-            && window.try_find("ai-budget-openai").is_some()
+    let window = harness.activity_window(cx);
+    harness.wait_window(cx, window, "activity groups loaded", |window| {
+        window.try_find("activity-tab-history").is_some()
     });
-    cx.update_window(activity_window, |_, window, app| {
+    cx.update_window(window, |_, window, app| {
+        window.click("activity-tab-history", app);
         window.render_frame(app);
-        let vertex = window.find("ai-budget-vertex").label().unwrap().to_owned();
-        assert!(vertex.contains("Vertex AI"), "expected Vertex AI: {vertex}");
         assert!(
-            vertex.contains("monthly limit Unlimited"),
-            "expected monthly limit Unlimited: {vertex}"
+            window
+                .find("ai-usage-vertex")
+                .label()
+                .unwrap()
+                .contains("Vertex AI")
         );
         assert!(
-            !vertex.contains("daily limit"),
-            "unexpected daily limit: {vertex}"
+            window
+                .find("ai-usage-openai")
+                .label()
+                .unwrap()
+                .contains("OpenAI")
         );
-        let openai = window.find("ai-budget-openai").label().unwrap().to_owned();
-        assert!(openai.contains("OpenAI"), "expected OpenAI: {openai}");
-        assert!(
-            openai.contains("monthly limit $12.50"),
-            "expected monthly limit $12.50: {openai}"
-        );
-    })
-    .unwrap();
-
-    let mut settings = harness.state.settings().unwrap();
-    settings.locale = "ja".into();
-    commands::models::update_settings(&harness.state, settings).unwrap();
-    harness.update(cx, |root, _, cx| {
-        root.session.update(cx, |session, cx| session.refresh(cx));
-    });
-    harness.wait(cx, "updated locale in ja", |root, app| {
-        root.session
-            .read(app)
-            .snapshot
-            .as_ref()
-            .is_some_and(|snapshot| snapshot.settings.locale == "ja")
-    });
-    harness.wait_window(cx, activity_window, "budget rows in ja", |window| {
-        window
-            .try_find("ai-budget-vertex")
-            .is_some_and(|node| node.label().is_some_and(|label| label.contains("上限なし")))
-    });
-    cx.update_window(activity_window, |_, window, _| {
-        let vertex = window.find("ai-budget-vertex").label().unwrap().to_owned();
-        assert!(vertex.contains("Vertex AI"));
-        assert!(vertex.contains("月間上限 上限なし"), "{vertex}");
-        assert!(!vertex.contains("1日の上限"), "{vertex}");
-        let openai = window.find("ai-budget-openai").label().unwrap().to_owned();
-        assert!(openai.contains("OpenAI"));
-        assert!(openai.contains("月間上限 $12.50"), "{openai}");
+        window.click("activity-tab-running", app);
+        window.render_frame(app);
+        assert!(window.try_find("ai-usage-vertex").is_none());
     })
     .unwrap();
     harness.close(cx);
@@ -388,12 +346,13 @@ fn top_bar_activity_announces_and_displays_attention_badge(cx: &mut TestAppConte
                 transcript_review: false,
                 has_transcript_result: false,
                 needs_attention: true,
-                result_state: "pending_review".into(),
+                result_state: crate::application::ai::JobResultState::Ready,
                 issue: None,
                 automatic_transcript: false,
                 transcription_ranges: vec![],
                 retry: None,
                 pacing: None,
+                usage: Default::default(),
             });
             snapshot.jobs.push(crate::application::ai::JobSummary {
                 provider: surtitle_core::AiProvider::Openai,
@@ -410,12 +369,13 @@ fn top_bar_activity_announces_and_displays_attention_badge(cx: &mut TestAppConte
                 transcript_review: true,
                 has_transcript_result: true,
                 needs_attention: true,
-                result_state: "none".into(),
+                result_state: crate::application::ai::JobResultState::None,
                 issue: None,
                 automatic_transcript: false,
                 transcription_ranges: vec![],
                 retry: None,
                 pacing: None,
+                usage: Default::default(),
             });
             session.snapshot = Some(std::sync::Arc::new(snapshot));
             let status = super::super::activity_window::ActivityStatus::read(session);
@@ -450,12 +410,13 @@ fn top_bar_activity_announces_and_displays_attention_badge(cx: &mut TestAppConte
                 transcript_review: false,
                 has_transcript_result: false,
                 needs_attention: true,
-                result_state: "pending_review".into(),
+                result_state: crate::application::ai::JobResultState::Ready,
                 issue: None,
                 automatic_transcript: false,
                 transcription_ranges: vec![],
                 retry: None,
                 pacing: None,
+                usage: Default::default(),
             });
             session.snapshot = Some(std::sync::Arc::new(snapshot));
             cx.notify();
@@ -503,15 +464,12 @@ fn request_dialog_ai_settings_button_persists_input_and_opens_settings_ai_tab(
             )
         });
     });
-    harness.wait(cx, "AI request dialog opened", |_, app| {
-        app.windows().len() == 2
+    harness.wait(cx, "AI request panel alongside the page", |root, app| {
+        matches!(root.route, Route::Study(_))
+            && root.ai.read(app).current_panel().is_some()
+            && app.windows().len() == 1
     });
-    let dialog = cx.read(|app| {
-        app.windows()
-            .into_iter()
-            .find(|window| *window != harness.window)
-            .unwrap()
-    });
+    let dialog = harness.window;
     harness.wait_window(cx, dialog, "ai-settings button ready", |window| {
         window.try_find("ai-settings").is_some()
     });
@@ -537,6 +495,145 @@ fn request_dialog_ai_settings_button_persists_input_and_opens_settings_ai_tab(
     harness.close(cx);
 }
 
+#[cfg(feature = "e2e-test")]
+#[gpui_kit::test]
+fn first_open_transcription_offers_approval_when_duration_arrives(cx: &mut TestAppContext) {
+    use crate::application::{models, transcript::fixtures};
+
+    let harness = Harness::open(cx);
+    crate::application::ai::fixtures::configure_offline_translation(&harness.state).unwrap();
+    let mut settings = harness.state.settings().unwrap();
+    settings.ai_models.insert(
+        "transcription".into(),
+        models::preference_for(&models::fixture_execution(), true),
+    );
+    commands::models::update_settings(&harness.state, settings).unwrap();
+    let mut store = Store::open(harness.root.path().join("data-v1/learning.sqlite")).unwrap();
+    let mut media = store.media("ui-media").unwrap();
+    let directory = harness.root.path().join("media");
+    std::fs::create_dir_all(&directory).unwrap();
+    let file = directory.join("ui-media.wav");
+    std::fs::write(&file, fixtures::fixture_wav(8)).unwrap();
+    media.path = file.to_string_lossy().into_owned();
+    media.audio_stream_index = Some(0);
+    media.duration_ms = 0;
+    store.put_media(&media).unwrap();
+    store.set_segments(&media.id, &[]).unwrap();
+    // A locally prepared recording keeps this delayed-duration regression independent
+    // of native codecs. The native GUI suite exercises fresh audio extraction.
+    let mut receipt =
+        fixtures::fixture_receipt(&harness.state, &media.id, &surtitle_core::id(), false).unwrap();
+    receipt.chunk_profile = Some(surtitle_ai::AudioChunkProfile::VertexTranscribeFileSilence);
+    receipt.prepared_job.execution.vertex_audio_policy =
+        Some(surtitle_ai::VertexAudioPolicy::TranscribeFileV1);
+    surtitle_core::store::write_json_atomic(&receipt.directory.join("receipt.json"), &receipt)
+        .unwrap();
+    surtitle_core::store::write_json_atomic(&receipt.directory.join("whole-media.json"), &true)
+        .unwrap();
+    harness
+        .state
+        .changes
+        .publish(ChangeDomain::Media, Some(media.id.clone()));
+    harness.wait(
+        cx,
+        "registered media has not reported a duration yet",
+        |root, app| {
+            root.session.read(app).snapshot.as_ref().is_some_and(|s| {
+                s.settings.credential_configured
+                    && s.media
+                        .iter()
+                        .any(|m| m.id == media.id && m.duration_ms == 0 && m.segment_count == 0)
+            })
+        },
+    );
+    cx.simulate_window_resize(harness.window, size(px(840.), px(443.)));
+    harness.update(cx, |root, window, cx| {
+        root.navigate(Route::Study(media.id.clone()), window, cx)
+    });
+    cx.update_window(harness.window, |_, w, app| {
+        w.render_frame(app);
+        w.click("study-rail-transcript", app)
+    })
+    .unwrap();
+    harness.wait_window(cx, harness.window, "empty subtitles prepare action", |w| {
+        w.try_find("empty-ai-transcription").is_some()
+    });
+    cx.update_window(harness.window, |_, w, app| {
+        let panel = w.find("transcript-empty-state").bounds();
+        let action = w.find("empty-ai-transcription").bounds();
+        assert!(
+            action.top() >= panel.top() && action.bottom() <= panel.bottom(),
+            "the whole preparation button must fit in the empty panel: {action:?} within {panel:?}"
+        );
+        w.click("empty-ai-transcription", app)
+    })
+    .unwrap();
+    harness.wait_window(
+        cx,
+        harness.window,
+        "waiting for metadata before approval",
+        |w| {
+            w.try_find("prepare-request-audio")
+                .is_some_and(|button| button.disabled() == Some(true))
+                && w.try_find("approve-ai-quote").is_none()
+        },
+    );
+    harness.drain_callbacks(cx);
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+    media.duration_ms = 8000;
+    store.put_media(&media).unwrap();
+    harness
+        .state
+        .changes
+        .publish(ChangeDomain::Media, Some(media.id.clone()));
+    harness.wait_window(
+        cx,
+        harness.window,
+        "duration alone enables approval for this recording",
+        |w| {
+            w.try_find("approve-ai-quote")
+                .is_some_and(|button| button.disabled() != Some(true))
+        },
+    );
+    let snapshot = commands::ai::get_app_snapshot(&harness.state).unwrap();
+    assert_eq!(snapshot.prepared_requests.len(), 1);
+    assert!(snapshot.jobs.is_empty());
+    cx.update_window(harness.window, |_, w, app| {
+        w.click("study-narrow-watch", app)
+    })
+    .unwrap();
+    harness.wait_window(cx, harness.window, "return to paused video", |w| {
+        w.try_find("player-viewport").is_some() && w.try_find("approve-ai-quote").is_none()
+    });
+    cx.update_window(harness.window, |_, w, app| {
+        w.click("study-rail-transcription", app)
+    })
+    .unwrap();
+    harness.wait_window(
+        cx,
+        harness.window,
+        "resume the same prepared approval",
+        |w| {
+            w.try_find("approve-ai-quote")
+                .is_some_and(|button| button.disabled() != Some(true))
+        },
+    );
+    let after = commands::ai::get_app_snapshot(&harness.state).unwrap();
+    assert_eq!(after.prepared_requests.len(), 1);
+    assert_eq!(
+        after.prepared_requests[0].id,
+        snapshot.prepared_requests[0].id
+    );
+    assert!(after.jobs.is_empty());
+    cx.update_window(harness.window, |_, w, app| w.click("close-ai-request", app))
+        .unwrap();
+    harness.wait_window(cx, harness.window, "explicitly close the review", |w| {
+        w.try_find("empty-ai-transcription").is_some() && w.try_find("approve-ai-quote").is_none()
+    });
+    harness.close(cx);
+}
+
 #[gpui_kit::test]
 fn ai_request_dialog_uses_semantic_segmented_and_switch_controls(cx: &mut TestAppContext) {
     let harness = Harness::open(cx);
@@ -555,15 +652,16 @@ fn ai_request_dialog_uses_semantic_segmented_and_switch_controls(cx: &mut TestAp
             )
         });
     });
-    harness.wait(cx, "AI request dialog opened", |_, app| {
-        app.windows().len() == 2
+    harness.wait(cx, "AI request panel alongside the page", |root, app| {
+        matches!(root.route, Route::Study(_))
+            && root.ai.read(app).current_panel().is_some()
+            && app.windows().len() == 1
     });
-    let dialog = cx.read(|app| {
-        app.windows()
-            .into_iter()
-            .find(|window| *window != harness.window)
-            .unwrap()
-    });
+    let dialog = harness.window;
+    cx.update_window(dialog, |_, window, app| {
+        window.click("ai-request-options", app)
+    })
+    .unwrap();
     harness.wait_window(cx, dialog, "semantic AI request controls", |window| {
         window.try_find("ai-request-kind").is_some()
             && window.try_find("whole-media").is_some()
@@ -580,6 +678,7 @@ fn ai_request_dialog_uses_semantic_segmented_and_switch_controls(cx: &mut TestAp
         assert!(window.try_find("request-thinking-level").is_none());
 
         window.click("whole-media-range", app);
+        window.render_frame(app);
         window.click("override-request-model", app);
         window.render_frame(app);
 
@@ -593,17 +692,8 @@ fn ai_request_dialog_uses_semantic_segmented_and_switch_controls(cx: &mut TestAp
         );
         window.render_frame(app);
         assert!(window.find("request-thinking-level").visible());
-        assert_eq!(
-            window.find("request-manual-price").role(),
-            Some(gpui_kit::Role::Switch)
-        );
-        assert_eq!(window.find("request-manual-price").checked(), Some(false));
-
         window.click("request-thinking-level-HIGH", app);
-        window.click("request-manual-price", app);
         window.render_frame(app);
-
-        assert_eq!(window.find("request-manual-price").checked(), Some(true));
         window.scroll(
             "ai-request-scroll",
             gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(0.), px(400.))),
@@ -630,7 +720,6 @@ fn ai_request_dialog_uses_semantic_segmented_and_switch_controls(cx: &mut TestAp
                                 && raw.get("transcriptionMode").map(String::as_str)
                                     == Some("subtitles")
                                 && raw.get("thinkingLevel").map(String::as_str) == Some("HIGH")
-                                && raw.get("manualPrice").map(String::as_str) == Some("true")
                         })
             })
     });
@@ -643,7 +732,8 @@ fn request_dialog_acknowledges_unknown_inline_and_activity_shows_live_runtime(
 ) {
     let harness = Harness::open(cx);
     let execution = crate::application::models::fixture_execution();
-    let store = surtitle_ai::AiStore::open(harness.root.path().join("charges.sqlite")).unwrap();
+    let store =
+        surtitle_ai::AiStore::open(harness.root.path().join("data-v1/ai-usage.sqlite")).unwrap();
     let plan = surtitle_ai::PreparedJob::new(
         "Inline ack test".into(),
         "inline-project".into(),
@@ -681,7 +771,7 @@ fn request_dialog_acknowledges_unknown_inline_and_activity_shows_live_runtime(
             .read(app)
             .snapshot
             .as_ref()
-            .and_then(|s| s.budgets.get(&surtitle_core::AiProvider::Vertex))
+            .and_then(|s| s.usage.get(&surtitle_core::AiProvider::Vertex))
             .is_some_and(|b| b.unknown_attempts.iter().any(|a| a.id == attempt_id))
     });
     harness.update(cx, |root, window, cx| {
@@ -699,30 +789,66 @@ fn request_dialog_acknowledges_unknown_inline_and_activity_shows_live_runtime(
             )
         });
     });
-    harness.wait(cx, "request dialog opened", |_, app| {
-        app.windows().len() == 2
+    harness.wait(cx, "AI request panel alongside the page", |root, app| {
+        matches!(root.route, Route::Study(_))
+            && root.ai.read(app).current_panel().is_some()
+            && app.windows().len() == 1
     });
-    let dialog = cx.read(|app| {
-        app.windows()
-            .into_iter()
-            .find(|w| *w != harness.window)
-            .unwrap()
-    });
+    let dialog = harness.window;
     let ack_btn = format!("request-ack-unknown-{attempt_id}");
     harness.wait_window(cx, dialog, "inline unknown panel visible", |w| {
         w.try_find("request-unknown-attempts").is_some() && w.try_find(ack_btn.clone()).is_some()
     });
-    cx.update_window(dialog, |_, w, app| w.click(ack_btn.clone(), app))
-        .unwrap();
+    cx.update_window(dialog, |_, w, app| {
+        for _ in 0..16 {
+            if w.find(ack_btn.clone()).visible() {
+                break;
+            }
+            w.scroll(
+                "ai-request-scroll",
+                gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(0.), px(-140.))),
+                app,
+            );
+            w.render_frame(app);
+        }
+        w.click(ack_btn.clone(), app);
+    })
+    .unwrap();
     harness.wait(cx, "unknown attempt acknowledged inline", |root, app| {
         root.session
             .read(app)
             .snapshot
             .as_ref()
-            .and_then(|s| s.budgets.get(&surtitle_core::AiProvider::Vertex))
+            .and_then(|s| s.usage.get(&surtitle_core::AiProvider::Vertex))
             .is_some_and(|b| b.unknown_attempts.is_empty())
     });
-    cx.update_window(dialog, |_, w, _| w.remove_window())
+    // Exercise the approval callback with an already persisted job, without dispatching HTTP.
+    let source = harness.update(cx, |root, _, app| {
+        root.ai.read(app).current_panel().unwrap().clone()
+    });
+    harness.update(cx, |root, _, app| {
+        root.session.update(app, |_, cx| {
+            cx.emit(crate::ui::session::UiEvent::AiApproved {
+                source: super::super::ai::AiPanel::Request("different-request".into()),
+                job_id: seeded.id.clone(),
+            })
+        });
+    });
+    cx.run_until_parked();
+    assert!(cx.read(|app| harness.view.read(app).ai.read(app).current_panel() == Some(&source)));
+    harness.update(cx, |root, _, app| {
+        root.session.update(app, |_, cx| {
+            cx.emit(crate::ui::session::UiEvent::AiApproved {
+                source,
+                job_id: seeded.id.clone(),
+            })
+        });
+    });
+    harness.wait_window(cx, dialog, "approved job replaces its own estimate", |w| {
+        w.try_find("close-ai-review").is_some()
+    });
+    assert_eq!(cx.read(|app| app.windows().len()), 1);
+    cx.update_window(dialog, |_, w, app| w.click("close-ai-review", app))
         .unwrap();
 
     let live = crate::application::ai::runtime::RuntimeSnapshot {
@@ -768,10 +894,402 @@ fn request_dialog_acknowledges_unknown_inline_and_activity_shows_live_runtime(
     });
     harness.route(cx, "activity");
     let activity_window = harness.activity_window(cx);
+    let snapshot = commands::ai::get_app_snapshot(&harness.state).unwrap();
+    let job = snapshot
+        .jobs
+        .iter()
+        .find(|job| job.id == seeded.id)
+        .unwrap();
+    let tab = match super::super::ai::ActivityGroup::job(job) {
+        super::super::ai::ActivityGroup::Running => "activity-tab-running",
+        super::super::ai::ActivityGroup::Attention => "activity-tab-attention",
+        super::super::ai::ActivityGroup::History => "activity-tab-history",
+    };
+    cx.update_window(activity_window, |_, w, app| w.click(tab, app))
+        .unwrap();
     let status_id = format!("job-live-status-{}", seeded.id);
     let preview_id = format!("job-live-preview-{}", seeded.id);
     harness.wait_window(cx, activity_window, "live runtime visible", |w| {
         w.try_find(status_id.clone()).is_some() && w.try_find(preview_id.clone()).is_some()
     });
+    harness.close(cx);
+}
+
+#[gpui_kit::test]
+fn selected_subtitles_prepare_offline_and_wait_for_a_paid_action(cx: &mut TestAppContext) {
+    let harness = Harness::open(cx);
+    crate::application::ai::fixtures::configure_offline_translation(&harness.state).unwrap();
+    harness.update(cx, |root, _, cx| {
+        root.session.update(cx, |s, cx| s.refresh(cx))
+    });
+    harness.wait(cx, "offline provider configuration", |root, app| {
+        root.session
+            .read(app)
+            .snapshot
+            .as_ref()
+            .is_some_and(|s| s.settings.credential_configured)
+    });
+    let cues = commands::subtitles::list_segments(&harness.state, "ui-media".into()).unwrap();
+    harness.update(cx, |root, window, cx| {
+        root.ai.update(cx, |view, cx| {
+            view.request_for_cues(
+                ai::AiIntent {
+                    media_id: "ui-media".into(),
+                    kind: ai::AiKind::Translation,
+                    start_ms: 0,
+                    end_ms: 900,
+                    focus_term: None,
+                },
+                cues,
+                window,
+                cx,
+            )
+        })
+    });
+    cx.run_until_parked();
+    cx.executor().advance_clock(Duration::from_millis(450));
+    harness.wait_window(
+        cx,
+        harness.window,
+        "paid action after automatic offline preparation",
+        |win| {
+            win.try_find("approve-ai-quote")
+                .is_some_and(|button| button.label() == Some("Translate (paid)"))
+        },
+    );
+    let snapshot = commands::ai::get_app_snapshot(&harness.state).unwrap();
+    assert_eq!(snapshot.prepared_requests.len(), 1);
+    assert!(snapshot.jobs.is_empty());
+    assert_eq!(
+        snapshot.usage[&surtitle_core::AiProvider::Vertex]
+            .totals
+            .started_sends,
+        0
+    );
+    for (width, height) in [(1024., 720.), (760., 540.)] {
+        cx.simulate_window_resize(harness.window, size(px(width), px(height)));
+        cx.update_window(harness.window, |_, window, app| {
+            window.render_frame(app);
+            let heading = window.find("ai-request-heading");
+            assert_eq!(heading.role(), Some(gpui_kit::accesskit::Role::Heading));
+            assert_eq!(heading.label(), Some("Translation"));
+            super::keyboard::assert_accessible_static_text(
+                window,
+                "ai-request-destination-label",
+                "Destination and model",
+            );
+            super::keyboard::assert_accessible_static_text(
+                window,
+                "ai-request-destination",
+                "Vertex AI · gemini-offline-fixture · global",
+            );
+            super::keyboard::assert_accessible_static_text(
+                window,
+                "ai-request-material",
+                "Subtitle text · 00:00:00.000–00:00:00.900",
+            );
+            super::keyboard::assert_accessible_static_text(
+                window,
+                "ai-request-target-language",
+                "Translate into Japanese",
+            );
+            super::keyboard::assert_accessible_static_text(
+                window,
+                "ai-request-limit",
+                "Up to 3 sends including retries (1 planned)",
+            );
+            assert!(window.find("ai-request-limit").visible());
+            assert!(window.find("ai-request-target-language").visible());
+            let paid = window.find("approve-ai-quote");
+            assert!(paid.visible());
+            let bounds = paid.bounds();
+            assert!(bounds.left() >= px(0.) && bounds.right() <= px(width));
+            assert!(bounds.top() >= px(0.) && bounds.bottom() <= px(height));
+            assert!(window.find("ai-stage-results").visible());
+        })
+        .unwrap();
+    }
+    let before = cx.read(|app| harness.view.read(app).ai.read(app).current_panel().cloned());
+    harness.route(cx, "activity");
+    harness.wait_window(
+        cx,
+        harness.window,
+        "index opens above prepared request",
+        |window| window.try_find("activity-tab-attention").is_some(),
+    );
+    harness.route(cx, "activity");
+    harness.wait_window(
+        cx,
+        harness.window,
+        "original request restored below index",
+        |window| {
+            window
+                .try_find("approve-ai-quote")
+                .is_some_and(|b| b.visible())
+        },
+    );
+    assert_eq!(
+        before,
+        cx.read(|app| harness.view.read(app).ai.read(app).current_panel().cloned())
+    );
+    cx.update_window(harness.window, |_, window, app| {
+        window.click("close-ai-request", app)
+    })
+    .unwrap();
+    harness.close(cx);
+}
+
+#[cfg(feature = "e2e-test")]
+#[gpui_kit::test]
+fn partially_received_subtitles_open_results_without_retrying(cx: &mut TestAppContext) {
+    let harness = Harness::open(cx);
+    crate::application::transcript::fixtures::seed_fixture_data(&harness.state).unwrap();
+    harness.update(cx, |root, _, cx| {
+        root.session.update(cx, |s, cx| s.refresh(cx))
+    });
+    harness.wait(cx, "partial transcript loaded", |root, app| {
+        root.session.read(app).snapshot.as_ref().is_some_and(|s| {
+            s.jobs
+                .iter()
+                .any(|j| j.media_id.as_deref() == Some("e2e-transcript-pending"))
+        })
+    });
+    let snapshot = commands::ai::get_app_snapshot(&harness.state).unwrap();
+    let job = snapshot
+        .jobs
+        .iter()
+        .find(|j| j.media_id.as_deref() == Some("e2e-transcript-pending"))
+        .unwrap();
+    let before = job.usage;
+    assert_eq!(job.request_counts.succeeded, 1);
+    assert_eq!(job.request_counts.total, 2);
+    harness.update(cx, |root, window, cx| {
+        root.ai
+            .update(cx, |ai, cx| ai.open_job(job.id.clone(), window, cx))
+    });
+    harness.wait_window(
+        cx,
+        harness.window,
+        "local controls for received transcript",
+        |window| {
+            window
+                .try_find("adopt-transcript-review")
+                .is_some_and(|action| action.visible())
+        },
+    );
+    cx.update_window(harness.window, |_, window, app| {
+        assert!(window.try_find("approve-reviewed-quote").is_none());
+        window.click("ai-stage-running", app);
+        window.render_frame(app);
+        super::keyboard::assert_accessible_static_text(
+            window,
+            "ai-review-block-count",
+            "Successful blocks 1 / 2",
+        );
+        assert!(window.try_find("retry-ai-estimate").is_some());
+        assert!(window.try_find("adopt-transcript-review").is_none());
+        assert!(window.find("review-received-results").visible());
+        window.click("review-received-results", app);
+        window.render_frame(app);
+        assert!(window.find("adopt-transcript-review").visible());
+    })
+    .unwrap();
+    let after = commands::ai::get_app_snapshot(&harness.state).unwrap();
+    assert_eq!(
+        after.jobs.iter().find(|j| j.id == job.id).unwrap().usage,
+        before
+    );
+    harness.close(cx);
+}
+
+#[cfg(feature = "e2e-test")]
+#[gpui_kit::test]
+fn saved_translation_exposes_its_source_and_translated_text_in_reading_order(
+    cx: &mut TestAppContext,
+) {
+    let harness = Harness::open(cx);
+    crate::application::ai::fixtures::seed_saved_translation(&harness.state).unwrap();
+    harness.update(cx, |root, _, cx| {
+        root.session.update(cx, |s, cx| s.refresh(cx))
+    });
+    harness.wait(cx, "saved translation fixture", |root, app| {
+        root.session.read(app).snapshot.as_ref().is_some_and(|s| {
+            s.jobs
+                .iter()
+                .any(|j| j.media_id.as_deref() == Some("e2e-ai-recovery"))
+        })
+    });
+    let job = commands::ai::get_app_snapshot(&harness.state)
+        .unwrap()
+        .jobs
+        .into_iter()
+        .find(|j| j.media_id.as_deref() == Some("e2e-ai-recovery"))
+        .unwrap();
+    harness.update(cx, |root, window, cx| {
+        root.ai.update(cx, |ai, cx| ai.open_job(job.id, window, cx))
+    });
+    harness.wait_window(
+        cx,
+        harness.window,
+        "saved bilingual text visible",
+        |window| window.try_find("ai-translation-0-1-text").is_some(),
+    );
+    cx.update_window(harness.window, |_, window, app| {
+        window.render_frame(app);
+        super::keyboard::assert_accessible_static_text(
+            window,
+            "ai-translation-0-summary",
+            "Saved translation #1 · not applied (source text and timing stay the same)",
+        );
+        assert_eq!(
+            window.find(("apply-saved-translation", 0usize)).label(),
+            Some("Update subtitle translations locally")
+        );
+        let mut previous = None;
+        for (id, expected) in [
+            ("ai-translation-0-0-source", "Hello."),
+            ("ai-translation-0-0-text", "こんにちは。"),
+            ("ai-translation-0-1-source", "See you tomorrow."),
+            ("ai-translation-0-1-text", "また明日。"),
+        ] {
+            super::keyboard::assert_accessible_static_text(window, id, expected);
+            let top = window.find(id).bounds().top();
+            assert!(previous.is_none_or(|value| value < top));
+            previous = Some(top);
+        }
+    })
+    .unwrap();
+    harness.close(cx);
+}
+
+#[gpui_kit::test]
+fn preparation_counts_use_elapsed_time_and_a_known_total_only(cx: &mut TestAppContext) {
+    let harness = Harness::open(cx);
+    for locale in ["ja", "en"] {
+        let mut settings = harness.state.settings().unwrap();
+        settings.locale = locale.into();
+        commands::models::update_settings(&harness.state, settings).unwrap();
+        harness.update(cx, |root, _, cx| {
+            root.session.update(cx, |session, cx| session.refresh(cx))
+        });
+        harness.wait(cx, "selected language", |root, app| {
+            root.session.read(app).text("ja", "en") == locale
+        });
+        cx.read(|app| {
+            let mut progress = surtitle_ai::PreparationProgress {
+                phase: "extracting".into(),
+                processed_ms: 125_000,
+                total_ms: 600_000,
+                completed_chunks: 2,
+                total_chunks: 0,
+            };
+            let text = |p: &surtitle_ai::PreparationProgress| {
+                super::super::ai::preparation_metrics(p, true, app).unwrap()
+            };
+            assert_eq!(
+                text(&progress),
+                if locale == "ja" {
+                    "02:05 / 10:00 · 2 ブロック抽出済み"
+                } else {
+                    "02:05 / 10:00 · 2 blocks extracted"
+                }
+            );
+            progress.total_chunks = 5;
+            assert_eq!(
+                text(&progress),
+                if locale == "ja" {
+                    "02:05 / 10:00 · 2 / 5 ブロック"
+                } else {
+                    "02:05 / 10:00 · 2 / 5 blocks"
+                }
+            );
+        });
+    }
+    harness.close(cx);
+}
+
+#[gpui_kit::test]
+fn unapproved_request_without_an_open_editor_can_be_discarded(cx: &mut TestAppContext) {
+    let harness = Harness::open(cx);
+    let store =
+        surtitle_ai::AiStore::open(harness.root.path().join("data-v1/ai-usage.sqlite")).unwrap();
+    let plan = surtitle_ai::PreparedJob::new(
+        "Unfinished offline request".into(),
+        "offline".into(),
+        "offline-key".into(),
+        surtitle_ai::PreparationBinding {
+            media_id: "ui-media".into(),
+            transcript_revision: "fixture".into(),
+            source_sha256: surtitle_ai::sha256_bytes(b"source"),
+            settings_sha256: surtitle_ai::sha256_bytes(b"settings"),
+        },
+        vec![surtitle_ai::RequestTask::Translation {
+            target_language: "ja".into(),
+            cues: vec![surtitle_ai::SourceCue {
+                id: "ui-cue".into(),
+                start_ms: 0,
+                end_ms: 900,
+                text: "Hello.".into(),
+            }],
+            context_cues: vec![],
+        }],
+        crate::application::models::fixture_execution(),
+    )
+    .unwrap();
+    let id = store.prepare(plan).unwrap().id;
+    harness.update(cx, |root, _, cx| {
+        root.session.update(cx, |s, cx| s.refresh(cx))
+    });
+    harness.route(cx, "activity");
+    let opener = format!("open-estimate-{id}");
+    harness.wait_window(
+        cx,
+        harness.window,
+        "unapproved estimate recovered after closing its editor",
+        |w| w.try_find(opener.clone()).is_some(),
+    );
+    cx.update_window(harness.window, |_, w, app| {
+        for _ in 0..12 {
+            if w.find(opener.clone()).visible() {
+                break;
+            }
+            w.scroll(
+                "ai-activity-scroll",
+                gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(0.), px(-140.))),
+                app,
+            );
+            w.render_frame(app);
+        }
+        w.click(opener, app);
+    })
+    .unwrap();
+    harness.wait_window(
+        cx,
+        harness.window,
+        "unapproved request discard action",
+        |w| w.try_find("review-delete-job").is_some(),
+    );
+    cx.update_window(harness.window, |_, w, app| {
+        w.click("review-delete-job", app)
+    })
+    .unwrap();
+    assert!(store.job_exists(&id).unwrap());
+    cx.update_window(harness.window, |_, w, app| {
+        w.render_frame(app);
+        w.click("review-delete-job", app);
+    })
+    .unwrap();
+    harness.wait(cx, "estimate discarded", |_, _| {
+        store.job_was_deleted(&id).unwrap()
+    });
+    harness.drain_callbacks(cx);
+    assert!(
+        commands::ai::get_app_snapshot(&harness.state)
+            .unwrap()
+            .prepared_requests
+            .iter()
+            .all(|q| q.id != id)
+    );
+    assert_eq!(store.summary().unwrap().totals.started_sends, 0);
     harness.close(cx);
 }

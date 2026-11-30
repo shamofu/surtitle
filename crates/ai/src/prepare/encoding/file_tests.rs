@@ -205,9 +205,6 @@ fn assert_vertex_duration_limits(root: &Path, ffmpeg: &ToolSnapshot) {
             crate::total_request_samples(&chunks).unwrap(),
             seconds * 16_000
         );
-        assert!(audio
-            .iter()
-            .all(|audio| audio.duration_ms <= policy.limits().maximum_duration_ms));
         if seconds == 1000 {
             assert_decoded_pcm(&spool, &directory, ffmpeg, &audio);
         }

@@ -8,6 +8,8 @@ use std::{future::Future, sync::Arc, time::Duration};
 use zeroize::Zeroizing;
 
 const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+#[cfg(feature = "e2e-fixtures")]
+pub mod mock;
 mod streaming;
 
 /// Observable transport stages, never model reasoning or invented progress.
@@ -139,6 +141,7 @@ trait Transport: Send + Sync {
     type Response: ResponseBody + Send;
     fn send(
         &self,
+        request: &ReservedRequest,
         url: &str,
         token: &str,
         body: &Value,
@@ -171,6 +174,7 @@ impl Transport for reqwest::Client {
 
     async fn send(
         &self,
+        _: &ReservedRequest,
         url: &str,
         token: &str,
         body: &Value,
@@ -258,7 +262,6 @@ pub struct ExecutionResult {
     pub job_id: String,
     pub ordinal: u32,
     pub attempt_id: String,
-    pub charged_microusd: Option<u64>,
     pub output: ParsedOutput,
 }
 
@@ -424,30 +427,26 @@ async fn execute_observed_with_io(
     // Authentication may take time, and the guard may observe a cancellation.
     // Recheck the exact reservation, current limits, and approval immediately
     // before handing the request to the transport.
-    loop {
-        check_current_reservation(store, &reservation)?;
-        if let Err(error) = before_send() {
-            store.release_unsent(&reservation.attempt_id, "source_changed_before_send")?;
+    check_current_reservation(store, &reservation)?;
+    if let Err(error) = before_send() {
+        store.release_unsent(&reservation.attempt_id, "source_changed_before_send")?;
+        return Err(error);
+    }
+    match store.validate_dispatch(&reservation) {
+        Ok(()) => {}
+        Err(error @ AiError::PacingWaiting(_)) => {
+            store.defer_unsent_for_pacing(&reservation)?;
             return Err(error);
         }
-        match store.validate_dispatch(&reservation) {
-            Ok(()) => break,
-            Err(AiError::PacingWaiting(_)) => {
-                // Keep this unsent reservation; waiting is neither a failed
-                // attempt nor a reason to consume another retry. The guard and
-                // approval are checked again after every cancellable wait.
-                tokio::time::sleep(Duration::from_millis(250)).await;
-            }
-            Err(error) => {
-                store.release_unsent(&reservation.attempt_id, "dispatch_validation_failed")?;
-                return Err(error);
-            }
+        Err(error) => {
+            store.release_unsent(&reservation.attempt_id, "dispatch_validation_failed")?;
+            return Err(error);
         }
     }
     let url = reservation.execution.endpoint(&reservation.project_id)?;
     let started_at = std::time::Instant::now();
     observe(observer, &reservation, ExecutionStage::Sending, None, None);
-    let response = transport.send(&url, &token, &body).await;
+    let response = transport.send(&reservation, &url, &token, &body).await;
     drop(token);
     check_current_reservation(store, &reservation)?;
     let mut response = match response {
@@ -703,57 +702,35 @@ async fn execute_observed_with_io(
         store.mark_unknown(&reservation.attempt_id)?;
         return Err(AiError::UnknownOutcome);
     }
-    let usage = match value.get("usageMetadata") {
-        Some(v) => v,
-        None => {
-            store.mark_unknown(&reservation.attempt_id)?;
+    let usage = value.get("usageMetadata").filter(|value| !value.is_null());
+    let token_counts = usage.and_then(|report| usage_counts(report).ok());
+    let openai_audio = reservation.execution.provider == crate::AiProvider::Openai
+        && reservation.task.audio_attachment().is_some();
+    if let Some(report) = usage {
+        let duration_only = openai_audio && report["audioDurationMillis"].as_u64().is_some();
+        if token_counts.is_none() && !duration_only {
+            store.mark_unknown_usage(&reservation.attempt_id, &sanitized_usage(report))?;
+            observe(observer, &reservation, ExecutionStage::Unknown, None, None);
             return Err(AiError::UnknownOutcome);
         }
-    };
-    let (input_tokens, output_tokens) = match usage_counts(usage) {
-        Ok(n) => n,
-        Err(_) => {
-            store.mark_unknown_usage(&reservation.attempt_id, &sanitized_usage(usage))?;
-            return Err(AiError::UnknownOutcome);
-        }
-    };
-    let actual = match reservation
-        .execution
-        .price
-        .as_ref()
-        .map(|price| {
-            if reservation.execution.provider == crate::AiProvider::Openai
-                && reservation.task.audio_attachment().is_some()
-            {
-                usage
-                    .get("audioDurationMillis")
-                    .and_then(Value::as_u64)
-                    .ok_or(AiError::UnknownOutcome)
-                    .and_then(|duration| price.audio_cost(duration))
-            } else {
-                price.cost(input_tokens, output_tokens)
-            }
-        })
-        .transpose()
-    {
-        Ok(cost) => cost,
-        Err(_) => {
-            store.mark_unknown_usage(&reservation.attempt_id, &sanitized_usage(usage))?;
-            return Err(AiError::UnknownOutcome);
-        }
-    };
-    let usage = &sanitized_usage(usage);
+    }
+    let output_exceeded = !openai_audio
+        && token_counts
+            .is_some_and(|(_, output)| output > u64::from(reservation.execution.max_output_tokens));
+    let usage = usage.map(sanitized_usage);
     let text_task = matches!(
         reservation.task,
         RequestTask::Vocabulary { .. }
             | RequestTask::Explanation { .. }
             | RequestTask::Translation { .. }
     );
-    let thought_tokens = usage.get("thoughtsTokenCount").and_then(Value::as_u64);
+    let thought_tokens = usage
+        .as_ref()
+        .and_then(|report| report["thoughtsTokenCount"].as_u64());
     let final_metrics = || ObserveMetrics {
         received_bytes: Some(received_bytes),
-        input_tokens: Some(input_tokens),
-        output_tokens: Some(output_tokens),
+        input_tokens: token_counts.map(|(input, _)| input),
+        output_tokens: token_counts.map(|(_, output)| output),
         thought_tokens,
         elapsed_ms: Some(started_at.elapsed().as_millis().min(u64::MAX as u128) as u64),
     };
@@ -765,15 +742,8 @@ async fn execute_observed_with_io(
     };
     match parsed {
         Ok(output) => {
-            match actual {
-                Some(cost) => {
-                    store.settle(&reservation.attempt_id, cost, usage, Some(&output), None)?
-                }
-                None => {
-                    store.settle_unpriced(&reservation.attempt_id, usage, Some(&output), None)?
-                }
-            }
-            if output_tokens > reservation.execution.max_output_tokens as u64 {
+            store.settle_valid_output(&reservation.attempt_id, usage.as_ref(), &output)?;
+            if output_exceeded {
                 let reason =
                     "Provider exceeded approved output setting; response retained, no further send";
                 if let Some(approval) = &reservation.approval_id {
@@ -799,41 +769,32 @@ async fn execute_observed_with_io(
                 job_id: job_id.into(),
                 ordinal: reservation.ordinal,
                 attempt_id: reservation.attempt_id,
-                charged_microusd: actual,
                 output,
             }))
         }
         Err(reason) => {
+            let Some(usage) = usage.as_ref() else {
+                store.mark_unknown(&reservation.attempt_id)?;
+                observe(observer, &reservation, ExecutionStage::Unknown, None, None);
+                return Err(AiError::UnknownOutcome);
+            };
             if text_task {
-                store.settle_rejected(&reservation, actual, usage, reason)?;
+                store.settle_rejected(&reservation, usage, reason)?;
                 observe_rejected(observer, &reservation, reason, final_metrics());
-                if output_tokens > reservation.execution.max_output_tokens as u64
-                    || actual
-                        .zip(reservation.reserved_microusd)
-                        .is_some_and(|(cost, reserved)| cost > reserved)
-                {
+                if output_exceeded {
                     return Err(AiError::Invalid(
-                        "Provider exceeded the approved output or cost limit; review the settled request"
+                        "Provider exceeded the approved output limit; review the settled request"
                             .into(),
                     ));
                 }
                 return Err(AiError::OutputRejected(reason));
             }
-            match actual {
-                Some(cost) => store.settle(
-                    &reservation.attempt_id,
-                    cost,
-                    usage,
-                    None,
-                    Some("output_requires_review"),
-                )?,
-                None => store.settle_unpriced(
-                    &reservation.attempt_id,
-                    usage,
-                    None,
-                    Some("output_requires_review"),
-                )?,
-            }
+            store.settle(
+                &reservation.attempt_id,
+                usage,
+                None,
+                Some("output_requires_review"),
+            )?;
             observe(observer, &reservation, ExecutionStage::Rejected, None, None);
             // Deserializers may embed provider-controlled strings in their
             // diagnostics. The renderer gets a static message, never raw
@@ -933,20 +894,6 @@ pub(crate) fn sanitized_usage(usage: &Value) -> Value {
     Value::Object(result)
 }
 
-#[cfg(test)]
-fn usage_cost(model: &str, usage: &Value) -> Result<u64> {
-    let (input, output) = usage_counts(usage)?;
-    let (ir, or) = match model {
-        crate::TRANSCRIBE_MODEL => (2_000_000, 12_000_000),
-        _ => (300_000, 2_500_000),
-    };
-    crate::execution::checked_cost(input, output, ir, or)
-}
-
-/// ProtoJSON can omit zero counters. Infer zero only when the independently
-/// reported total equals the input count and every other output/tool counter is
-/// absent or explicitly zero. Missing or malformed usage still retains the hold.
-/// Vertex's total is prompt + candidates + tool-use prompt + thoughts.
 fn verified_zero_output(usage: &Value) -> bool {
     let Some(input) = usage.get("promptTokenCount").and_then(Value::as_u64) else {
         return false;
@@ -993,6 +940,14 @@ fn empty_candidate_content(candidate: &Value) -> bool {
 }
 
 pub(crate) fn parse_response(task: &RequestTask, response: &Value) -> Result<ParsedOutput> {
+    parse_response_version(task, response, crate::transcribe::ParserVersion::Current)
+}
+
+pub(crate) fn parse_response_version(
+    task: &RequestTask,
+    response: &Value,
+    version: crate::transcribe::ParserVersion,
+) -> Result<ParsedOutput> {
     let candidates = response
         .get("candidates")
         .and_then(Value::as_array)
@@ -1038,11 +993,11 @@ pub(crate) fn parse_response(task: &RequestTask, response: &Value) -> Result<Par
         return crate::transcribe::parse_untimed_transcribe_parts(parts);
     }
     if let RequestTask::TranscribePreview { audio, .. } = task {
-        return crate::transcribe::parse_transcribe_parts(audio, parts);
+        return crate::transcribe::parse_transcribe_parts_version(audio, parts, version);
     }
     if let RequestTask::AudioTranscription { audio, .. } = task {
         if parts.iter().any(|p| p.get("audioTranscription").is_some()) {
-            return crate::transcribe::parse_transcribe_parts(audio, parts);
+            return crate::transcribe::parse_transcribe_parts_version(audio, parts, version);
         }
     }
     let text = parts
@@ -1104,17 +1059,17 @@ mod tests {
     #[test]
     fn billing_includes_hidden_thinking() {
         let u = serde_json::json!({"promptTokenCount":1000,"candidatesTokenCount":1000,"thoughtsTokenCount":1000});
-        assert_eq!(usage_cost(crate::VOCABULARY_MODEL, &u).unwrap(), 5300);
+        assert_eq!(usage_counts(&u).unwrap(), (1000, 2000));
     }
     #[test]
     fn absent_usage_is_not_zero() {
-        assert!(usage_cost(crate::VOCABULARY_MODEL, &serde_json::json!({})).is_err());
+        assert!(usage_counts(&serde_json::json!({})).is_err());
     }
 
     #[test]
     fn omitted_zero_output_requires_consistent_total_and_all_other_counters() {
         let empty = serde_json::json!({"promptTokenCount":52,"totalTokenCount":52});
-        assert_eq!(usage_cost(crate::TRANSCRIBE_MODEL, &empty).unwrap(), 104);
+        assert_eq!(usage_counts(&empty).unwrap(), (52, 0));
         for invalid in [
             serde_json::json!({"promptTokenCount":52}),
             serde_json::json!({"totalTokenCount":52}),
@@ -1126,10 +1081,7 @@ mod tests {
             serde_json::json!({"promptTokenCount":52,"totalTokenCount":52,"toolUsePromptTokenCount":0.5}),
         ] {
             assert!(!verified_zero_output(&invalid), "{invalid}");
-            assert!(
-                usage_cost(crate::TRANSCRIBE_MODEL, &invalid).is_err(),
-                "{invalid}"
-            );
+            assert!(usage_counts(&invalid).is_err(), "{invalid}");
         }
     }
 

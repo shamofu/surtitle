@@ -183,11 +183,13 @@ impl StreamResponse {
     }
 
     pub(super) fn finish(self) -> Result<Value, ()> {
-        // EOF does not complete an unterminated SSE event or establish final usage.
+        // With no usage report, the provider must explicitly finish actual output.
+        let terminal_output = self.usage.is_none()
+            && self.finish_reason.as_deref() == Some("STOP")
+            && !self.text.is_empty();
         if !self.pending.is_empty()
             || !self.data.is_empty()
-            || !self.final_usage
-            || !self.valid_usage
+            || !(terminal_output || (self.final_usage && self.valid_usage))
         {
             return Err(());
         }
@@ -197,7 +199,10 @@ impl StreamResponse {
         } else {
             Vec::new()
         };
-        let mut response = json!({"candidates":candidates,"usageMetadata":self.usage});
+        let mut response = json!({"candidates":candidates});
+        if let Some(usage) = self.usage {
+            response["usageMetadata"] = usage;
+        }
         if let Some(version) = self.model_version {
             response["modelVersion"] = json!(version);
         }

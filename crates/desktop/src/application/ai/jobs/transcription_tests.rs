@@ -19,8 +19,7 @@ impl Fixture {
         let directory = tempfile::tempdir().unwrap();
         let state = Services::open(directory.path().to_path_buf()).unwrap();
         crate::application::transcript::fixtures::seed_fixture_data(&state).unwrap();
-        let mut execution = crate::application::models::fixture_execution();
-        execution.price.as_mut().unwrap().observed_at_ms = chrono::Utc::now().timestamp_millis();
+        let execution = crate::application::models::fixture_execution();
         state
             .preferences
             .update(|preferences| {
@@ -33,14 +32,6 @@ impl Fixture {
                     crate::application::models::preference_for(&execution, true),
                 );
                 Ok(())
-            })
-            .unwrap();
-        state
-            .ai
-            .set_budget(BudgetLimits {
-                per_job_microusd: 1_000_000,
-                daily_microusd: 1_000_000,
-                monthly_microusd: 1_000_000,
             })
             .unwrap();
         // A fresh preparation identity ensures the production quote path creates
@@ -132,15 +123,7 @@ impl Fixture {
     }
 
     fn approve(&self) -> ApprovedExecution {
-        approve_for_execution(
-            &self.state,
-            &self.quote.id,
-            &self.quote.digest,
-            false,
-            false,
-            true,
-        )
-        .unwrap()
+        approve_for_execution(&self.state, &self.quote.id, &self.quote.digest, false, true).unwrap()
     }
 
     fn approve_retries(&self, retry: bool) -> ApprovedExecution {
@@ -149,7 +132,6 @@ impl Fixture {
             &self.quote.id,
             &self.quote.digest,
             retry,
-            false,
             true,
             ApprovalReview {
                 retry_policy_version: Some(1),
@@ -194,8 +176,8 @@ async fn queued_audio_replacement_stops_before_reservation_and_releases_the_lane
         .state
         .ai_session
         .dispatch
-        .enqueue("other-request", true);
-    let active = occupied.try_acquire().unwrap();
+        .enqueue("other-request", true, true);
+    let active = occupied.try_acquire(true).unwrap();
     let service = fixture.service(Scenario::Transcription);
     let approved = fixture.approve();
     let approval_id = approved.approval_id.clone();
@@ -261,8 +243,8 @@ async fn queued_audio_replacement_stops_before_reservation_and_releases_the_lane
         .state
         .ai_session
         .dispatch
-        .enqueue("next-request", true);
-    assert!(next.try_acquire().is_some());
+        .enqueue("next-request", true, true);
+    assert!(next.try_acquire(true).is_some());
 }
 
 #[tokio::test]
@@ -323,11 +305,12 @@ async fn immutable_audio_preparation_uses_current_subtitles_at_quote_time_and_pr
                 "The current quote-time baseline may be replaced by the approved transcription"
             );
         }
-        let paid = attempts(fixture.directory.path(), &fixture.quote.id);
-        assert_eq!(paid.len(), 2);
+        let recorded = attempts(fixture.directory.path(), &fixture.quote.id);
+        assert_eq!(recorded.len(), 2);
         assert!(
-            paid.iter()
-                .all(|(_, _, state, cost)| state == "settled" && *cost == Some(440))
+            recorded
+                .iter()
+                .all(|(_, _, state, dispatched)| state == "settled" && dispatched.is_some())
         );
     }
 }
@@ -346,8 +329,8 @@ async fn finished(worker: tokio::task::JoinHandle<Result<()>>) -> Result<()> {
 }
 
 fn attempts(root: &Path, job: &str) -> Vec<(String, u32, String, Option<i64>)> {
-    let connection = rusqlite::Connection::open(root.join("charges.sqlite")).unwrap();
-    connection.prepare("SELECT id,ordinal,state,charged_microusd FROM ai_attempts WHERE job_id=? ORDER BY ordinal,created_at_ms").unwrap()
+    let connection = rusqlite::Connection::open(root.join("data-v1/ai-usage.sqlite")).unwrap();
+    connection.prepare("SELECT id,ordinal,state,dispatched_at_ms FROM ai_attempts WHERE job_id=? ORDER BY ordinal,created_at_ms").unwrap()
         .query_map([job], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))).unwrap()
         .collect::<rusqlite::Result<Vec<_>>>().unwrap()
 }
@@ -399,26 +382,38 @@ async fn advance_to_pacing(state: &AppState, job_id: &str, ordinal: u32) {
 
 async fn observed_cooldown(fixture: &Fixture, mut checkpoint: Checkpoint) {
     reached(&mut checkpoint).await;
-    // Retain the final two seconds of an observed server cooldown. The first
+    // Keep an observed cooldown two seconds beyond the configured baseline. The first
     // response is in flight; freeze the ledger clock so slow settlement cannot
     // consume the wait before the test observes it. Advance it after assertions.
     let now = fixture.state.ai.now_ms();
     fixture.state.ai.set_test_time(now);
-    let conn = rusqlite::Connection::open(fixture.directory.path().join("charges.sqlite")).unwrap();
+    let conn = rusqlite::Connection::open(fixture.directory.path().join("data-v1/ai-usage.sqlite"))
+        .unwrap();
     conn.execute(
         "UPDATE ai_transcription_pacing SET cooldown_until_ms=?",
-        [now + 2_000],
+        [now + fixture.state.ai.pacing_interval_ms() as i64 + 2_000],
     )
     .unwrap();
     checkpoint.resume();
 }
 
 #[tokio::test]
-async fn normal_transcription_reaches_the_next_dispatch_without_a_fixed_wait() {
+async fn normal_transcription_waits_the_default_interval_between_dispatches() {
     let fixture = Fixture::new().await;
+    let at = fixture.state.ai.now_ms();
+    fixture.state.ai.set_test_time(at);
     let service = fixture.service(Scenario::Transcription);
     let mut checkpoint = service.checkpoint(Stage::BeforeDispatch, 1);
     let worker = fixture.start(fixture.approve_retries(false), service.clone());
+    let delay = pacing(&fixture).await;
+    assert_eq!(delay.interval_ms, 15_000);
+    assert_eq!(service.sent_ordinals(), [0]);
+    assert_eq!(
+        attempts(fixture.directory.path(), &fixture.quote.id).len(),
+        1
+    );
+    assert!(!delay.slowed);
+    advance_to_pacing(&fixture.state, &fixture.quote.id, 1).await;
     tokio::time::timeout(Duration::from_secs(5), checkpoint.reached())
         .await
         .unwrap();
@@ -459,14 +454,13 @@ async fn observed_cooldown_waits_without_reserving_and_preserves_live_edits() {
     observed_cooldown(&fixture, checkpoint).await;
     let delay = pacing(&fixture).await;
     assert_eq!(delay.ordinal, 1);
-    assert_eq!(delay.interval_ms, 0);
+    assert_eq!(delay.interval_ms, 15_000);
     assert!(delay.slowed);
     assert_eq!(service.sent_ordinals(), [0]);
     assert_eq!(
         attempts(fixture.directory.path(), &fixture.quote.id).len(),
         1
     );
-    assert_eq!(fixture.state.ai.summary().unwrap().daily_held_microusd, 0);
     for locale in ["ja", "en"] {
         fixture
             .state
@@ -501,7 +495,8 @@ async fn observed_cooldown_waits_without_reserving_and_preserves_live_edits() {
     advance_to_pacing(&fixture.state, &fixture.quote.id, 1).await;
     finished(worker).await.unwrap();
     assert_eq!(service.sent_ordinals(), [0, 1]);
-    let conn = rusqlite::Connection::open(fixture.directory.path().join("charges.sqlite")).unwrap();
+    let conn = rusqlite::Connection::open(fixture.directory.path().join("data-v1/ai-usage.sqlite"))
+        .unwrap();
     let elapsed: i64 = conn
         .query_row(
             "SELECT MAX(dispatched_at_ms)-MIN(dispatched_at_ms) FROM ai_attempts WHERE job_id=?",
@@ -509,7 +504,7 @@ async fn observed_cooldown_waits_without_reserving_and_preserves_live_edits() {
             |row| row.get(0),
         )
         .unwrap();
-    assert!(elapsed >= 2_000, "dispatches were only {elapsed}ms apart");
+    assert!(elapsed >= 17_000, "dispatches were only {elapsed}ms apart");
     assert_eq!(
         serde_json::to_value(
             fixture
@@ -581,8 +576,8 @@ async fn pause_cancel_or_reapproval_during_pacing_stops_the_old_worker() {
 }
 
 #[tokio::test]
-async fn pacing_rechecks_budget_and_source_before_the_next_reservation() {
-    for change_source in [false, true] {
+async fn pacing_rechecks_source_before_the_next_reservation() {
+    {
         let fixture = Fixture::new().await;
         let service = fixture.service(Scenario::Transcription);
         let checkpoint = service.checkpoint(Stage::AfterSend, 0);
@@ -590,30 +585,14 @@ async fn pacing_rechecks_budget_and_source_before_the_next_reservation() {
         observed_cooldown(&fixture, checkpoint).await;
         pacing(&fixture).await;
         let before = attempts(fixture.directory.path(), &fixture.quote.id);
-        if change_source {
+        {
             let db = lock(&fixture.state.db).unwrap();
             let mut media = db.media(&fixture.quote.media_id).unwrap();
             media.duration_ms = 7500;
             db.put_media(&media).unwrap();
-        } else {
-            fixture
-                .state
-                .ai
-                .set_budget(BudgetLimits {
-                    per_job_microusd: 440,
-                    daily_microusd: 440,
-                    monthly_microusd: 440,
-                })
-                .unwrap();
         }
         advance_to_pacing(&fixture.state, &fixture.quote.id, 1).await;
-        let error = finished(worker).await.unwrap_err();
-        if !change_source {
-            assert!(matches!(
-                error.downcast_ref::<AiError>(),
-                Some(AiError::BudgetExceeded(_))
-            ));
-        }
+        assert!(finished(worker).await.is_err());
         assert_eq!(service.sent_ordinals(), [0]);
         assert_eq!(
             attempts(fixture.directory.path(), &fixture.quote.id),
@@ -644,11 +623,9 @@ async fn http429_retries_only_failed_section_and_preserves_progressive_manual_ed
         fixture.quote.maximum_total_output_tokens,
         fixture.quote.total_output_tokens * 3
     );
-    assert!(
-        (fixture.quote.maximum_usd.unwrap() - fixture.quote.estimated_usd.unwrap()).abs() < 1e-10
-    );
     let service = fixture.service(Scenario::TranscriptionSecond429ThenSuccess);
     let worker = fixture.start(fixture.approve_retries(false), service.clone());
+    advance_to_pacing(&fixture.state, &fixture.quote.id, 1).await;
     let retry = waiting(&fixture, 1).await;
     assert_eq!(
         (retry.ordinal, retry.retry_number, retry.max_retries),
@@ -682,13 +659,13 @@ async fn http429_retries_only_failed_section_and_preserves_progressive_manual_ed
     corrected.text = "Kept while waiting for HTTP 429.".into();
     corrected.status = "confirmed".into();
     crate::application::subtitles::edit_segment(fixture.state.clone(), corrected.clone()).unwrap();
-    assert_eq!(fixture.state.ai.summary().unwrap().daily_held_microusd, 0);
-    let retained_spend = fixture
+    let previous_sends = fixture
         .state
         .ai
         .quote(&fixture.quote.id)
         .unwrap()
-        .already_charged_or_held_microusd;
+        .usage
+        .started_sends;
     advance_to_retry(&fixture, &retry);
     tokio::time::timeout(Duration::from_secs(40), worker)
         .await
@@ -711,16 +688,15 @@ async fn http429_retries_only_failed_section_and_preserves_progressive_manual_ed
         .unwrap(),
         serde_json::to_value(&corrected).unwrap()
     );
-    // The retained hold plus the new successful charge belongs to this job,
-    // even if its retry deadline crosses a UTC day boundary.
-    assert!(
+    assert_eq!(
         fixture
             .state
             .ai
             .quote(&fixture.quote.id)
             .unwrap()
-            .already_charged_or_held_microusd
-            > retained_spend
+            .usage
+            .started_sends,
+        previous_sends + 1
     );
     assert!(
         fixture
@@ -770,7 +746,6 @@ async fn http429_exhaustion_stops_after_three_sends_and_retains_accounting() {
         attempts(fixture.directory.path(), &fixture.quote.id).len(),
         3
     );
-    assert_eq!(fixture.state.ai.summary().unwrap().daily_held_microusd, 0);
 }
 
 #[tokio::test]
@@ -806,17 +781,6 @@ async fn http429_pause_cancel_and_reapproval_stop_the_waiting_worker_without_res
     for cancel in [false, true] {
         let fixture = Fixture::new().await;
         fixture.state.ai.set_test_time(fixture.state.ai.now_ms());
-        // Reapproval includes a fresh worst-case scope plus the retained 429
-        // hold. Give this lifecycle test room for both independent approvals.
-        fixture
-            .state
-            .ai
-            .set_budget(BudgetLimits {
-                per_job_microusd: 10_000_000,
-                daily_microusd: 10_000_000,
-                monthly_microusd: 10_000_000,
-            })
-            .unwrap();
         let service = fixture.service(Scenario::Transcription429ThenSuccess);
         let worker = fixture.start(fixture.approve_retries(false), service.clone());
         waiting(&fixture, 1).await;
@@ -927,7 +891,7 @@ async fn in_flight_http429_does_not_hide_pause_or_cancellation_in_snapshot() {
 }
 
 #[tokio::test]
-async fn legacy_approval_stops_http429_without_automatic_retry_and_releases_hold() {
+async fn legacy_approval_stops_http429_without_automatic_retry_and_records_the_send() {
     let fixture = Fixture::new().await;
     let service = fixture.service(Scenario::Transcription429ThenSuccess);
     finished(fixture.start(fixture.approve(), service.clone()))
@@ -943,7 +907,6 @@ async fn legacy_approval_stops_http429_without_automatic_retry_and_releases_hold
             .unknown_attempts
             .is_empty()
     );
-    assert_eq!(fixture.state.ai.summary().unwrap().daily_held_microusd, 0);
     assert!(
         fixture
             .state
@@ -969,6 +932,7 @@ async fn restart_during_http429_wait_requires_reapproval_and_resumes_only_remain
     fixture.state.ai.set_test_time(at);
     let service = fixture.service(Scenario::TranscriptionSecond429ThenSuccess);
     let worker = fixture.start(fixture.approve_retries(false), service.clone());
+    advance_to_pacing(&fixture.state, &fixture.quote.id, 1).await;
     waiting(&fixture, 1).await;
     let before = attempts(fixture.directory.path(), &fixture.quote.id);
     assert_eq!(service.sent_ordinals(), [0, 1]);
@@ -995,7 +959,6 @@ async fn restart_during_http429_wait_requires_reapproval_and_resumes_only_remain
         &quote.id,
         &quote.digest,
         true,
-        false,
         true,
         ApprovalReview {
             retry_policy_version: Some(1),
@@ -1024,6 +987,7 @@ async fn transcription_worker_publishes_before_the_second_send_and_preserves_liv
     let service = fixture.service(Scenario::Transcription);
     let mut checkpoint = service.checkpoint(Stage::BeforeDispatch, 1);
     let worker = fixture.start(fixture.approve(), service.clone());
+    advance_to_pacing(&fixture.state, &fixture.quote.id, 1).await;
     reached(&mut checkpoint).await;
     assert_eq!(service.sent_ordinals(), [0]);
     let mut correction = fixture
@@ -1055,13 +1019,13 @@ async fn transcription_worker_publishes_before_the_second_send_and_preserves_liv
             .transcript_application_recorded(&fixture.quote.id, &fixture.quote.digest)
             .unwrap()
     );
-    let paid = attempts(fixture.directory.path(), &fixture.quote.id);
-    assert_eq!(paid.len(), 2);
+    let recorded = attempts(fixture.directory.path(), &fixture.quote.id);
+    assert_eq!(recorded.len(), 2);
     assert!(
-        paid.iter()
-            .all(|(_, _, state, cost)| state == "settled" && *cost == Some(440))
+        recorded
+            .iter()
+            .all(|(_, _, state, dispatched)| state == "settled" && dispatched.is_some())
     );
-    assert_eq!(fixture.state.ai.summary().unwrap().daily_held_microusd, 0);
     drop(service);
     let Fixture {
         directory,
@@ -1079,7 +1043,7 @@ async fn transcription_worker_publishes_before_the_second_send_and_preserves_liv
         serde_json::to_value(rows).unwrap()
     );
     retry_ai_application(state.clone(), quote.id.clone()).unwrap();
-    assert_eq!(attempts(directory.path(), &quote.id), paid);
+    assert_eq!(attempts(directory.path(), &quote.id), recorded);
     assert_eq!(state.ai.quote(&quote.id).unwrap().state, "completed");
 }
 
@@ -1089,6 +1053,7 @@ async fn timing_failure_publishes_full_text_and_does_not_stop_or_retry_the_next_
     let service = fixture.service(Scenario::TranscriptionCoarseFirst);
     let mut checkpoint = service.checkpoint(Stage::BeforeDispatch, 1);
     let worker = fixture.start(fixture.approve(), service.clone());
+    advance_to_pacing(&fixture.state, &fixture.quote.id, 1).await;
     reached(&mut checkpoint).await;
     assert_eq!(service.sent_ordinals(), [0]);
     let rows = fixture.rows();
@@ -1097,7 +1062,7 @@ async fn timing_failure_publishes_full_text_and_does_not_stop_or_retry_the_next_
         .find(|row| row.timing_precision == "source_block")
         .unwrap();
     assert_eq!((coarse.start_ms, coarse.end_ms), (0, 7000));
-    assert_eq!(coarse.text, "Hello. No, no.");
+    assert_eq!(coarse.text, "Hello.");
     assert_eq!(coarse.status, "generated");
     let ParsedOutput::Transcript { cues } = fixture
         .state
@@ -1110,6 +1075,10 @@ async fn timing_failure_publishes_full_text_and_does_not_stop_or_retry_the_next_
     };
     assert_eq!(cues[0].timing_precision, "source_block");
     assert!(cues[0].word_anchors.is_empty());
+    assert!(
+        cues.iter()
+            .any(|cue| cue.text == "No, no." && cue.timing_precision == "cue")
+    );
     assert_eq!(
         fixture.state.ai.quote(&fixture.quote.id).unwrap().state,
         "approved"
@@ -1118,17 +1087,15 @@ async fn timing_failure_publishes_full_text_and_does_not_stop_or_retry_the_next_
     finished(worker).await.unwrap();
     assert_eq!(service.sent_ordinals(), [0, 1]);
     assert!(fixture.rows().iter().any(|row| row.text == "Goodbye."));
+    assert!(fixture.rows().iter().any(|row| row.text == "Hello."
+        && row.timing_precision == "source_block"
+        && row.end_ms == 7000));
+    let recorded = attempts(fixture.directory.path(), &fixture.quote.id);
+    assert_eq!(recorded.len(), 2);
     assert!(
-        fixture
-            .rows()
+        recorded
             .iter()
-            .any(|row| row.text == "Hello. No, no." && row.end_ms == 7000)
-    );
-    let paid = attempts(fixture.directory.path(), &fixture.quote.id);
-    assert_eq!(paid.len(), 2);
-    assert!(
-        paid.iter()
-            .all(|(_, _, state, cost)| state == "settled" && *cost == Some(440))
+            .all(|(_, _, state, dispatched)| state == "settled" && dispatched.is_some())
     );
     assert_eq!(
         fixture
@@ -1157,7 +1124,7 @@ async fn timing_failure_publishes_full_text_and_does_not_stop_or_retry_the_next_
     drop(state);
     let state = Services::open(directory.path().to_path_buf()).unwrap();
     retry_ai_application(state, quote.id.clone()).unwrap();
-    assert_eq!(attempts(directory.path(), &quote.id), paid);
+    assert_eq!(attempts(directory.path(), &quote.id), recorded);
 }
 
 #[tokio::test]
@@ -1178,9 +1145,12 @@ async fn relinking_after_send_retains_settled_text_and_stops_the_second_request(
     checkpoint.resume();
     assert!(finished(worker).await.is_err());
     assert_eq!(service.sent_ordinals(), [0]);
-    let paid = attempts(fixture.directory.path(), &fixture.quote.id);
-    assert_eq!(paid.len(), 1);
-    assert_eq!((&paid[0].2, paid[0].3), (&"settled".to_owned(), Some(440)));
+    let recorded = attempts(fixture.directory.path(), &fixture.quote.id);
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(
+        (&recorded[0].2, recorded[0].3.is_some()),
+        (&"settled".to_owned(), true)
+    );
     assert!(
         fixture
             .state
@@ -1203,7 +1173,10 @@ async fn relinking_after_send_retains_settled_text_and_stops_the_second_request(
         "needs_review"
     );
     assert!(retry_ai_application(fixture.state.clone(), fixture.quote.id.clone()).is_err());
-    assert_eq!(attempts(fixture.directory.path(), &fixture.quote.id), paid);
+    assert_eq!(
+        attempts(fixture.directory.path(), &fixture.quote.id),
+        recorded
+    );
 }
 
 #[tokio::test]
@@ -1217,6 +1190,7 @@ async fn restoring_subtitles_with_the_same_audio_stops_the_remaining_paid_dispat
     let service = fixture.service(Scenario::Transcription);
     let mut checkpoint = service.checkpoint(Stage::BeforeDispatch, 1);
     let worker = fixture.start(fixture.approve(), service.clone());
+    advance_to_pacing(&fixture.state, &fixture.quote.id, 1).await;
     reached(&mut checkpoint).await;
     assert_eq!(service.sent_ordinals(), [0]);
     assert!(fixture.rows().iter().any(|row| row.text == "Hello."));
@@ -1231,8 +1205,12 @@ async fn restoring_subtitles_with_the_same_audio_stops_the_remaining_paid_dispat
     .unwrap();
     let first_attempt = attempts(fixture.directory.path(), &fixture.quote.id)[0].clone();
     assert_eq!(
-        (first_attempt.1, first_attempt.2.as_str(), first_attempt.3),
-        (0, "settled", Some(440))
+        (
+            first_attempt.1,
+            first_attempt.2.as_str(),
+            first_attempt.3.is_some()
+        ),
+        (0, "settled", true)
     );
     let version = lock(&fixture.state.db)
         .unwrap()
@@ -1269,7 +1247,7 @@ async fn restoring_subtitles_with_the_same_audio_stops_the_remaining_paid_dispat
     assert_eq!(
         service.sent_ordinals(),
         [0],
-        "Detaching publication must revoke further paid sends even when the audio binding still matches"
+        "Detaching publication must revoke further sends even when the audio binding still matches"
     );
     assert_eq!(serde_json::to_value(fixture.rows()).unwrap(), restored);
     assert_eq!(
@@ -1292,38 +1270,43 @@ async fn restoring_subtitles_with_the_same_audio_stops_the_remaining_paid_dispat
             .unwrap()
             .is_none()
     );
-    let paid = attempts(fixture.directory.path(), &fixture.quote.id);
-    assert_eq!(paid.len(), 2);
-    assert_eq!(paid[0], first_attempt);
+    let recorded = attempts(fixture.directory.path(), &fixture.quote.id);
+    assert_eq!(recorded.len(), 2);
+    assert_eq!(recorded[0], first_attempt);
     assert_eq!(
-        (paid[1].1, paid[1].2.as_str(), paid[1].3),
-        (1, "released", Some(0))
+        (
+            recorded[1].1,
+            recorded[1].2.as_str(),
+            recorded[1].3.is_some()
+        ),
+        (1, "released", false)
     );
     let connection =
-        rusqlite::Connection::open(fixture.directory.path().join("charges.sqlite")).unwrap();
+        rusqlite::Connection::open(fixture.directory.path().join("data-v1/ai-usage.sqlite"))
+            .unwrap();
     let dispatched: Option<i64> = connection
         .query_row(
             "SELECT dispatched_at_ms FROM ai_attempts WHERE id=?",
-            [&paid[1].0],
+            [&recorded[1].0],
             |row| row.get(0),
         )
         .unwrap();
     assert_eq!(dispatched, None);
-    let summary = fixture.state.ai.summary().unwrap();
-    assert_eq!(summary.daily_actual_charged_microusd, 440);
-    assert_eq!(summary.daily_held_microusd, 0);
+    assert_eq!(fixture.state.ai.summary().unwrap().totals.started_sends, 1);
     assert!(
         approve_for_execution(
             &fixture.state,
             &fixture.quote.id,
             &fixture.quote.digest,
             true,
-            false,
             true
         )
         .is_err()
     );
-    assert_eq!(attempts(fixture.directory.path(), &fixture.quote.id), paid);
+    assert_eq!(
+        attempts(fixture.directory.path(), &fixture.quote.id),
+        recorded
+    );
     assert_eq!(serde_json::to_value(fixture.rows()).unwrap(), restored);
 }
 
@@ -1333,6 +1316,7 @@ async fn shorter_media_duration_stops_dispatch_beyond_the_current_source_scope()
     let service = fixture.service(Scenario::Transcription);
     let mut checkpoint = service.checkpoint(Stage::BeforeDispatch, 1);
     let worker = fixture.start(fixture.approve(), service.clone());
+    advance_to_pacing(&fixture.state, &fixture.quote.id, 1).await;
     reached(&mut checkpoint).await;
     assert_eq!(service.sent_ordinals(), [0]);
     let published = serde_json::to_value(fixture.rows()).unwrap();
@@ -1391,30 +1375,37 @@ async fn shorter_media_duration_stops_dispatch_beyond_the_current_source_scope()
             .unwrap()
             .is_none()
     );
-    let paid = attempts(fixture.directory.path(), &fixture.quote.id);
-    assert_eq!(paid.len(), 2);
-    assert_eq!(paid[0], first_attempt);
+    let recorded = attempts(fixture.directory.path(), &fixture.quote.id);
+    assert_eq!(recorded.len(), 2);
+    assert_eq!(recorded[0], first_attempt);
     assert_eq!(
-        (paid[0].1, paid[0].2.as_str(), paid[0].3),
-        (0, "settled", Some(440))
+        (
+            recorded[0].1,
+            recorded[0].2.as_str(),
+            recorded[0].3.is_some()
+        ),
+        (0, "settled", true)
     );
     assert_eq!(
-        (paid[1].1, paid[1].2.as_str(), paid[1].3),
-        (1, "released", Some(0))
+        (
+            recorded[1].1,
+            recorded[1].2.as_str(),
+            recorded[1].3.is_some()
+        ),
+        (1, "released", false)
     );
     let connection =
-        rusqlite::Connection::open(fixture.directory.path().join("charges.sqlite")).unwrap();
+        rusqlite::Connection::open(fixture.directory.path().join("data-v1/ai-usage.sqlite"))
+            .unwrap();
     let dispatched: Option<i64> = connection
         .query_row(
             "SELECT dispatched_at_ms FROM ai_attempts WHERE id=?",
-            [&paid[1].0],
+            [&recorded[1].0],
             |row| row.get(0),
         )
         .unwrap();
     assert_eq!(dispatched, None);
-    let summary = fixture.state.ai.summary().unwrap();
-    assert_eq!(summary.daily_actual_charged_microusd, 440);
-    assert_eq!(summary.daily_held_microusd, 0);
+    assert_eq!(fixture.state.ai.summary().unwrap().totals.started_sends, 1);
     assert_eq!(
         fixture.state.ai.quote(&fixture.quote.id).unwrap().state,
         "needs_review"

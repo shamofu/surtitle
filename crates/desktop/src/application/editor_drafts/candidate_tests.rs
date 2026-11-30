@@ -44,6 +44,7 @@ impl Fixture {
                 text: format!("Source {index}."),
                 translation: Some(format!("Translation {index}.")),
                 status: "confirmed".into(),
+                reading: None,
                 timing_precision: "cue".into(),
                 review_issues: vec![],
             })
@@ -90,6 +91,7 @@ impl Fixture {
             self.cues.clone(),
             self.signature(),
         )
+        .map(|(draft, _)| draft)
     }
     fn assert_empty(&self) {
         assert!(
@@ -171,13 +173,14 @@ fn candidate_never_replaces_existing_unfinished_phrase_input() {
     let mut fixture = Fixture::new();
     let original = fixture.prepare().unwrap();
     fixture.candidate.term = "another generated term".into();
-    let error = fixture.prepare().unwrap_err();
-    assert!(error.contains("Resume or discard"), "{error}");
+    let second = fixture.prepare().unwrap();
+    assert_ne!(second.draft.id, original.draft.id);
+    assert_eq!(fixture.prepare().unwrap().draft.id, second.draft.id);
     let saved = lock(&fixture.state.db)
         .unwrap()
         .list_editor_drafts(&fixture.media.id)
         .unwrap();
-    assert_eq!(saved.len(), 1);
+    assert_eq!(saved.len(), 2);
     assert_eq!(saved[0].draft.id, original.draft.id);
     assert_eq!(saved[0].draft.version, original.draft.version);
     assert_eq!(saved[0].draft.fields, original.draft.fields);
@@ -230,4 +233,30 @@ fn candidate_source_block_seeds_explicit_audio_range_bounded_to_three_minutes() 
             .unwrap()
             .is_empty()
     );
+}
+
+#[test]
+fn candidate_from_one_untimed_sentence_suggests_only_the_neighboring_listening_range() {
+    let mut fixture = Fixture::new();
+    fixture.cues.truncate(1);
+    let row = &mut fixture.cues[0];
+    row.timing_precision = "source_block".into();
+    row.end_ms = 300_234;
+    row.reading = Some(surtitle_core::TranscriptReading {
+        submission_start_ms: row.start_ms,
+        submission_end_ms: row.end_ms,
+        ordinal: 4,
+        listen_range_ms: Some([127_500, 134_020]),
+    });
+    fixture.candidate.source_cue_ids.truncate(1);
+    fixture.candidate.end_ms = row.end_ms;
+    lock(&fixture.state.db)
+        .unwrap()
+        .set_segments(&fixture.media.id, &fixture.cues)
+        .unwrap();
+    let draft = fixture.prepare().unwrap().draft;
+    assert_eq!(draft.fields["audioStart"], "127.500");
+    assert_eq!(draft.fields["audioEnd"], "134.020");
+    assert_eq!(draft.source_cues[0].end_ms, 300_234);
+    assert_eq!(draft.source_cues[0].timing_precision, "source_block");
 }

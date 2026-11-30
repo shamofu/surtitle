@@ -51,7 +51,7 @@ fn absent_selected_term_cannot_be_quoted() {
     if let RequestTask::Explanation { term, .. } = &mut t {
         *term = "unrelated".into();
     }
-    assert!(t.estimate(0).is_err());
+    assert!(t.request_scope(0).is_err());
 }
 #[test]
 fn split_expression_requires_every_contributing_cue_without_relaxing_citations() {

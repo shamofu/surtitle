@@ -15,7 +15,7 @@ pub enum ChangeDomain {
     Settings,
     Tools,
     Jobs,
-    Budget,
+    Usage,
     Subtitles,
     Drafts,
     Review,

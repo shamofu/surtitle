@@ -31,6 +31,8 @@ pub struct ReviewText {
         skip_serializing_if = "crate::is_cue_precision"
     )]
     pub timing_precision: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reading: Option<surtitle_core::TranscriptReading>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub word_anchors: Vec<crate::WordAnchor>,
 }
@@ -41,6 +43,7 @@ impl Default for ReviewText {
             end_ms: 0,
             text: String::new(),
             timing_precision: crate::cue_precision(),
+            reading: None,
             word_anchors: vec![],
         }
     }
@@ -52,6 +55,7 @@ impl From<TimedText> for ReviewText {
             end_ms: value.end_ms,
             text: value.text,
             timing_precision: value.timing_precision,
+            reading: value.reading,
             word_anchors: value.word_anchors,
         }
     }
@@ -63,6 +67,7 @@ impl From<ReviewText> for TimedText {
             end_ms: value.end_ms,
             text: value.text,
             timing_precision: value.timing_precision,
+            reading: value.reading,
             word_anchors: value.word_anchors,
         }
     }
@@ -81,6 +86,8 @@ pub struct ReviewCue {
         skip_serializing_if = "crate::is_cue_precision"
     )]
     pub timing_precision: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reading: Option<surtitle_core::TranscriptReading>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub word_anchors: Vec<crate::WordAnchor>,
 }
@@ -93,6 +100,7 @@ impl Default for ReviewCue {
             text: String::new(),
             status: String::new(),
             timing_precision: crate::cue_precision(),
+            reading: None,
             word_anchors: vec![],
         }
     }
@@ -172,7 +180,7 @@ pub struct ReviewEdgeGroupJoin {
 }
 
 /// Exact source timeline for local review, without credentials, tool execution,
-/// prices or permission to send. Used by native receipts and offline evaluation.
+/// permission to send. Used by native receipts and offline evaluation.
 pub struct TranscriptReviewInput {
     pub id: String,
     pub media_id: String,
@@ -356,6 +364,7 @@ pub fn build_transcript_draft_from_input(
                     end_ms: cue.end_ms,
                     text: cue.text.clone(),
                     timing_precision: cue.timing_precision.clone(),
+                    reading: cue.reading,
                     word_anchors: cue.word_anchors.clone(),
                 });
             }
@@ -632,7 +641,7 @@ fn assemble(chunks: &[ReviewChunk]) -> Result<AssembledDraft> {
             }
         }
     }
-    segments.sort_by_key(|s| s.start_ms);
+    segments.sort_by_key(|s| surtitle_core::TranscriptReading::key(s.reading, s.start_ms));
     Ok((segments, conflicts, joins))
 }
 
@@ -769,7 +778,7 @@ fn refresh(draft: &mut TranscriptDraft) -> Result<()> {
             segments.extend(chosen);
         }
     }
-    segments.sort_by_key(|s| s.start_ms);
+    segments.sort_by_key(|s| surtitle_core::TranscriptReading::key(s.reading, s.start_ms));
     if segments.len() > MAX_CUES
         || segments.iter().map(|s| s.text.len()).sum::<usize>() > MAX_TEXT_BYTES
     {
@@ -816,6 +825,7 @@ fn refresh(draft: &mut TranscriptDraft) -> Result<()> {
                 end_ms: s.end_ms,
                 text: s.text,
                 timing_precision: s.timing_precision,
+                reading: s.reading,
                 word_anchors: s.word_anchors,
                 status: if conflict || pending || warning {
                     "provisional"
@@ -964,10 +974,14 @@ fn validate_texts(segments: &[ReviewText], start: u64, end: u64) -> Result<()> {
     if segments.len() > MAX_CUES {
         return Err(invalid("Too many reviewed subtitles"));
     }
-    let mut previous = start;
+    let mut previous = (start, 0);
     for segment in segments {
+        let key = surtitle_core::TranscriptReading::key(segment.reading, segment.start_ms);
         if segment.start_ms < start
-            || segment.start_ms < previous
+            || key < previous
+            || segment.reading.is_some_and(|r| {
+                !r.valid_for(segment.start_ms, segment.end_ms, &segment.timing_precision)
+            })
             || segment.start_ms >= segment.end_ms
             || segment.end_ms > end
             || segment.text.trim().is_empty()
@@ -982,7 +996,7 @@ fn validate_texts(segments: &[ReviewText], start: u64, end: u64) -> Result<()> {
         {
             return Err(invalid("Invalid subtitle text or timestamp in review"));
         }
-        previous = segment.start_ms;
+        previous = key;
     }
     Ok(())
 }

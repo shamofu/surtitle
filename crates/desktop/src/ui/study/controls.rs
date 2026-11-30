@@ -1094,9 +1094,13 @@ fn render_playback_settings_popover(
                             (
                                 ShortcutLegend::Keys(&["m", "s"]),
                                 t(
-                                    "意味を調べる / フレーズを保存",
-                                    "Explore meaning / save phrase",
+                                    "意味を調べる / 候補に保存",
+                                    "Explore meaning / save candidate",
                                 ),
+                            ),
+                            (
+                                ShortcutLegend::Keys(&["b"]),
+                                t("学習ノートを開く", "Open notebook"),
                             ),
                             (
                                 ShortcutLegend::Keys(&["[", "]"]),

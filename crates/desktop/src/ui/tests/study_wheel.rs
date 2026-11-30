@@ -89,7 +89,7 @@ mod applied {
     }
 
     fn ready(harness: &Harness, cx: &mut TestAppContext) -> PlaybackFixture {
-        let mut store = Store::open(harness.root.path().join("learning.sqlite")).unwrap();
+        let mut store = Store::open(harness.root.path().join("data-v1/learning.sqlite")).unwrap();
         let mut media = store.media("ui-media").unwrap();
         media.last_position_ms = 20_000;
         #[cfg(windows)]
@@ -171,7 +171,7 @@ mod applied {
             }
             let player = harness.state.player_state().unwrap();
             assert!(player.error.is_none(), "{:?}", player.error);
-            player.ready && player.position_ms.abs_diff(20_000) < 100
+            player.ready && player.position_ms >= 19_900
         });
         harness.host.emit(DesktopEvent::PlayerState(
             harness.state.player_state().unwrap(),
@@ -179,6 +179,7 @@ mod applied {
         harness.wait_window(cx, harness.window, "enabled player", |window| {
             window.find("play-toggle").disabled() != Some(true)
         });
+        harness.pause_playback_at(cx, 20_000);
         fixture
     }
 

@@ -1,92 +1,5 @@
 use super::*;
-use crate::{AudioAttachment, BudgetLimits, JobQuote, ParsedOutput, ReservedRequest};
-
-fn legacy_pacing_schema(store: &AiStore) {
-    store.connect().unwrap().execute_batch(
-        "BEGIN IMMEDIATE;
-         ALTER TABLE ai_transcription_pacing RENAME TO current_pacing;
-         CREATE TABLE ai_transcription_pacing (
-            project_id TEXT NOT NULL, model_id TEXT NOT NULL, location TEXT NOT NULL,
-            interval_ms INTEGER NOT NULL CHECK(interval_ms BETWEEN 10000 AND 60000),
-            success_streak INTEGER NOT NULL DEFAULT 0 CHECK(success_streak BETWEEN 0 AND 2),
-            last_dispatch_ms INTEGER, cooldown_until_ms INTEGER NOT NULL DEFAULT 0,
-            PRIMARY KEY(project_id,model_id,location));
-         INSERT INTO ai_transcription_pacing SELECT project_id,model_id,location,MAX(10000,interval_ms),success_streak,last_dispatch_ms,cooldown_until_ms FROM current_pacing;
-         DROP TABLE current_pacing;
-         COMMIT;",
-    ).unwrap();
-}
-
-#[test]
-fn legacy_floor_migration_preserves_unknown_holds_and_observed_lane_history() {
-    let f = Fixture::new(1);
-    let sent = f.send();
-    f.store.mark_unknown(&sent.attempt_id).unwrap();
-    let before = serde_json::to_value(f.store.summary().unwrap()).unwrap();
-    let quote = serde_json::to_value(f.store.quote(&f.quote.id).unwrap()).unwrap();
-    let future = f.store.now_ms() + 90_000;
-    let conn = f.store.connect().unwrap();
-    conn.execute(
-        "INSERT INTO ai_transcription_pacing(project_id,model_id,location,interval_ms,success_streak,last_dispatch_ms,cooldown_until_ms,policy_version) VALUES ('observed','m','global',20000,1,123,?,2)",
-        [future],
-    )
-    .unwrap();
-    conn.execute(
-        "INSERT INTO ai_transcription_pacing(project_id,model_id,location,interval_ms,success_streak,last_dispatch_ms,cooldown_until_ms,policy_version) VALUES ('recovered','m','global',10000,2,456,?,2)",
-        [future],
-    )
-    .unwrap();
-    drop(conn);
-    legacy_pacing_schema(&f.store);
-    for _ in 0..2 {
-        let reopened = AiStore::open(f.directory.path().join("ai.db")).unwrap();
-        assert_eq!(
-            serde_json::to_value(reopened.summary().unwrap()).unwrap(),
-            before
-        );
-        assert_eq!(
-            serde_json::to_value(reopened.quote(&f.quote.id).unwrap()).unwrap(),
-            quote
-        );
-        assert!(reopened
-            .reserve_next_scoped(&f.quote.id, &f.approval)
-            .is_err());
-        let conn = reopened.connect().unwrap();
-        let rows: Vec<(i64,i64,i64)> = conn.prepare("SELECT interval_ms,success_streak,cooldown_until_ms FROM ai_transcription_pacing ORDER BY project_id")
-            .unwrap().query_map([], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?))).unwrap().collect::<rusqlite::Result<_>>().unwrap();
-        assert!(rows.contains(&(0, 0, 0)));
-        assert!(rows.contains(&(20000, 1, future)));
-        assert!(rows.contains(&(10000, 2, future)));
-        assert_eq!(rows.len(), 3);
-    }
-    assert_eq!(f.counts().0, 1);
-}
-
-#[test]
-fn legacy_migration_keeps_future_retry_after_across_reopen_and_new_approval() {
-    let f = Fixture::new(1);
-    let sent = f.send();
-    let at = f.store.now_ms();
-    f.store.handle_429_at(&sent, Some("90"), at, 0).unwrap();
-    let before = f.counts();
-    legacy_pacing_schema(&f.store);
-    let reopened = AiStore::open(f.directory.path().join("ai.db")).unwrap();
-    reopened.recover_interrupted().unwrap();
-    assert!(
-        matches!(reopened.reapprove_scope_with_retry(&f.quote.id, &f.quote.digest, false, true, Some(1)), Err(AiError::RetryWaiting(until)) if until == at+90_000)
-    );
-    assert_eq!(f.counts(), before);
-    reopened.set_test_time(at + 90_000);
-    let approval = reopened
-        .reapprove_scope_with_retry(&f.quote.id, &f.quote.digest, false, true, Some(1))
-        .unwrap();
-    let reservation = reopened
-        .reserve_next_scoped(&f.quote.id, &approval)
-        .unwrap()
-        .unwrap();
-    reopened.validate_dispatch(&reservation).unwrap();
-    assert_eq!(f.counts().0, before.0 + 1);
-}
+use crate::{AudioAttachment, JobQuote, ParsedOutput, RequestTask, ReservedRequest};
 
 struct Fixture {
     directory: tempfile::TempDir,
@@ -98,13 +11,6 @@ struct Fixture {
 impl Fixture {
     fn new(count: usize) -> Self {
         let (directory, store) = super::super::tests::store();
-        store
-            .set_budget(BudgetLimits {
-                per_job_microusd: 100_000_000,
-                daily_microusd: 100_000_000,
-                monthly_microusd: 100_000_000,
-            })
-            .unwrap();
         let source = super::super::tests::plan();
         let path = directory.path().join("audio.wav");
         std::fs::write(&path, b"offline fixture").unwrap();
@@ -124,7 +30,7 @@ impl Fixture {
         );
         let quote = store.prepare(plan).unwrap();
         let approval = store
-            .approve_scope_with_retry(&quote.id, &quote.digest, false, true, Some(1))
+            .approve_scope_with_retry(&quote.id, &quote.digest, true, Some(1))
             .unwrap();
         Self {
             directory,
@@ -156,7 +62,6 @@ impl Fixture {
         self.store
             .settle(
                 &reservation.attempt_id,
-                1,
                 &serde_json::json!({}),
                 Some(&ParsedOutput::Transcript { cues: vec![] }),
                 None,
@@ -215,15 +120,16 @@ impl Fixture {
             .unwrap();
         let approval = self
             .store
-            .approve_scope_with_retry(&quote.id, &quote.digest, false, true, Some(1))
+            .approve_scope_with_retry(&quote.id, &quote.digest, true, Some(1))
             .unwrap();
         (quote, approval)
     }
 }
 
 #[test]
-fn settled_chunks_dispatch_without_an_artificial_floor_and_inflight_stays_exclusive() {
+fn default_base_interval_spaces_subsequent_requests_across_all_tasks_and_is_configurable() {
     let f = Fixture::new(2);
+    assert_eq!(f.store.pacing_interval_ms(), DEFAULT_PACING_INTERVAL_MS);
     let at = f.store.now_ms();
     let first = f.send();
     assert!(f
@@ -233,21 +139,50 @@ fn settled_chunks_dispatch_without_an_artificial_floor_and_inflight_stays_exclus
     assert_eq!(f.counts().0, 1);
     f.store.set_test_time(at + 2_000);
     f.settle(&first);
-    assert!(f.store.pacing_status(&f.quote.id).unwrap().is_none());
+    let status = f.store.pacing_status(&f.quote.id).unwrap().unwrap();
+    assert_eq!(status.interval_ms, DEFAULT_PACING_INTERVAL_MS);
+    assert!(!status.slowed);
     assert_eq!(f.lane().0, 0);
+    assert!(matches!(
+        f.store.reserve_next_scoped(&f.quote.id, &f.approval),
+        Err(AiError::PacingWaiting(next)) if next == at + DEFAULT_PACING_INTERVAL_MS as i64
+    ));
     let next = f.send();
     assert_eq!(next.ordinal, 1);
-    assert_eq!(f.store.now_ms(), at + 2_000);
+    assert_eq!(f.store.now_ms(), at + DEFAULT_PACING_INTERVAL_MS as i64);
     f.settle(&next);
     assert_eq!(f.store.quote(&f.quote.id).unwrap().completed_requests, 2);
-    assert_eq!(f.store.summary().unwrap().daily_actual_charged_microusd, 2);
-    assert_eq!(f.store.summary().unwrap().daily_held_microusd, 0);
+    // Text jobs (vocabulary/translation/explanation) also respect the configured pacing interval.
+    let mut plan = super::super::tests::plan();
+    plan.requests.push(plan.requests[0].clone());
+    let plan = plan.refreeze();
+    let quote = f.store.prepare(plan).unwrap();
+    f.store.approve(&quote.id, &quote.digest).unwrap();
+    let first_text = f.store.reserve_next(&quote.id).unwrap().unwrap();
+    f.store.validate_dispatch(&first_text).unwrap();
+    let text_at = f.store.now_ms();
+    f.store
+        .settle(
+            &first_text.attempt_id,
+            &serde_json::json!({}),
+            Some(&ParsedOutput::Vocabulary { items: vec![] }),
+            None,
+        )
+        .unwrap();
+    assert!(matches!(
+        f.store.reserve_next(&quote.id),
+        Err(AiError::PacingWaiting(until)) if until == text_at + DEFAULT_PACING_INTERVAL_MS as i64
+    ));
+    assert!(f.store.set_pacing_interval_ms(60_001).is_err());
+    f.store.set_pacing_interval_ms(0).unwrap();
+    assert_eq!(f.store.pacing_interval_ms(), 0);
+    assert!(f.store.reserve_next(&quote.id).unwrap().is_some());
 }
 
 #[test]
 fn rejection_slows_subsequent_chunks_and_three_successes_recover_gradually() {
-    let f = Fixture::new(45);
-    for interval in [20_000, 40_000, 60_000, 60_000] {
+    let f = Fixture::new(55);
+    for interval in [20_000, 40_000, 60_000] {
         let first = f.send();
         let rejected_at = f.store.now_ms();
         let retry = f
@@ -283,7 +218,6 @@ fn rejection_slows_subsequent_chunks_and_three_successes_recover_gradually() {
     }
     assert_eq!(f.lane().0, 0);
     assert_eq!(f.store.summary().unwrap().unknown_attempts.len(), 0);
-    assert_eq!(f.store.summary().unwrap().daily_held_microusd, 0);
 }
 
 #[test]
@@ -385,7 +319,7 @@ fn pause_cancel_restart_and_new_approval_cannot_erase_cooldown_or_send_automatic
         }
         let renewed = f
             .store
-            .reapprove_scope_with_retry(&f.quote.id, &f.quote.digest, false, true, Some(1))
+            .reapprove_scope_with_retry(&f.quote.id, &f.quote.digest, true, Some(1))
             .unwrap();
         assert!(matches!(
             f.store.reserve_next_scoped(&f.quote.id, &f.approval),
@@ -403,7 +337,7 @@ fn final_dispatch_gate_keeps_the_same_unsent_reservation_without_double_counting
     let f = Fixture::new(2);
     let sent = f.send();
     f.settle(&sent);
-    let at = f.store.now_ms() + 10_000;
+    let at = f.store.now_ms() + DEFAULT_PACING_INTERVAL_MS as i64;
     f.store.set_test_time(at);
     let reservation = f
         .store
@@ -443,7 +377,83 @@ fn final_dispatch_gate_keeps_the_same_unsent_reservation_without_double_counting
 }
 
 #[test]
-fn non_transcription_jobs_have_no_pacing_and_unknown_outcomes_break_recovery_streak() {
+fn changing_the_baseline_keeps_the_provider_deadline_and_retry_authority() {
+    let f = Fixture::new(1);
+    f.store.set_pacing_interval_ms(60_000).unwrap();
+    let sent = f.send();
+    let at = f.store.now_ms();
+    f.store.handle_429_at(&sent, Some("35"), at, 0).unwrap();
+    assert_eq!(f.lane(), (20_000, 0, at + 35_000));
+    let deadline = |status: PacingStatus| {
+        chrono::DateTime::parse_from_rfc3339(&status.next_send_at.unwrap())
+            .unwrap()
+            .timestamp_millis()
+    };
+    assert_eq!(
+        deadline(f.store.pacing_status(&f.quote.id).unwrap().unwrap()),
+        at + 60_000
+    );
+    f.store.set_pacing_interval_ms(0).unwrap();
+    assert_eq!(
+        deadline(f.store.pacing_status(&f.quote.id).unwrap().unwrap()),
+        at + 35_000
+    );
+    f.store.set_test_time(at + 34_999);
+    assert!(f
+        .store
+        .reserve_next_scoped(&f.quote.id, &f.approval)
+        .is_err());
+    assert_eq!(f.counts(), (1, 1));
+    f.store.set_test_time(at + 35_000);
+    assert_eq!(f.send().ordinal, sent.ordinal);
+}
+
+#[test]
+fn deferring_an_unsent_retry_restores_its_scope_and_releases_the_shared_lane() {
+    let f = Fixture::new(1);
+    let initial = f.send();
+    f.store
+        .handle_429_at(&initial, None, f.store.now_ms(), 0)
+        .unwrap();
+    let at = f.lane().2;
+    f.store.set_test_time(at);
+    let retry = f
+        .store
+        .reserve_next_scoped(&f.quote.id, &f.approval)
+        .unwrap()
+        .unwrap();
+    f.store
+        .connect()
+        .unwrap()
+        .execute(
+            "UPDATE ai_transcription_pacing SET cooldown_until_ms=?",
+            [at + 5_000],
+        )
+        .unwrap();
+    assert!(matches!(
+        f.store.validate_dispatch(&retry),
+        Err(AiError::PacingWaiting(_))
+    ));
+    f.store.defer_unsent_for_pacing(&retry).unwrap();
+    assert_eq!(f.counts(), (1, 1));
+    assert_eq!(f.store.quote(&f.quote.id).unwrap().state, "approved");
+    let (other, approval) = f.other_job(None, Some("other-ready-model"), None);
+    let ready = f
+        .store
+        .reserve_next_scoped(&other.id, &approval)
+        .unwrap()
+        .unwrap();
+    f.store.validate_dispatch(&ready).unwrap();
+    assert!(f.store.defer_unsent_for_pacing(&ready).is_err());
+    f.settle(&ready);
+    f.store.set_test_time(at + 5_000);
+    let retried = f.send();
+    assert_eq!(retried.ordinal, initial.ordinal);
+    f.settle(&retried);
+    assert_eq!(f.counts(), (3, 3));
+}
+#[test]
+fn unknown_outcomes_break_recovery_streak_and_text_jobs_share_the_pacing_policy() {
     let f = Fixture::new(3);
     let sent = f.send();
     f.settle(&sent);
@@ -540,7 +550,7 @@ fn retry_countdown_tracks_later_shared_lane_floor_without_changing_retry_allowan
 fn development_validation_keeps_its_original_send_scope_and_does_not_populate_pacing() {
     let f = Fixture::new(1);
     f.store.pause(&f.quote.id).unwrap();
-    f.store.initialize_validation_total(2_000_000).unwrap();
+    f.store.initialize_validation_scope().unwrap();
     let scoped = f
         .store
         .with_development_validation(
@@ -550,8 +560,6 @@ fn development_validation_keeps_its_original_send_scope_and_does_not_populate_pa
                 model: crate::TRANSCRIBE_MODEL.into(),
                 max_requests: 1,
                 expires_at_ms: f.store.now_ms() + 60_000,
-                max_reservation_microusd: f.quote.estimated_max_microusd,
-                total_limit_microusd: 2_000_000,
             },
         )
         .unwrap();

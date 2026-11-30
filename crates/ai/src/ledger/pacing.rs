@@ -1,13 +1,14 @@
-//! Shared, durable pacing for ordinary transcription. This is a client policy,
+//! Shared, durable pacing for ordinary AI jobs. This is a client policy,
 //! not a claim about a provider RPM quota or an authorization to send.
 use super::{accounting::read_job, AiStore};
-use crate::{AiError, PreparedJob, RequestTask, Result};
+use crate::{AiError, PreparedJob, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
-const MIN_INTERVAL_MS: i64 = 0;
+pub const DEFAULT_PACING_INTERVAL_MS: u64 = surtitle_core::DEFAULT_AI_PACING_INTERVAL_MS as u64;
+pub const MAX_PACING_INTERVAL_MS: u64 = 60_000;
 const FIRST_REJECTION_INTERVAL_MS: i64 = 20_000;
-const MAX_INTERVAL_MS: i64 = 60_000;
+const MAX_INTERVAL_MS: i64 = MAX_PACING_INTERVAL_MS as i64;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -28,37 +29,7 @@ pub(super) fn initialize(conn: &Connection) -> Result<()> {
             policy_version INTEGER NOT NULL DEFAULT 2 CHECK(policy_version=2),
             provider TEXT NOT NULL DEFAULT 'vertex' CHECK(provider IN ('vertex','openai')),
             PRIMARY KEY(provider,project_id,model_id,location));";
-    // The caller owns the schema transaction, including the v2 -> v3 version.
     conn.execute_batch(SCHEMA)?;
-    let current: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('ai_transcription_pacing') WHERE name='policy_version')",
-        [], |row| row.get(0),
-    )?;
-    let scoped: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('ai_transcription_pacing') WHERE name='provider')",
-        [], |row| row.get(0),
-    )?;
-    if !current || !scoped {
-        // Remove only the old unconditional floor. A lane that has observed a
-        // rejection retains its interval and server cooldown, even after expiry.
-        // Approval retry floors, reservations, unknown holds and charges are in
-        // separate tables and are never rewritten by this atomic migration.
-        conn.execute_batch(
-            "ALTER TABLE ai_transcription_pacing RENAME TO ai_transcription_pacing_fixed_floor;",
-        )?;
-        conn.execute_batch(SCHEMA)?;
-        let interval = if current {
-            "interval_ms"
-        } else {
-            "CASE WHEN interval_ms=10000 AND cooldown_until_ms=0 THEN 0 ELSE interval_ms END"
-        };
-        conn.execute_batch(&format!(
-            "INSERT INTO ai_transcription_pacing(project_id,model_id,location,interval_ms,success_streak,last_dispatch_ms,cooldown_until_ms)
-             SELECT project_id,model_id,location,{interval},success_streak,last_dispatch_ms,cooldown_until_ms
-             FROM ai_transcription_pacing_fixed_floor;
-             DROP TABLE ai_transcription_pacing_fixed_floor;"
-        ))?;
-    }
     Ok(())
 }
 
@@ -75,9 +46,13 @@ pub(super) struct RejectionTiming {
 }
 
 impl Lane {
-    fn next(&self) -> i64 {
+    fn effective_interval(&self, base_interval_ms: i64) -> i64 {
+        self.interval.max(base_interval_ms)
+    }
+
+    fn next(&self, base_interval_ms: i64) -> i64 {
         self.last_dispatch
-            .map(|at| at.saturating_add(self.interval))
+            .map(|at| at.saturating_add(self.effective_interval(base_interval_ms)))
             .unwrap_or(0)
             .max(self.cooldown)
     }
@@ -104,22 +79,35 @@ fn lane(conn: &Connection, plan: &PreparedJob) -> Result<Lane> {
         )
         .optional()?
         .unwrap_or(Lane {
-            interval: MIN_INTERVAL_MS,
+            interval: 0,
             last_dispatch: None,
             cooldown: 0,
         }))
 }
 
 impl AiStore {
+    pub fn pacing_interval_ms(&self) -> u64 {
+        self.pacing_interval
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub fn set_pacing_interval_ms(&self, interval_ms: u64) -> Result<()> {
+        if interval_ms > MAX_PACING_INTERVAL_MS {
+            return Err(AiError::Invalid(
+                "Block pacing interval must be between 0 and 60000 ms".into(),
+            ));
+        }
+        self.pacing_interval
+            .store(interval_ms, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    }
+
     fn pacing_applies(&self, plan: &PreparedJob, ordinal: u32) -> bool {
         #[cfg(feature = "development-validation")]
         if self.development.is_some() {
             return false;
         }
-        matches!(
-            plan.requests.get(ordinal as usize),
-            Some(RequestTask::AudioTranscription { .. } | RequestTask::TranscribePreview { .. })
-        )
+        plan.requests.get(ordinal as usize).is_some()
     }
 
     /// Informational only: pause, cancel, and restart never become approval.
@@ -138,23 +126,25 @@ impl AiStore {
         let Some(ordinal) = ordinal.filter(|ordinal| self.pacing_applies(&plan, *ordinal)) else {
             return Ok(None);
         };
+        let base = self.pacing_interval_ms() as i64;
         let lane = lane(&conn, &plan)?;
         let approval = super::retries::current_approval(&conn, job_id)?;
         let retry: Option<i64> = conn.query_row(
             "SELECT MAX(MAX(CASE WHEN approval_id=? THEN COALESCE(retry_at_ms,0) ELSE 0 END,COALESCE(retry_floor_ms,0))) FROM ai_approval_requests WHERE job_id=? AND ordinal=?",
             params![approval,job_id,ordinal], |row| row.get(0),
         )?;
-        let next = lane.next().max(retry.unwrap_or(0));
+        let next = lane.next(base).max(retry.unwrap_or(0));
         if next <= self.now_ms() {
             return Ok(None);
         }
+        let effective = lane.effective_interval(base);
         Ok(Some(PacingStatus {
             ordinal,
             // Excessive Retry-After is not shortened merely to fit a timestamp.
             // The native numeric gate stays intact; the UI can show an indefinite wait.
             next_send_at: chrono::DateTime::from_timestamp_millis(next).map(|at| at.to_rfc3339()),
-            interval_ms: lane.interval as u64,
-            slowed: lane.interval > MIN_INTERVAL_MS || lane.cooldown > self.now_ms(),
+            interval_ms: effective as u64,
+            slowed: lane.interval > base || lane.cooldown > self.now_ms(),
         }))
     }
 
@@ -165,7 +155,8 @@ impl AiStore {
         ordinal: u32,
     ) -> Result<Option<i64>> {
         if self.pacing_applies(plan, ordinal) {
-            Ok(Some(lane(conn, plan)?.next()))
+            let base = self.pacing_interval_ms() as i64;
+            Ok(Some(lane(conn, plan)?.next(base)))
         } else {
             Ok(None)
         }
@@ -179,7 +170,8 @@ impl AiStore {
         at: i64,
     ) -> Result<()> {
         if self.pacing_applies(plan, ordinal) {
-            let next = lane(conn, plan)?.next();
+            let base = self.pacing_interval_ms() as i64;
+            let next = lane(conn, plan)?.next(base);
             if next > at {
                 return Err(AiError::PacingWaiting(next));
             }
@@ -199,16 +191,16 @@ impl AiStore {
         if self.pacing_applies(plan, ordinal) {
             conn.execute(
                 "INSERT INTO ai_transcription_pacing(project_id,model_id,location,interval_ms,last_dispatch_ms,provider)
-                 VALUES (?,?,?,0,?,?) ON CONFLICT(provider,project_id,model_id,location)
+                 VALUES (?,?,?,?,?,?) ON CONFLICT(provider,project_id,model_id,location)
                  DO UPDATE SET last_dispatch_ms=excluded.last_dispatch_ms",
-                params![plan.project_id,plan.execution.model_id,plan.execution.location,at,plan.execution.provider.as_str()],
+                params![plan.project_id,plan.execution.model_id,plan.execution.location,0,at,plan.execution.provider.as_str()],
             )?;
         }
         Ok(())
     }
 
-    /// Only a received HTTP 429 may increase the lane interval. All jobs and
-    /// approval generations using this lane inherit its cooldown and server floor.
+    /// Only a received HTTP 429 may increase the lane interval beyond base. All jobs
+    /// and approval generations using this lane inherit its cooldown and server floor.
     pub(super) fn pace_rejection(
         &self,
         conn: &Connection,

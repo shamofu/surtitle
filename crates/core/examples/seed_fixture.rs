@@ -11,7 +11,7 @@ fn main() -> Result<()> {
     let media_path =
         std::path::PathBuf::from(args.next().context("missing media path")?).canonicalize()?;
     std::fs::create_dir_all(&root)?;
-    let mut db = Store::open(root.join("learning.sqlite"))?;
+    let mut db = Store::open(root.join("data-v1/learning.sqlite"))?;
     let media = Media {
         id: "fixture-media".into(),
         title: "日本語 & sample".into(),
@@ -32,6 +32,7 @@ fn main() -> Result<()> {
     db.put_media(&media)?;
     let segments: Vec<_> = (0..20_000)
         .map(|i| SubtitleSegment {
+            reading: None,
             timing_precision: "cue".into(),
             id: format!("fixture-{i}"),
             media_id: media.id.clone(),

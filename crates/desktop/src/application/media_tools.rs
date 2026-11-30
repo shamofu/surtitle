@@ -206,7 +206,7 @@ pub async fn extract_embedded_subtitles(
         let snapshot = lease.get(ToolKind::FfmpegPair)?;
         let streams = inspect_streams(snapshot, Path::new(&media.path)).await?;
         ensure!(streams.iter().any(|s| s.index == stream_index && s.kind == "subtitle" && s.supported_text), "Choose an embedded text subtitle stream; image subtitles require OCR and are unsupported");
-        let temporary = TemporaryOutput(state.root.join("prepared").join(format!("{}.srt", surtitle_core::id())));
+        let temporary = TemporaryOutput(state.root.join("data-v1/prepared").join(format!("{}.srt", surtitle_core::id())));
         let output = CommandSpec { program: snapshot.tool.executable.clone(), args: vec!["-nostdin".into(), "-v".into(), "error".into(), "-n".into(), "-i".into(), media.path.clone().into(), "-map".into(), format!("0:{stream_index}").into(), "-f".into(), "srt".into(), temporary.0.clone().into_os_string()], guards: vec![snapshot.clone()] }.run(Duration::from_secs(300), &CancellationToken::new()).await?;
         ensure!(output.code == Some(0), "Subtitle extraction failed: {}", output.stderr);
         ensure!(temporary.0.metadata()?.len() <= 64 * 1024 * 1024, "subtitle output is too large");
@@ -278,7 +278,10 @@ mod stream_tests {
             diagnostics: vec![],
         });
         let id = persist_tool_receipt(&state, &[snapshot.clone()]).unwrap();
-        let saved_path = state.root.join("prepared").join(format!("tools-{id}.json"));
+        let saved_path = state
+            .root
+            .join("data-v1/prepared")
+            .join(format!("tools-{id}.json"));
         let original = std::fs::read(&saved_path).unwrap();
         let saved: ToolUseReceipt = serde_json::from_slice(&original).unwrap();
         assert_eq!(saved.id, id);
@@ -373,7 +376,10 @@ fn persist_tool_receipt(state: &Services, tools: &[ToolSnapshot]) -> Result<Stri
         snapshot.verify()?;
     }
     let id = surtitle_core::id();
-    let receipt = state.root.join("prepared").join(format!("tools-{id}.json"));
+    let receipt = state
+        .root
+        .join("data-v1/prepared")
+        .join(format!("tools-{id}.json"));
     ensure!(!receipt.exists(), "Tool receipt already exists");
     surtitle_core::store::write_json_atomic(
         &receipt,

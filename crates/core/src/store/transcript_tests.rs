@@ -1,6 +1,7 @@
 use super::*;
 fn segment(id: &str, start_ms: u64, end_ms: u64, text: &str) -> SubtitleSegment {
     SubtitleSegment {
+        reading: None,
         timing_precision: "cue".into(),
         id: id.into(),
         media_id: "media".into(),

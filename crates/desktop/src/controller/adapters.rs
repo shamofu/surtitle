@@ -10,7 +10,6 @@ use surtitle_core::{AppSettings, EditCard, StudyCard};
 
 pub const SETTINGS_DRAFT_ONLY: &[&str] = &["modelInputs", "retentionInput"];
 pub const DRAFT_CARD_ONLY: &[&str] = &["term", "meaning", "explanation", "translation"];
-const BUDGET_KEYS: &[&str] = &["dailyBudgetUsd", "monthlyBudgetUsd", "perJobBudgetUsd"];
 const SETTINGS_KEYS: &[&str] = &[
     "locale",
     "theme",
@@ -24,19 +23,14 @@ const SETTINGS_KEYS: &[&str] = &[
     "replayContextMs",
     "proficiency",
     "vertexLocation",
-    "dailyBudgetUsd",
-    "monthlyBudgetUsd",
-    "perJobBudgetUsd",
     "aiModels",
+    "aiPacingIntervalMs",
     "activeProvider",
     "openaiModels",
-    "openaiDailyBudgetUsd",
-    "openaiMonthlyBudgetUsd",
-    "openaiPerJobBudgetUsd",
 ];
 
 /// Run on the desktop's service executor, never while holding a GPUI update.
-/// Each commit writes at most one settings/ledger transaction, returning its CAS revision.
+/// Each commit writes at most one settings transaction, returning its CAS revision.
 pub async fn execute(state: AppState, effect: Effect) -> Completion {
     let Effect {
         kind,
@@ -150,21 +144,7 @@ pub fn settings_fields(settings: &AppSettings) -> EditFields {
         "sentencePause" => sentence_pause, "reviewAutoplayAudio" => review_autoplay_audio,
         "replayContextMs" => replay_context_ms,
         "proficiency" => proficiency, "vertexLocation" => vertex_location,
-        "dailyBudgetUsd" => daily_budget_usd);
-    fields.insert(
-        "monthlyBudgetUsd".into(),
-        settings
-            .monthly_budget_usd
-            .unwrap_or(settings.daily_budget_usd)
-            .to_string(),
-    );
-    fields.insert(
-        "perJobBudgetUsd".into(),
-        settings
-            .per_job_budget_usd
-            .unwrap_or(settings.daily_budget_usd)
-            .to_string(),
-    );
+        "aiPacingIntervalMs" => ai_pacing_interval_ms);
     fields.insert(
         "activeProvider".into(),
         settings.active_provider.as_str().into(),
@@ -177,13 +157,6 @@ pub fn settings_fields(settings: &AppSettings) -> EditFields {
         "openaiModels".into(),
         serde_json::to_string(&settings.openai.ai_models).expect("model preferences serialize"),
     );
-    for (key, value) in [
-        ("openaiDailyBudgetUsd", settings.openai.daily_budget_usd),
-        ("openaiMonthlyBudgetUsd", settings.openai.monthly_budget_usd),
-        ("openaiPerJobBudgetUsd", settings.openai.per_job_budget_usd),
-    ] {
-        fields.insert(key.into(), value.to_string());
-    }
     fields.insert(
         "retentionInput".into(),
         ((f64::from(settings.retention) * 1_000_000.).round() / 10_000.).to_string(),
@@ -201,8 +174,6 @@ pub fn settings_from_fields(fields: &EditFields, base: &AppSettings) -> AppSetti
         };
         if *key == "openaiModels" {
             next["openai"]["aiModels"] = value;
-        } else if let Some(key) = openai_budget_key(key) {
-            next["openai"][key] = value;
         } else {
             next[*key] = value;
         }
@@ -273,20 +244,9 @@ fn commit_card(
     })
 }
 
-fn openai_budget_key(key: &str) -> Option<&'static str> {
-    match key {
-        "openaiDailyBudgetUsd" => Some("dailyBudgetUsd"),
-        "openaiMonthlyBudgetUsd" => Some("monthlyBudgetUsd"),
-        "openaiPerJobBudgetUsd" => Some("perJobBudgetUsd"),
-        _ => None,
-    }
-}
-
 fn setting_value(key: &str, raw: &str) -> Option<Value> {
-    let key = openai_budget_key(key).unwrap_or(key);
     match key {
-        "retention" | "replayContextMs" | "dailyBudgetUsd" | "monthlyBudgetUsd"
-        | "perJobBudgetUsd" => {
+        "retention" | "replayContextMs" => {
             let number: f64 = raw.trim().parse().ok()?;
             let valid = number.is_finite()
                 && if key == "retention" {
@@ -303,6 +263,10 @@ fn setting_value(key: &str, raw: &str) -> Option<Value> {
             } else {
                 Value::from(number)
             })
+        }
+        "aiPacingIntervalMs" => {
+            let ms: u32 = raw.trim().parse().ok()?;
+            (u64::from(ms) <= surtitle_ai::MAX_PACING_INTERVAL_MS).then(|| Value::from(ms))
         }
         "aiModels" | "openaiModels" => {
             let models: std::collections::BTreeMap<String, surtitle_core::AiModelPreference> =
@@ -344,7 +308,7 @@ fn commit_settings(
     } else {
         previous.clone()
     };
-    let changed: Vec<(&str, Value)> = SETTINGS_KEYS
+    let changed: Map<String, Value> = SETTINGS_KEYS
         .iter()
         .filter_map(|key| {
             let raw = fields.get(*key)?;
@@ -358,30 +322,19 @@ fn commit_settings(
                 &latest.settings,
             );
             crate::application::models::validate_settings(&projected).ok()?;
-            Some((*key, value))
+            Some(((*key).into(), value))
         })
         .collect();
-    let normal: Map<String, Value> = changed
-        .iter()
-        .filter(|(key, _)| !BUDGET_KEYS.contains(key) && openai_budget_key(key).is_none())
-        .map(|(key, value)| ((*key).into(), value.clone()))
-        .collect();
-    if !normal.is_empty() {
-        let mut applied: Vec<String> = changed
-            .iter()
-            .filter(|(key, _)| normal.contains_key(*key))
-            .map(|(key, _)| (*key).into())
-            .collect();
+    if !changed.is_empty() {
+        let mut applied: Vec<String> = changed.keys().cloned().collect();
         let patch =
-            serde_json::from_value(Value::Object(normal)).map_err(|error| error.to_string())?;
+            serde_json::from_value(Value::Object(changed)).map_err(|error| error.to_string())?;
         let saved = settings_state(commands::models::update_settings_patch(
             state,
             current.revision,
             patch,
         )?);
-        // Domain normalization can change another unchanged field (a location
-        // change clears model prices). Adopt that result only when it was not
-        // edited in this submission. The session also checks for newer input.
+        // Adopt normalized fields only if this submission left them untouched.
         for key in SETTINGS_KEYS {
             if saved.fields.get(*key) != previous.fields.get(*key)
                 && fields.get(*key) == previous.fields.get(*key)
@@ -392,44 +345,6 @@ fn commit_settings(
         }
         return Ok(SaveResult {
             state: saved,
-            applied,
-        });
-    }
-    for provider in ["vertex", "openai"] {
-        let field_key = |key: &str| {
-            if provider == "openai" {
-                format!("openai{}{}", key[..1].to_uppercase(), &key[1..])
-            } else {
-                key.into()
-            }
-        };
-        let applied: Vec<String> = BUDGET_KEYS
-            .iter()
-            .map(|key| field_key(key))
-            .filter(|field| changed.iter().any(|(key, _)| key == field))
-            .collect();
-        if applied.is_empty() {
-            continue;
-        }
-        let mut budgets = Map::from_iter([("provider".into(), Value::from(provider))]);
-        for key in BUDGET_KEYS {
-            let field = field_key(key);
-            let raw = if applied.contains(&field) {
-                fields.get(&field)
-            } else {
-                current.fields.get(&field)
-            }
-            .ok_or_else(|| format!("Missing budget field: {field}"))?;
-            budgets.insert(
-                (*key).into(),
-                setting_value(key, raw).ok_or_else(|| format!("Invalid budget field: {field}"))?,
-            );
-        }
-        let patch = serde_json::from_value(serde_json::json!({"budgets": budgets}))
-            .map_err(|error| error.to_string())?;
-        let saved = commands::models::update_settings_patch(state, current.revision, patch)?;
-        return Ok(SaveResult {
-            state: settings_state(saved),
             applied,
         });
     }

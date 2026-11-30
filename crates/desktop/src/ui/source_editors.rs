@@ -134,16 +134,34 @@ pub(crate) struct SourceOptions {
 }
 pub(super) fn subtitle_fields(cue: &SubtitleSegment) -> EditFields {
     let precise = |ms| format!("{}.{:03}", super::library::timestamp(ms), ms % 1000);
-    [
-        ("start".into(), precise(cue.start_ms)),
-        ("end".into(), precise(cue.end_ms)),
+    let mut fields: EditFields = [
+        (
+            "start".into(),
+            if cue.timing_precision == "source_block" {
+                String::new()
+            } else {
+                precise(cue.start_ms)
+            },
+        ),
+        (
+            "end".into(),
+            if cue.timing_precision == "source_block" {
+                String::new()
+            } else {
+                precise(cue.end_ms)
+            },
+        ),
         ("text".into(), cue.text.clone()),
         (
             "translation".into(),
             cue.translation.clone().unwrap_or_default(),
         ),
     ]
-    .into()
+    .into();
+    if cue.timing_precision == "source_block" {
+        fields.insert("authorTimes".into(), "1".into());
+    }
+    fields
 }
 #[derive(Clone)]
 pub(crate) struct SourceView {
@@ -395,7 +413,10 @@ impl SourceEditors {
             return Box::pin(async { Err("Reopen this editor".into()) });
         };
         let (tx, rx) = oneshot::channel();
-        let sent = entry.send.send(worker::Request::Action(action, tx)).is_ok();
+        let sent = entry
+            .send
+            .send(worker::Request::Action(Box::new(action), tx))
+            .is_ok();
         Box::pin(async move {
             if !sent {
                 return Err("Draft writer stopped".into());

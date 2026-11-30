@@ -41,17 +41,45 @@ pub(crate) fn validate(draft: &EditorDraft) -> Result<()> {
             ]
         }
         "phrase" => &["term", "meaning", "example", "explanation"],
+        "subtitle"
+            if draft
+                .fields
+                .get("authorTimes")
+                .is_some_and(|value| value == "1") =>
+        {
+            &["start", "end", "text", "translation", "authorTimes"]
+        }
         "subtitle" => &["start", "end", "text", "translation"],
         _ => anyhow::bail!("Unknown editor draft kind"),
     };
+    let detached_review = !draft.binding_verified
+        && draft.kind == "subtitle"
+        && draft.source_cues.is_empty()
+        && draft.id.starts_with("review-")
+        && draft.source_key == draft.id;
     ensure!(
-        draft.fields.len() == keys.len()
+        draft.fields.len()
+            == keys.len()
+                + usize::from(
+                    detached_review
+                        && draft
+                            .fields
+                            .get("confirmedNoSpeech")
+                            .is_some_and(|v| v == "true")
+                )
             && keys.iter().all(|key| draft.fields.contains_key(*key))
-            && draft.fields.values().all(|value| value.len() <= 64 * 1024),
+            && draft.fields.iter().all(|(key, value)| value.len()
+                <= if detached_review && key == "text" {
+                    1024 * 1024
+                } else if detached_review {
+                    256 * 1024
+                } else {
+                    64 * 1024
+                }),
         "Invalid editor draft fields"
     );
     ensure!(
-        !draft.source_cues.is_empty() && draft.source_cues.len() <= 64,
+        (!draft.source_cues.is_empty() || detached_review) && draft.source_cues.len() <= 64,
         "Invalid editor draft source"
     );
     let mut ids = std::collections::HashSet::new();
@@ -63,7 +91,7 @@ pub(crate) fn validate(draft: &EditorDraft) -> Result<()> {
         );
     }
     ensure!(
-        draft.kind != "subtitle" || draft.source_cues.len() == 1,
+        draft.kind != "subtitle" || draft.source_cues.len() == 1 || detached_review,
         "A subtitle editor needs one source cue"
     );
     ensure!(
@@ -163,6 +191,89 @@ impl Store {
         Ok(EditorDraftView { draft, stale })
     }
 
+    pub fn study_candidates(&self) -> Result<Vec<EditorDraftView>> {
+        let rows: Vec<EditorDraft> = self.all("SELECT data FROM editor_drafts WHERE kind='phrase' AND source_key LIKE 'capture:%' ORDER BY rowid")?;
+        rows.into_iter()
+            .map(|draft| self.editor_draft_view(draft))
+            .collect()
+    }
+
+    pub fn capture_candidate(
+        &self,
+        cues: &[SubtitleSegment],
+        selection: Option<&str>,
+    ) -> Result<(EditorDraftView, bool)> {
+        let first = cues.first().context("Select subtitles first")?;
+        let ids: Vec<_> = cues.iter().map(|cue| cue.id.clone()).collect();
+        let segments = self.list_segments(&first.media_id)?;
+        let current = crate::confirmed_cue_range(&segments, &first.media_id, &ids)?;
+        ensure!(
+            serde_json::to_value(current.cues)? == serde_json::to_value(cues)?,
+            "The selected subtitles have changed"
+        );
+        let example = cues
+            .iter()
+            .map(|cue| cue.text.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let term = selection
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .unwrap_or(&example);
+        ensure!(
+            example.contains(term),
+            "The selected text is outside these subtitles"
+        );
+        let mut fields: std::collections::BTreeMap<String, String> = [
+            ("term".into(), term.to_owned()),
+            ("meaning".into(), String::new()),
+            ("example".into(), example),
+            ("explanation".into(), String::new()),
+        ]
+        .into();
+        if cues.len() == 1 && first.timing_precision == "source_block" {
+            let [start, end] = first.listen_range();
+            for (name, time) in [
+                ("audioStart", start),
+                ("audioEnd", end.min(start.saturating_add(180_000))),
+            ] {
+                fields.insert(name.into(), format!("{}.{:03}", time / 1000, time % 1000));
+            }
+        }
+        self.save_study_candidate(cues, fields)
+    }
+
+    pub fn save_study_candidate(
+        &self,
+        cues: &[SubtitleSegment],
+        fields: std::collections::BTreeMap<String, String>,
+    ) -> Result<(EditorDraftView, bool)> {
+        use sha2::{Digest, Sha256};
+        let first = cues.first().context("Select subtitles first")?;
+        let term = fields.get("term").context("Missing candidate phrase")?;
+        let source = signature(&self.media(&first.media_id)?)?;
+        let key = format!(
+            "capture:{:x}",
+            Sha256::digest(serde_json::to_vec(&(source, cues, term))?)
+        );
+        if let Some(existing) = self.conn.query_row(
+            "SELECT data FROM editor_drafts WHERE media_id=? AND kind='phrase' AND source_key=?",
+            params![first.media_id, key], |row| row.get::<_, String>(0)
+        ).optional()? {
+            return Ok((self.editor_draft_view(serde_json::from_str(&existing)?)?, false));
+        }
+        let saved = self.save_editor_draft(&SaveEditorDraft {
+            id: id(),
+            media_id: first.media_id.clone(),
+            kind: "phrase".into(),
+            source_key: key,
+            expected_version: 0,
+            fields,
+            source_cues: cues.to_vec(),
+        })?;
+        Ok((saved, true))
+    }
+
     pub fn list_editor_drafts(&self, media_id: &str) -> Result<Vec<EditorDraftView>> {
         let mut query = self
             .conn
@@ -245,8 +356,11 @@ impl Store {
             "Editor draft changed; reload it"
         );
         draft.source_cues = source_cues.to_vec();
-        draft.source_key =
-            serde_json::to_string(&source_cues.iter().map(|cue| &cue.id).collect::<Vec<_>>())?;
+        draft.fields.remove("confirmedNoSpeech");
+        if !draft.source_key.starts_with("capture:") {
+            draft.source_key =
+                serde_json::to_string(&source_cues.iter().map(|cue| &cue.id).collect::<Vec<_>>())?;
+        }
         if draft.kind == "phrase" {
             let ids = source_cues
                 .iter()
@@ -323,6 +437,29 @@ impl Store {
             draft.source_cues[0].id == segment.id && draft.media_id == segment.media_id,
             "Subtitle editor source changed"
         );
+        let source = &draft.source_cues[0];
+        if source.timing_precision == "source_block" {
+            if segment.timing_precision == "cue" {
+                let authored = (
+                    audio_field_timestamp(&draft.fields["start"])?,
+                    audio_field_timestamp(&draft.fields["end"])?,
+                );
+                ensure!(
+                    authored == (segment.start_ms, segment.end_ms)
+                        && source.start_ms <= segment.start_ms
+                        && segment.end_ms <= source.end_ms
+                        && (draft.fields.contains_key("authorTimes")
+                            || authored != (source.start_ms, source.end_ms)),
+                    "Confirm the excerpt's start and end within its original audio"
+                );
+            } else {
+                ensure!(
+                    (source.start_ms, source.end_ms, source.reading)
+                        == (segment.start_ms, segment.end_ms, segment.reading),
+                    "An untimed passage must retain its original source interval"
+                );
+            }
+        }
         self.edit_segment(segment)?;
         self.delete_editor_draft(reference)?;
         tx.commit()?;
@@ -400,6 +537,50 @@ mod tests {
         (directory, db, cue)
     }
 
+    #[test]
+    fn repeated_capture_keeps_edits_and_each_selected_phrase_has_its_own_identity() {
+        let (_directory, mut db, cue) = fixture();
+        let cues = std::slice::from_ref(&cue);
+        let (first, created) = db.capture_candidate(cues, Some("Original")).unwrap();
+        assert!(created);
+        let (second, created) = db.capture_candidate(cues, Some("text")).unwrap();
+        assert!(created);
+        assert_ne!(first.draft.id, second.draft.id);
+        let mut fields = first.draft.fields.clone();
+        fields.insert("meaning".into(), "My explanation".into());
+        db.save_editor_draft(&SaveEditorDraft {
+            id: first.draft.id.clone(),
+            media_id: cue.media_id.clone(),
+            kind: "phrase".into(),
+            source_key: first.draft.source_key,
+            expected_version: first.draft.version,
+            fields,
+            source_cues: cues.to_vec(),
+        })
+        .unwrap();
+        let (again, created) = db.capture_candidate(cues, Some("Original")).unwrap();
+        assert!(!created);
+        assert_eq!(again.draft.fields["meaning"], "My explanation");
+        assert!(
+            db.delete_editor_draft(&EditorDraftVersion {
+                id: first.draft.id,
+                version: first.draft.version
+            })
+            .is_err()
+        );
+        db.delete_editor_draft(&EditorDraftVersion {
+            id: second.draft.id,
+            version: second.draft.version,
+        })
+        .unwrap();
+        assert_eq!(db.study_candidates().unwrap()[0].draft.id, again.draft.id);
+        let mut replaced = cue.clone();
+        replaced.text = "New source".into();
+        db.set_segments(&cue.media_id, &[replaced]).unwrap();
+        assert!(db.capture_candidate(cues, None).is_err());
+        assert!(db.study_candidates().unwrap()[0].stale);
+    }
+
     fn request(cue: &SubtitleSegment) -> SaveEditorDraft {
         SaveEditorDraft {
             id: "editor-1".into(),
@@ -418,6 +599,61 @@ mod tests {
             .map(|(key, value)| (key.into(), value.into()))
             .collect(),
         }
+    }
+
+    #[test]
+    fn untimed_passage_becomes_a_subtitle_only_with_authored_editor_times() {
+        let (_dir, mut db, mut source) = fixture();
+        source.timing_precision = "source_block".into();
+        source.reading = Some(TranscriptReading {
+            submission_start_ms: source.start_ms,
+            submission_end_ms: source.end_ms,
+            ordinal: 1,
+            listen_range_ms: Some([200, 800]),
+        });
+        db.set_segments("media", std::slice::from_ref(&source))
+            .unwrap();
+        let mut edit = request(&source);
+        edit.fields.insert("authorTimes".into(), "1".into());
+        edit.fields.insert("start".into(), String::new());
+        let saved = db.save_editor_draft(&edit).unwrap().draft;
+        let reference = EditorDraftVersion {
+            id: saved.id.clone(),
+            version: saved.version,
+        };
+        let mut timed = source.clone();
+        timed.text = "Edited passage".into();
+        timed.timing_precision = "cue".into();
+        timed.reading.as_mut().unwrap().listen_range_ms = None;
+        timed.start_ms = 220;
+        timed.end_ms = 740;
+        assert!(db.commit_subtitle_editor_draft(&reference, &timed).is_err());
+        assert_eq!(
+            db.segment(&source.id).unwrap().timing_precision,
+            "source_block"
+        );
+        edit.expected_version = saved.version;
+        edit.fields.insert("start".into(), "0.220".into());
+        edit.fields.insert("end".into(), "0.740".into());
+        let saved = db.save_editor_draft(&edit).unwrap().draft;
+        db.commit_subtitle_editor_draft(
+            &EditorDraftVersion {
+                id: saved.id,
+                version: saved.version,
+            },
+            &timed,
+        )
+        .unwrap();
+        let updated = db.segment(&source.id).unwrap();
+        assert_eq!(
+            (
+                updated.start_ms,
+                updated.end_ms,
+                updated.timing_precision.as_str()
+            ),
+            (220, 740, "cue")
+        );
+        assert!(updated.reading.unwrap().listen_range_ms.is_none());
     }
 
     #[test]

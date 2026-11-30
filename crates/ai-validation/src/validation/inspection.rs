@@ -1,5 +1,5 @@
 //! Read prepared jobs and produce bounded validation evidence reports.
-use super::arguments::{Arguments, format_usd};
+use super::arguments::Arguments;
 use super::context::Context;
 use super::files::{absolute, write_json_new};
 use super::preparation::source_metadata;
@@ -14,7 +14,7 @@ pub(super) fn show(root: &Path, mut args: Arguments) -> Result<Value> {
     let context = Context::open(root)?;
     let quote = context.store.quote(&id).map_err(ai_error)?;
     Ok(
-        json!({"manifest":context.manifest(&id)?,"quote":quote,"approveChargeUsd":quote.additional_reservation_microusd.map(format_usd),"budget":context.store.summary().map_err(ai_error)?,"validation":context.store.validation_totals().map_err(ai_error)?,"networkRequests":0}),
+        json!({"manifest":context.manifest(&id)?,"requestScope":quote,"validation":context.store.validation_totals().map_err(ai_error)?,"networkRequests":0}),
     )
 }
 
@@ -59,11 +59,11 @@ pub(super) fn report(context: &Context) -> Result<Value> {
             .filter(|attempt| attempt.job_id == quote.id)
             .collect();
         requests.push(json!({"id":quote.id,"caseId":manifest.case_id,"taskKind":task_kind,"model":manifest.prepared.execution.model_id,"execution":manifest.prepared.execution,
-            "digest":quote.digest,"requestBodySha256":request_body_sha256,"term":term,"proficiency":proficiency,"state":quote.state,"estimatedMaxMicrousd":quote.estimated_max_microusd,
+            "digest":quote.digest,"requestBodySha256":request_body_sha256,"term":term,"proficiency":proficiency,"state":quote.state,"usage":quote.usage,
             "sourceCues":cues,"sourceAudioSha256":hash,"maxAudioSeconds":manifest.max_audio_seconds,"attempts":job_attempts,"output":context.store.response(&quote.id,0).map_err(ai_error)?}));
     }
     Ok(
         json!({"schemaVersion":1,"evidenceKind":"provider-validation","generatedAtMs":chrono::Utc::now().timestamp_millis(),
-        "validation":context.store.validation_totals().map_err(ai_error)?,"campaigns":context.store.validation_campaigns().map_err(ai_error)?,"budget":context.store.summary().map_err(ai_error)?,"requests":requests}),
+        "validation":context.store.validation_totals().map_err(ai_error)?,"campaigns":context.store.validation_campaigns().map_err(ai_error)?,"usage":context.store.summary().map_err(ai_error)?,"requests":requests}),
     )
 }

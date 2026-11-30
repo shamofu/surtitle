@@ -47,19 +47,17 @@ pub async fn approve_quote(
     state: &AppState,
     quote_id: String,
     digest: String,
-    acknowledge_unpriced: bool,
     acknowledge_unqualified: bool,
     retry_policy_version: Option<u32>,
     ai_configuration_generation: Option<u64>,
 ) -> std::result::Result<(), String> {
     let committed_changes = state.changes.clone();
     let changed_jobs = None;
-    let changed_budget = None;
+    let changed_usage = None;
     let result = crate::application::ai::jobs::approve_quote(
         state.clone(),
         quote_id,
         digest,
-        acknowledge_unpriced,
         acknowledge_unqualified,
         retry_policy_version,
         ai_configuration_generation,
@@ -71,8 +69,8 @@ pub async fn approve_quote(
             changed_jobs,
         );
         committed_changes.publish(
-            crate::application::changes::ChangeDomain::Budget,
-            changed_budget,
+            crate::application::changes::ChangeDomain::Usage,
+            changed_usage,
         );
     }
     result
@@ -92,7 +90,7 @@ pub fn apply_saved_ai_result(
 ) -> std::result::Result<(), String> {
     let committed_changes = state.changes.clone();
     let changed_jobs = Some(job_id.clone());
-    let changed_budget = None;
+    let changed_usage = None;
     let changed_subtitles = None;
     let changed_media = None;
     let changed_review = Some(job_id.clone());
@@ -105,8 +103,8 @@ pub fn apply_saved_ai_result(
             changed_jobs,
         );
         committed_changes.publish(
-            crate::application::changes::ChangeDomain::Budget,
-            changed_budget,
+            crate::application::changes::ChangeDomain::Usage,
+            changed_usage,
         );
         committed_changes.publish(
             crate::application::changes::ChangeDomain::Subtitles,
@@ -139,19 +137,17 @@ pub async fn reapprove_quote(
     state: &AppState,
     quote_id: String,
     digest: String,
-    acknowledge_unpriced: bool,
     acknowledge_unqualified: bool,
     retry_policy_version: Option<u32>,
     ai_configuration_generation: Option<u64>,
 ) -> std::result::Result<(), String> {
     let committed_changes = state.changes.clone();
     let changed_jobs = None;
-    let changed_budget = None;
+    let changed_usage = None;
     let result = crate::application::ai::jobs::reapprove_quote(
         state.clone(),
         quote_id,
         digest,
-        acknowledge_unpriced,
         acknowledge_unqualified,
         retry_policy_version,
         ai_configuration_generation,
@@ -163,8 +159,8 @@ pub async fn reapprove_quote(
             changed_jobs,
         );
         committed_changes.publish(
-            crate::application::changes::ChangeDomain::Budget,
-            changed_budget,
+            crate::application::changes::ChangeDomain::Usage,
+            changed_usage,
         );
     }
     result
@@ -177,7 +173,7 @@ pub fn review_ai_job(state: &AppState, job_id: String) -> std::result::Result<Ai
 pub fn retry_ai_application(state: &AppState, job_id: String) -> std::result::Result<(), String> {
     let committed_changes = state.changes.clone();
     let changed_jobs = Some(job_id.clone());
-    let changed_budget = None;
+    let changed_usage = None;
     let changed_subtitles = None;
     let changed_media = None;
     let changed_review = Some(job_id.clone());
@@ -189,8 +185,8 @@ pub fn retry_ai_application(state: &AppState, job_id: String) -> std::result::Re
             changed_jobs,
         );
         committed_changes.publish(
-            crate::application::changes::ChangeDomain::Budget,
-            changed_budget,
+            crate::application::changes::ChangeDomain::Usage,
+            changed_usage,
         );
         committed_changes.publish(
             crate::application::changes::ChangeDomain::Subtitles,
@@ -222,7 +218,7 @@ pub fn list_transcript_issues(
 pub fn pause_ai_job(state: &AppState, job_id: String) -> std::result::Result<(), String> {
     let committed_changes = state.changes.clone();
     let changed_jobs = Some(job_id.clone());
-    let changed_budget = None;
+    let changed_usage = None;
     let result = crate::application::ai::jobs::pause_ai_job(state.clone(), job_id);
     if result.is_ok() {
         committed_changes.publish(
@@ -230,8 +226,8 @@ pub fn pause_ai_job(state: &AppState, job_id: String) -> std::result::Result<(),
             changed_jobs,
         );
         committed_changes.publish(
-            crate::application::changes::ChangeDomain::Budget,
-            changed_budget,
+            crate::application::changes::ChangeDomain::Usage,
+            changed_usage,
         );
     }
     result
@@ -240,7 +236,7 @@ pub fn pause_ai_job(state: &AppState, job_id: String) -> std::result::Result<(),
 pub fn cancel_ai_job(state: &AppState, job_id: String) -> std::result::Result<(), String> {
     let committed_changes = state.changes.clone();
     let changed_jobs = Some(job_id.clone());
-    let changed_budget = None;
+    let changed_usage = None;
     let result = crate::application::ai::jobs::cancel_ai_job(state.clone(), job_id);
     if result.is_ok() {
         committed_changes.publish(
@@ -248,9 +244,46 @@ pub fn cancel_ai_job(state: &AppState, job_id: String) -> std::result::Result<()
             changed_jobs,
         );
         committed_changes.publish(
-            crate::application::changes::ChangeDomain::Budget,
-            changed_budget,
+            crate::application::changes::ChangeDomain::Usage,
+            changed_usage,
         );
+    }
+    result
+}
+
+pub fn delete_ai_job(state: &AppState, job_id: String) -> std::result::Result<(), String> {
+    retire_result(state, job_id, false)
+}
+
+pub fn discard_ai_quote(state: &AppState, job_id: String) -> std::result::Result<(), String> {
+    retire_result(state, job_id, true)
+}
+
+fn retire_result(
+    state: &AppState,
+    job_id: String,
+    unapproved_only: bool,
+) -> std::result::Result<(), String> {
+    let committed_changes = state.changes.clone();
+    let changed_jobs = Some(job_id.clone());
+    let changed_review = Some(job_id.clone());
+    let result = if unapproved_only {
+        crate::application::transcript::deletion::discard_quote(state, &job_id)
+            .map_err(crate::application::err)
+    } else {
+        crate::application::ai::jobs::delete_ai_job(state.clone(), job_id)
+    };
+    if result.is_ok() {
+        committed_changes.publish(
+            crate::application::changes::ChangeDomain::Jobs,
+            changed_jobs,
+        );
+        committed_changes.publish(crate::application::changes::ChangeDomain::Usage, None);
+        committed_changes.publish(
+            crate::application::changes::ChangeDomain::Review,
+            changed_review,
+        );
+        committed_changes.publish(crate::application::changes::ChangeDomain::Drafts, None);
     }
     result
 }
@@ -261,7 +294,7 @@ pub fn resolve_unknown_attempt(
 ) -> std::result::Result<(), String> {
     let committed_changes = state.changes.clone();
     let changed_jobs = None;
-    let changed_budget = None;
+    let changed_usage = None;
     let result = crate::application::ai::jobs::resolve_unknown_attempt(state.clone(), attempt_id);
     if result.is_ok() {
         committed_changes.publish(
@@ -269,8 +302,8 @@ pub fn resolve_unknown_attempt(
             changed_jobs,
         );
         committed_changes.publish(
-            crate::application::changes::ChangeDomain::Budget,
-            changed_budget,
+            crate::application::changes::ChangeDomain::Usage,
+            changed_usage,
         );
     }
     result
@@ -285,9 +318,17 @@ pub fn resolve_all_unknown_attempts(
         crate::application::ai::jobs::resolve_all_unknown_attempts(state.clone(), provider);
     if result.is_ok() {
         committed_changes.publish(crate::application::changes::ChangeDomain::Jobs, None);
-        committed_changes.publish(crate::application::changes::ChangeDomain::Budget, None);
+        committed_changes.publish(crate::application::changes::ChangeDomain::Usage, None);
     }
     result
+}
+
+pub fn list_job_vocabulary_candidates(
+    state: &AppState,
+    media_id: String,
+    job_id: &str,
+) -> std::result::Result<Vec<VocabularyCandidate>, String> {
+    crate::application::ai::results::vocabulary_candidates(state.clone(), media_id, Some(job_id))
 }
 
 pub fn list_vocabulary_candidates(

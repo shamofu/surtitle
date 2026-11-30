@@ -229,15 +229,20 @@ pub(crate) fn column() -> gpui_kit::Div {
 pub(crate) fn row() -> gpui_kit::Div {
     div().flex().items_center().gap_3()
 }
-pub(crate) fn title(text: impl Into<gpui_kit::SharedString>) -> gpui_kit::Div {
+pub(crate) fn title(id: &'static str, text: impl Into<SharedString>) -> gpui_kit::Stateful<Div> {
+    let text = text.into();
     div()
+        .id(id)
+        .role(gpui_kit::accesskit::Role::Heading)
+        .aria_level(1)
+        .aria_label(text.clone())
         .text_size(px(TEXT_DISPLAY))
         .font_weight(FontWeight::SEMIBOLD)
         .line_height(relative(1.35))
-        .child(text.into())
+        .child(text)
 }
 
-pub(crate) fn section_title(text: impl Into<gpui_kit::SharedString>) -> gpui_kit::Div {
+pub(crate) fn section_title(text: impl Into<SharedString>) -> Div {
     div()
         .text_size(px(TEXT_SUBHEADING))
         .font_weight(FontWeight::SEMIBOLD)
@@ -245,7 +250,7 @@ pub(crate) fn section_title(text: impl Into<gpui_kit::SharedString>) -> gpui_kit
         .child(text.into())
 }
 
-pub(crate) fn dialog_title(text: impl Into<gpui_kit::SharedString>) -> gpui_kit::Div {
+pub(crate) fn dialog_title(text: impl Into<SharedString>) -> Div {
     div()
         .text_size(px(TEXT_HEADING))
         .font_weight(FontWeight::SEMIBOLD)

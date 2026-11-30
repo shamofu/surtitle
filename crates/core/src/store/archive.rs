@@ -7,7 +7,9 @@ impl Store {
             schema_version: 3,
             exported_at: now(),
             media: self.list_media()?,
-            segments: self.all("SELECT data FROM segments ORDER BY media_id,start_ms")?,
+            segments: self.all(&format!(
+                "SELECT data FROM segments ORDER BY media_id,{SUBTITLE_READING_ORDER}"
+            ))?,
             cards: self.list_cards()?,
             reviews: self.list_reviews()?,
             subtitle_versions: self.all("SELECT data FROM subtitle_versions ORDER BY rowid")?,

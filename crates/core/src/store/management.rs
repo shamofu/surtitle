@@ -222,6 +222,7 @@ mod tests {
             subtitle_stream_index: Some(5),
         };
         let segment = SubtitleSegment {
+            reading: None,
             timing_precision: "cue".into(),
             id: "cue".into(),
             media_id: media.id.clone(),

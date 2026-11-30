@@ -23,9 +23,15 @@ pub(crate) enum DraftOutcome {
     Rebound,
 }
 pub(super) enum Request {
-    Change { version: u64, fields: EditFields },
+    Change {
+        version: u64,
+        fields: EditFields,
+    },
     Flush(oneshot::Sender<Result<(), String>>),
-    Action(DraftAction, oneshot::Sender<Result<DraftOutcome, String>>),
+    Action(
+        Box<DraftAction>,
+        oneshot::Sender<Result<DraftOutcome, String>>,
+    ),
 }
 /// Counts queued and executing requests through their actual completion.
 pub(super) struct Sender {
@@ -287,7 +293,7 @@ pub(super) async fn run(
             }
             Request::Action(action, reply) => {
                 deadline = None;
-                let result = writer.action(action).await;
+                let result = writer.action(*action).await;
                 let _ = updates.send(writer.update(false, false, result.as_ref().err().cloned()));
                 let _ = reply.send(result);
             }
@@ -305,7 +311,8 @@ mod tests {
             tokio::runtime::Handle::current(),
         )
         .unwrap();
-        let mut store = surtitle_core::Store::open(dir.path().join("learning.sqlite")).unwrap();
+        let mut store =
+            surtitle_core::Store::open(dir.path().join("data-v1/learning.sqlite")).unwrap();
         let media=serde_json::from_value(serde_json::json!({"id":"media","title":"Test","path":dir.path().join("source.mp4"),"kind":"video","durationMs":10000,
             "learningLanguage":"en","explanationLanguage":"ja","createdAt":surtitle_core::now(),"lastPositionMs":0,"segmentCount":1,"cardCount":0,"status":"ready","error":null})).unwrap();
         let cue:SubtitleSegment=serde_json::from_value(serde_json::json!({"id":"cue","mediaId":"media","startMs":100,"endMs":1000,"text":"Original","translation":null,"status":"confirmed"})).unwrap();
@@ -353,7 +360,7 @@ mod tests {
         received.recv().await.unwrap();
         let (tx, rx) = oneshot::channel();
         send.send(Request::Action(
-            DraftAction::Subtitle(committed.clone()),
+            Box::new(DraftAction::Subtitle(committed.clone())),
             tx,
         ))
         .unwrap();
@@ -373,8 +380,11 @@ mod tests {
         let reopened = received.recv().await.unwrap();
         assert_eq!(reopened.fields["text"], "Saved subtitle");
         let (tx, rx) = oneshot::channel();
-        send.send(Request::Action(DraftAction::Subtitle(committed), tx))
-            .unwrap();
+        send.send(Request::Action(
+            Box::new(DraftAction::Subtitle(committed)),
+            tx,
+        ))
+        .unwrap();
         assert!(matches!(rx.await.unwrap().unwrap(), DraftOutcome::Saved(_)));
         assert!(
             commands::editor_drafts::list_editor_drafts(&state, "media".into())
@@ -449,14 +459,15 @@ mod tests {
         })
         .unwrap();
         flush(&send).await.unwrap();
-        let mut store = surtitle_core::Store::open(dir.path().join("learning.sqlite")).unwrap();
+        let mut store =
+            surtitle_core::Store::open(dir.path().join("data-v1/learning.sqlite")).unwrap();
         let mut external = source.clone();
         external.text = "External replacement".into();
         store.set_segments("media", &[external]).unwrap();
         let (tx, rx) = oneshot::channel();
         let mut edited = source;
         edited.text = "Local edit".into();
-        send.send(Request::Action(DraftAction::Subtitle(edited), tx))
+        send.send(Request::Action(Box::new(DraftAction::Subtitle(edited)), tx))
             .unwrap();
         assert!(rx.await.unwrap().is_err());
         let drafts = commands::editor_drafts::list_editor_drafts(&state, "media".into()).unwrap();
@@ -537,7 +548,8 @@ mod tests {
             },
         )
         .unwrap();
-        let mut store = surtitle_core::Store::open(dir.path().join("learning.sqlite")).unwrap();
+        let mut store =
+            surtitle_core::Store::open(dir.path().join("data-v1/learning.sqlite")).unwrap();
         let mut replacement = options.source_cues[0].clone();
         replacement.text = "Current subtitle".into();
         store.set_segments("media", &[replacement.clone()]).unwrap();

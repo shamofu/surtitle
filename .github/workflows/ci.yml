@@ -183,7 +183,7 @@ jobs:
       - name: Required FFmpeg integration tests
         run: |
           test -x "$SURTITLE_TEST_FFMPEG" && test -x "$(dirname "$SURTITLE_TEST_FFMPEG")/ffprobe"
-          cargo nextest run -p surtitle --lib --features e2e-test --locked --profile required --run-ignored only --ignore-default-filter --no-tests fail -E 'test(=application::media_tools::card_audio::tests::installed_ffmpeg_preserves_native_rate_wav_tail_without_padding) | test(=application::media_tools::card_audio::tests::installed_ffmpeg_preserves_source_clock_and_cleans_failed_outputs)'
+          cargo nextest run -p surtitle --lib --features e2e-test --locked --profile required --run-ignored only --ignore-default-filter --no-tests fail -E 'test(=application::media_tools::card_audio::tests::installed_ffmpeg_preserves_native_rate_wav_tail_without_padding) | test(=application::media_tools::card_audio::tests::installed_ffmpeg_preserves_source_clock_and_cleans_failed_outputs) | test(=ui::tests::notebook_flow::watch_capture_promote_review_and_return)'
           cargo nextest run -p surtitle-tools --lib --locked --profile required --run-ignored only --ignore-default-filter --no-tests fail -E 'test(=command::tests::multitrack_extraction_preserves_selected_stream)'
           cargo nextest run -p surtitle-ai --lib --no-default-features --locked --profile required --run-ignored only --ignore-default-filter --no-tests fail -E 'test(=prepare::encoding::file_tests::openai_file_real_encoding_splits_only_oversized_files_and_preserves_pcm)'
       - uses: actions/upload-artifact@v7.0.1
@@ -195,7 +195,7 @@ jobs:
   windows:
     needs: [native-build]
     runs-on: windows-2025
-    timeout-minutes: 90
+    timeout-minutes: 120
     defaults:
       run:
         shell: pwsh -NoProfile -Command "$ErrorActionPreference = 'Stop'; $PSNativeCommandUseErrorActionPreference = $true; & '{0}'"
@@ -290,9 +290,12 @@ jobs:
           "SURTITLE_TEST_FFMPEG=$ffmpeg" | Out-File -LiteralPath $env:GITHUB_ENV -Append -Encoding utf8
       - name: Required FFmpeg, libmpv and Silero integration tests
         run: |
-          cargo nextest run -p surtitle --lib --features e2e-test --locked --profile required --run-ignored only --ignore-default-filter --no-tests fail -E 'test(=application::media_tools::card_audio::tests::installed_ffmpeg_preserves_native_rate_wav_tail_without_padding) | test(=application::media_tools::card_audio::tests::installed_ffmpeg_preserves_source_clock_and_cleans_failed_outputs) | test(=player::subtitle_tests::real_mpv_load_restores_position_and_maps_audio_stream) | test(=player::native::composition_tests::owned_composition_swapchain_survives_stop_reconfigure_and_player_destruction) | test(=player::native::composition_tests::composition_snapshot_follows_reconfiguration_without_prepaint_core_calls) | test(=application::transfer::restore_tests::real_mpv_restore_reconciles_resume_audio_subtitles_and_stale_ticks) | test(/^ui::tests::study_wheel::applied::/)'
+          cargo nextest run -p surtitle --lib --features e2e-test --locked --profile required --run-ignored only --ignore-default-filter --no-tests fail -E 'test(=application::media_tools::card_audio::tests::installed_ffmpeg_preserves_native_rate_wav_tail_without_padding) | test(=application::media_tools::card_audio::tests::installed_ffmpeg_preserves_source_clock_and_cleans_failed_outputs) | test(=ui::tests::notebook_flow::watch_capture_promote_review_and_return) | test(=player::subtitle_tests::real_mpv_load_restores_position_and_maps_audio_stream) | test(=player::native::composition_tests::owned_composition_swapchain_survives_stop_reconfigure_and_player_destruction) | test(=player::native::composition_tests::composition_snapshot_follows_reconfiguration_without_prepaint_core_calls) | test(=application::transfer::restore_tests::real_mpv_restore_reconciles_resume_audio_subtitles_and_stale_ticks) | test(/^ui::tests::study_wheel::applied::/)'
           cargo nextest run -p surtitle-tools --lib --locked --profile required --run-ignored only --ignore-default-filter --no-tests fail -E 'test(=command::tests::multitrack_extraction_preserves_selected_stream)'
           cargo nextest run -p surtitle-ai --lib --no-default-features --locked --profile required --run-ignored only --ignore-default-filter --no-tests fail -E 'test(=prepare::encoding::file_tests::openai_file_real_encoding_splits_only_oversized_files_and_preserves_pcm) | test(=prepare::tests::real_silero_and_ffmpeg_preserve_selection_time) | test(=prepare::tests::real_preparation_failures_remove_receipts_and_temporary_files)'
+      - name: Drive the desktop from the Windows file picker through study and review
+        timeout-minutes: 30
+        run: pwsh -NoProfile -STA -File native/windows/ui-e2e.ps1
       - uses: actions/upload-artifact@v7.0.1
         if: always()
         with:

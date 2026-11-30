@@ -71,13 +71,10 @@ impl TranscriptApplyPolicy {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct RequestEstimate {
+pub struct RequestScope {
     pub ordinal: u32,
     pub model: String,
-    pub input_tokens_reserved: u64,
-    pub output_tokens_reserved: u64,
     pub max_output_tokens: u32,
-    pub estimated_max_microusd: Option<u64>,
     pub audio_duration_ms: u64,
 }
 
@@ -416,12 +413,12 @@ impl PreparedJob {
         Ok(())
     }
 
-    pub fn estimates(&self) -> Result<Vec<RequestEstimate>> {
+    pub fn request_scopes(&self) -> Result<Vec<RequestScope>> {
         self.validate()?;
         self.requests
             .iter()
             .enumerate()
-            .map(|(n, r)| r.estimate_with(n as u32, &self.execution, &self.frozen_requests[n]))
+            .map(|(n, r)| r.request_scope_with(n as u32, &self.execution))
             .collect()
     }
 }

@@ -127,6 +127,7 @@ fn cue_anchor(cue: &ReviewCue) -> ReviewText {
         end_ms: cue.end_ms,
         text: cue.text.clone(),
         timing_precision: cue.timing_precision.clone(),
+        reading: cue.reading,
         word_anchors: cue.word_anchors.clone(),
     }
 }
@@ -160,6 +161,7 @@ fn find_anchors(draft: &TranscriptDraft, anchors: &[ReviewText]) -> Result<()> {
             cue.start_ms == anchor.start_ms
                 && cue.end_ms == anchor.end_ms
                 && cue.text == anchor.text
+                && cue.reading == anchor.reading
         })
     });
     if matches.next().is_none() || matches.next().is_some() {
@@ -201,7 +203,7 @@ fn build_from_identity(
             find_anchors(draft, anchors)?;
             (
                 ReviewRange {
-                    start_ms: anchors[0].start_ms,
+                    start_ms: anchors.iter().map(|cue| cue.start_ms).min().unwrap(),
                     end_ms: anchors.iter().map(|cue| cue.end_ms).max().unwrap(),
                 },
                 if anchors

@@ -26,7 +26,7 @@
 
 ## Architecture and runtime guardrails
 
-- Maintain crate boundaries ([docs/architecture.md](docs/architecture.md)): `surtitle` (`crates/desktop`, GPUI views, controllers, and native host), `surtitle-core` (SQLite learning data, subtitle parsing, FSRS scheduling, and portable archives), `surtitle-tools` (executable discovery, bounded processes, and managed updates), `surtitle-ai` (request/approval lifecycle, Vertex and OpenAI adapters, DPAPI credentials, charge accounting, and local audio preparation), and `surtitle-ai-validation` (development-only validation CLI, excluded from distribution).
+- Maintain crate boundaries ([docs/architecture.md](docs/architecture.md)): `surtitle` (`crates/desktop`, GPUI views, controllers, and native host), `surtitle-core` (SQLite learning data, subtitle parsing, FSRS scheduling, and portable archives), `surtitle-tools` (executable discovery, bounded processes, and managed updates), `surtitle-ai` (request/approval lifecycle, Vertex and OpenAI adapters, DPAPI credentials, provider usage accounting, and local audio preparation), and `surtitle-ai-validation` (development-only validation CLI, excluded from distribution).
 - Keep the production desktop dependency graph (`surtitle` built with `--no-default-features`) free of Electron, Tauri, WebView, and browser runtimes, and free of development or test features (`development-validation`, `e2e-fixtures`, `e2e-test`, `test-support`), as enforced by CI and `native/windows/package.ps1`.
 - Keep GPUI entities and native window lifetimes on the GUI thread, and run blocking or asynchronous work on the explicit Tokio runtime. UI-facing methods receive typed state and credential status only, never saved API keys, service-account JSON, or access tokens.
 - Preserve the Windows video composition architecture: `mpv-2.dll` windowless `gpu-next` D3D11 composition swapchain transferred via the private owned-COM bridge (`native/build/patches/mpv-owned-composition-swapchain.patch`) and published with UI pixels in one DirectComposition transaction. Never use mpv's borrowed `display-swapchain` property, and never copy video frames through CPU buffers into GPUI. Review and preserve the scoped GPUI patches in `patches/gpui-pre` and `patches/gpui-pre-windows` when updating GPUI.
@@ -35,21 +35,22 @@
 ## Data, persistence, and subtitle timing guardrails
 
 - Respect store authority boundaries ([docs/architecture.md](docs/architecture.md), [docs/data-transfer.md](docs/data-transfer.md)):
-  - `learning.sqlite`: cards, subtitles, review history, and portable phrase/subtitle drafts.
-  - `workspace.sqlite`: device-local, revisioned raw input for settings, existing-card edits, and import.
-  - `preferences.json`: committed non-budget preferences and the active credential identifier.
-  - `charges.sqlite`: AI budget limits, reservations, and settled usage.
-- Exclude credentials, cost ledgers, paid jobs, execution approvals, external-tool selections, and device-local operational state from portable learning backups (JSON/ZIP).
-- Keep text validity and word timing independent ([docs/ai.md](docs/ai.md)): untimed transcript text remains a `source_block` (**Audio range**) bounded only by its submitted audio interval. Never invent, interpolate, or clamp word or cue timestamps, and omit `source_block` rows from synchronized captions and SRT/VTT exports unless confirmed or authored timing exists.
+  - `data-v1/learning.sqlite`: cards, subtitles, review history, and portable phrase/subtitle drafts.
+  - `data-v1/workspace.sqlite`: device-local, revisioned raw input for settings, existing-card edits, and import.
+  - `preferences.json`: committed preferences and the active credential identifier.
+  - `data-v1/ai-usage.sqlite`: prepared requests, immutable approvals, attempts, and provider-reported usage.
+- Exclude credentials, usage histories, paid jobs, execution approvals, external-tool selections, and device-local operational state from portable learning backups (JSON/ZIP).
+- Keep text validity and word timing independent ([docs/ai.md](docs/ai.md)): untimed transcript text remains a `source_block` (**Audio range**) carrying its submitted audio interval and explicit reading order. Keep any neighboring-anchor replay hint separate from subtitle timing. Never invent, interpolate, or clamp word or cue timestamps, and omit `source_block` rows from synchronized captions and SRT/VTT exports unless confirmed or authored timing exists.
 - Protect user edits and newer raw input revisions from being overwritten by delayed AI responses, stale reads, or callbacks across restore and source-generation boundaries.
 
 ## AI, credentials, and financial guardrails
 
 - Protect Vertex service-account keys and OpenAI API keys with per-user Windows DPAPI ([docs/ai.md](docs/ai.md), [docs/vertex-verification.md](docs/vertex-verification.md)). Never allow a plaintext fallback, and never pass credentials in command arguments, logs, or evidence files.
 - Keep local audio preparation (FFmpeg mono 16 kHz PCM extraction, pinned Silero VAD via bundled CPU ONNX Runtime, and bounded FLAC encoding) strictly offline with zero provider requests. Spawn external tools with literal arguments, no shell interpretation, verified executable hashes, and bounded output ([docs/tools.md](docs/tools.md)).
-- Require an explicit user-reviewed quote and immutable approval before any paid provider request. Reserve budget in `charges.sqlite` before dispatch, serialize outbound requests through the single shared HTTP lane across Vertex and OpenAI, and keep per-service budgets independent (`0` means unlimited).
-- Never introduce automatic model switching/fallback, unapproved paid retries, or automatic release/refund of genuinely unknown outcomes; only definitive pre-generation rejections and `429` rate-limit responses release pre-dispatch holds, and approved jobs use only the bounded transient `429` retry policy documented in [docs/ai.md](docs/ai.md).
-- When modifying AI claim, dispatch, retry, pacing, hold, or provider-isolation logic, keep the boundary replay tests (`crates/ai/src/vertex/fault_tests/model_boundary_replay.rs`) and ledger/provider isolation tests consistent.
+- Require explicit review of the media, source range, provider, model and maximum send count, followed by an immutable approval before paid dispatch. Serialize sends through the shared HTTP lane and record each service’s started sends and reported usage.
+- Preserve the selected model and provider. Never automatically resend an unknown outcome. Only use the explicitly approved bounded transient 429 retry policy in [docs/ai.md](docs/ai.md).
+- Keep user-authored drafts and excerpts accessible from their media when deleting an AI result. Preserve service attribution, reported usage and unknown outcomes independently of response payloads. Retired jobs must never publish or resume.
+- When modifying AI claim, dispatch, retry, pacing, accounting, or provider-isolation logic, keep the boundary replay tests (`crates/ai/src/vertex/fault_tests/model_boundary_replay.rs`) and ledger/provider isolation tests consistent.
 
 ## Authoritative inputs and workspace layout
 
@@ -74,7 +75,7 @@
 | --- | --- |
 | Overview, development commands, and release flow | [README.md](README.md) |
 | Crate architecture, stores, GPUI rendering, and behavioral contracts | [docs/architecture.md](docs/architecture.md) |
-| AI services, quotes/approvals, audio preparation, retries, and recovery | [docs/ai.md](docs/ai.md) |
+| AI services, request scopes and approvals, audio preparation, retries, and recovery | [docs/ai.md](docs/ai.md) |
 | Live Vertex CLI setup and bounded evaluation | [docs/vertex-verification.md](docs/vertex-verification.md) |
 | Learning backups (JSON/ZIP), exports, and restore semantics | [docs/data-transfer.md](docs/data-transfer.md) |
 | External and managed CLI tool discovery, execution, and updates | [docs/tools.md](docs/tools.md) |

@@ -110,10 +110,10 @@ impl AiStore {
             )?;
             existing.push(row);
         }
-        let usage = r#"{"offlineFixture":true,"paidRequests":0,"fixtureKind":"transcript-review"}"#;
+        let usage = r#"{"offlineFixture":true,"startedSends":0,"fixtureKind":"transcript-review"}"#;
         if attempts > 0 {
             let free_attempts: i64 = tx.query_row(
-                "SELECT COUNT(*) FROM ai_attempts WHERE job_id=? AND state='settled' AND reserve_microusd=0 AND charged_microusd=0 AND usage_json=?",
+                "SELECT COUNT(*) FROM ai_attempts WHERE job_id=? AND state='settled' AND usage_json=?",
                 params![quote.id, usage],
                 |r| r.get(0),
             )?;
@@ -147,7 +147,7 @@ impl AiStore {
         }
         let at = self.now_ms();
         for (ordinal, output) in outputs.iter().enumerate().take(received) {
-            tx.execute("INSERT INTO ai_attempts(id,job_id,ordinal,state,reserve_microusd,charged_microusd,created_at_ms,settled_at_ms,usage_json) VALUES (?, ?, ?, 'settled', 0, 0, ?, ?, ?)", params![uuid::Uuid::new_v4().to_string(), quote.id, ordinal as i64, at, at, usage])?;
+            tx.execute("INSERT INTO ai_attempts(id,job_id,ordinal,state,created_at_ms,settled_at_ms,usage_json) VALUES (?, ?, ?, 'settled', ?, ?, ?)", params![uuid::Uuid::new_v4().to_string(), quote.id, ordinal as i64, at, at, usage])?;
             tx.execute(
                 "UPDATE ai_requests SET state='completed',response_json=? WHERE job_id=? AND ordinal=?",
                 params![serde_json::to_string(output)?, quote.id, ordinal as i64],
@@ -233,7 +233,7 @@ impl AiStore {
             ],
         };
         let at = self.now_ms();
-        tx.execute("INSERT INTO ai_attempts(id,job_id,ordinal,state,reserve_microusd,charged_microusd,created_at_ms,settled_at_ms,usage_json) VALUES (?, ?, 0, 'settled', 0, 0, ?, ?, ?)", params![uuid::Uuid::new_v4().to_string(), quote.id, at, at, r#"{"offlineFixture":true,"paidRequests":0}"#])?;
+        tx.execute("INSERT INTO ai_attempts(id,job_id,ordinal,state,created_at_ms,settled_at_ms,usage_json) VALUES (?, ?, 0, 'settled', ?, ?, ?)", params![uuid::Uuid::new_v4().to_string(), quote.id, at, at, r#"{"offlineFixture":true,"startedSends":0}"#])?;
         tx.execute(
             "UPDATE ai_requests SET state='completed',response_json=? WHERE job_id=? AND ordinal=0",
             params![serde_json::to_string(&output)?, quote.id],
@@ -247,7 +247,7 @@ impl AiStore {
             at,
             "offline_recovery_fixture",
             Some(&quote.id),
-            "No network request, credential, or budget approval",
+            "No network request or credential",
         )?;
         tx.commit()?;
         self.quote(&quote.id)
@@ -329,7 +329,7 @@ mod tests {
     #[test]
     fn transcript_presets_retain_raw_disagreement_and_pending_output_without_approval() {
         let directory = tempfile::tempdir().unwrap();
-        let store = AiStore::open(directory.path().join("charges.sqlite")).unwrap();
+        let store = AiStore::open(directory.path().join("ai-usage.sqlite")).unwrap();
         for pending in [false, true] {
             let plan = transcript_plan(directory.path(), pending);
             let quote = store
@@ -369,14 +369,12 @@ mod tests {
         ).unwrap();
         assert_eq!(attempts, 3);
         assert_eq!(approved, 0);
-        assert_eq!(store.summary().unwrap().limits, BudgetLimits::default());
-        assert_eq!(store.summary().unwrap().monthly_charged_or_held_microusd, 0);
     }
 
     #[test]
     fn transcript_preset_rejects_arbitrary_audio_or_task_before_creating_jobs() {
         let directory = tempfile::tempdir().unwrap();
-        let store = AiStore::open(directory.path().join("charges.sqlite")).unwrap();
+        let store = AiStore::open(directory.path().join("ai-usage.sqlite")).unwrap();
         let mut changed = transcript_plan(directory.path(), false);
         if let RequestTask::TranscribePreview { language, .. } = &mut changed.requests[0] {
             *language = "ja".into();
@@ -403,9 +401,9 @@ mod tests {
     }
 
     #[test]
-    fn preset_is_idempotent_offline_and_does_not_change_budget() {
+    fn preset_is_idempotent_offline() {
         let dir = tempfile::tempdir().unwrap();
-        let store = AiStore::open(dir.path().join("charges.sqlite")).unwrap();
+        let store = AiStore::open(dir.path().join("ai-usage.sqlite")).unwrap();
         let q = store.seed_translation_recovery_fixture(plan()).unwrap();
         assert_eq!(
             store.seed_translation_recovery_fixture(plan()).unwrap().id,
@@ -413,16 +411,14 @@ mod tests {
         );
         assert_eq!(q.state, "completed");
         assert!(store.response(&q.id, 0).unwrap().is_some());
-        let summary = store.summary().unwrap();
-        assert_eq!(summary.limits, BudgetLimits::default());
-        assert_eq!(summary.monthly_charged_or_held_microusd, 0);
+        assert_eq!(store.summary().unwrap().totals.started_sends, 0);
         assert!(store.reserve_next(&q.id).is_err());
     }
 
     #[test]
     fn arbitrary_fixture_input_is_rejected_before_preparation() {
         let dir = tempfile::tempdir().unwrap();
-        let store = AiStore::open(dir.path().join("charges.sqlite")).unwrap();
+        let store = AiStore::open(dir.path().join("ai-usage.sqlite")).unwrap();
         let mut changed = plan();
         if let RequestTask::Translation { cues, .. } = &mut changed.requests[0] {
             cues[0].text = "Arbitrary data".into();

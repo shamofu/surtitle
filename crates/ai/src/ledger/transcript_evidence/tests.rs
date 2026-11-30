@@ -19,7 +19,6 @@ fn response() -> Value {
 }
 fn setup() -> (tempfile::TempDir, AiStore, ReservedRequest) {
     let (directory, store) = super::super::tests::store();
-    super::super::tests::enable(&store);
     let source = super::super::tests::plan();
     let plan = PreparedJob::fixture(
         source.title,
@@ -60,7 +59,7 @@ fn allowlist_drops_thoughts_secrets_and_oversized_fields_without_prefixes() {
 }
 
 #[test]
-fn historical_timing_failure_recovers_text_without_charging_or_resending() {
+fn historical_timing_failure_recovers_text_without_resending() {
     let (_directory, store, request) = setup();
     let mut raw = response();
     raw["candidates"][0]["content"]["parts"][0]["audioTranscription"]["words"][0]["endOffset"] =
@@ -69,7 +68,6 @@ fn historical_timing_failure_recovers_text_without_charging_or_resending() {
     store
         .settle(
             &request.attempt_id,
-            20,
             &json!({}),
             None,
             Some("output_requires_review"),
@@ -143,7 +141,6 @@ fn local_candidate_requires_selection_and_completed_settlement_and_detects_tampe
     store
         .settle(
             &request.attempt_id,
-            20,
             &json!({}),
             None,
             Some("output_requires_review"),
@@ -193,6 +190,84 @@ fn missing_invalid_and_valid_empty_results_remain_distinct() {
         classified(&task(), &response()).0,
         TranscriptResultState::Received
     );
+}
+
+#[test]
+fn saved_parser_revisions_keep_their_exact_fallbacks_and_verified_zero_output() {
+    for silence in [false, true] {
+        let (_directory, store, request) = setup();
+        let raw = if silence {
+            json!({"candidates":[{"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":10,"totalTokenCount":10}})
+        } else {
+            json!({"candidates":[{"finishReason":"STOP","content":{"parts":[{"audioTranscription":{"finished":true,"text":"Before. Lost. After.","words":[
+                {"word":"Before","startOffset":"0.1s","endOffset":"0.3s"},
+                {"word":"Lost","startOffset":"2s","endOffset":"1s"},
+                {"word":"After","startOffset":"3s","endOffset":"4s"}
+            ]}}]}}]})
+        };
+        store.record_transcript_evidence(&request, &raw).unwrap();
+        store
+            .settle(
+                &request.attempt_id,
+                &json!({}),
+                None,
+                Some("output_requires_review"),
+            )
+            .unwrap();
+        let detail = store.transcript_result_detail(&request.job_id, 0).unwrap();
+        for (revision, version) in [
+            (
+                "transcript-response-v2",
+                crate::transcribe::ParserVersion::V2,
+            ),
+            (
+                "transcript-response-v3",
+                crate::transcribe::ParserVersion::V3,
+            ),
+        ] {
+            let output =
+                crate::vertex::parse_response_version(&request.task, &raw, version).unwrap();
+            let ParsedOutput::Transcript { cues } = &output else {
+                panic!()
+            };
+            if silence {
+                assert!(cues.is_empty());
+            } else if revision.ends_with("v2") {
+                assert_eq!(cues.len(), 1);
+                assert_eq!(cues[0].text, "Before. Lost. After.");
+            } else {
+                assert_eq!((cues[1].start_ms, cues[1].end_ms), (1300, 4000));
+            }
+            assert!(cues.iter().all(|c| c.reading.is_none()));
+            let history = TranscriptReparse {
+                id: uuid::Uuid::new_v4().to_string(),
+                evidence_sha256: detail.evidence_sha256.clone().unwrap(),
+                parser_revision: revision.into(),
+                state: if silence {
+                    TranscriptResultState::Empty
+                } else {
+                    TranscriptResultState::Received
+                },
+                reason: None,
+                output: Some(output),
+                selected: false,
+            };
+            store.connect().unwrap().execute("INSERT INTO ai_transcript_reparses(id,attempt_id,candidate_json) VALUES(?,?,?)",
+                params![history.id,request.attempt_id,serde_json::to_string(&history).unwrap()]).unwrap();
+            store
+                .select_transcript_reparse(&request.job_id, 0, &history.id)
+                .unwrap();
+            assert_eq!(
+                serde_json::to_value(
+                    store
+                        .selected_transcript_reparse(&request.job_id, 0)
+                        .unwrap()
+                )
+                .unwrap(),
+                serde_json::to_value(history.output).unwrap()
+            );
+        }
+    }
 }
 
 #[test]
