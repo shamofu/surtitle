@@ -1,9 +1,10 @@
-name: OpenSSF Scorecard
+name: Security / OpenSSF Scorecard
+
 on:
   push:
     branches: [main]
   schedule:
-    - cron: '50 23 * * 2' # Wednesday 08:50 JST, matching CodeQL.
+    - cron: '0 3 * * 6' # Saturday 12:00 JST.
   branch_protection_rule:
 
 permissions: {}

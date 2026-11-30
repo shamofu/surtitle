@@ -1,12 +1,12 @@
-name: OSV-Scanner
+name: Security / OSV-Scanner
 
 on:
-  pull_request:
-    branches: [main]
   push:
     branches: [main]
+  pull_request:
+    branches: [main]
   schedule:
-    - cron: '50 23 * * 2' # Wednesday 08:50 JST, matching CodeQL.
+    - cron: '0 3 * * 6' # Saturday 12:00 JST.
   workflow_dispatch:
 
 permissions: {}
