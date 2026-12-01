@@ -352,9 +352,9 @@ async fn waiting(fixture: &Fixture, retry_number: u32) -> RetryStatus {
 }
 
 fn advance_to_retry(fixture: &Fixture, retry: &RetryStatus) {
-    let next = chrono::DateTime::parse_from_rfc3339(retry.next_retry_at.as_ref().unwrap())
+    let next = surtitle_core::datetime::parse_rfc3339(retry.next_retry_at.as_ref().unwrap())
         .unwrap()
-        .timestamp_millis();
+        .unix_millis();
     assert!(next > fixture.state.ai.now_ms());
     fixture.state.ai.set_test_time(next);
 }
@@ -366,9 +366,9 @@ async fn advance_to_pacing(state: &AppState, job_id: &str, ordinal: u32) {
                 && pacing.ordinal == ordinal
             {
                 let next =
-                    chrono::DateTime::parse_from_rfc3339(pacing.next_send_at.as_ref().unwrap())
+                    surtitle_core::datetime::parse_rfc3339(pacing.next_send_at.as_ref().unwrap())
                         .unwrap()
-                        .timestamp_millis();
+                        .unix_millis();
                 assert!(next > state.ai.now_ms());
                 state.ai.set_test_time(next);
                 break;
@@ -752,7 +752,7 @@ async fn http429_exhaustion_stops_after_three_sends_and_retains_accounting() {
 async fn http429_retry_after_over_five_minutes_stops_and_reports_resume_time() {
     let fixture = Fixture::new().await;
     let service = fixture.service(Scenario::Transcription429Deferred);
-    let before = chrono::Utc::now().timestamp_millis();
+    let before = surtitle_core::datetime::now_ms();
     let error = finished(fixture.start(fixture.approve_retries(false), service.clone()))
         .await
         .unwrap_err();
@@ -769,9 +769,9 @@ async fn http429_retry_after_over_five_minutes_stops_and_reports_resume_time() {
         .unwrap();
     assert_eq!(retry.state, "deferred");
     assert!(
-        chrono::DateTime::parse_from_rfc3339(retry.next_retry_at.as_ref().unwrap())
+        surtitle_core::datetime::parse_rfc3339(retry.next_retry_at.as_ref().unwrap())
             .unwrap()
-            .timestamp_millis()
+            .unix_millis()
             >= before + 301_000
     );
 }

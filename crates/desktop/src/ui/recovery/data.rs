@@ -40,8 +40,8 @@ impl RecoveryItem {
             Self::Ai(value) => (
                 value.kind.as_str(),
                 None,
-                chrono::DateTime::from_timestamp_millis(value.updated_at_ms)
-                    .map(|time| time.format("%Y-%m-%d %H:%M").to_string())
+                surtitle_core::datetime::from_unix_millis(value.updated_at_ms)
+                    .map(crate::ui::format_date_time)
                     .unwrap_or_default(),
             ),
         };
@@ -314,11 +314,11 @@ fn format_ai_continuation(value: &AiContinuation, ja: bool) -> String {
             value.source_cue_ids.len()
         ));
     }
-    if let Some(time) = chrono::DateTime::from_timestamp_millis(value.updated_at_ms) {
+    if let Some(time) = surtitle_core::datetime::from_unix_millis(value.updated_at_ms) {
         lines.push(format!(
             "{}: {}",
             t("更新日時", "Updated"),
-            time.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M")
+            crate::ui::format_local_date_time(time)
         ));
     }
     lines.join("\n")

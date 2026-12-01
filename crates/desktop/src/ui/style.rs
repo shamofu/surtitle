@@ -10,10 +10,10 @@ use gpui_kit::component::{
     tag::Tag,
 };
 use gpui_kit::{
-    App, Context, Div, ElementId, FocusHandle, FontFallbacks, FontWeight, Global,
-    InteractiveElement, IntoElement, KeyDownEvent, Keystroke, ParentElement, Refineable, Render,
-    RenderOnce, SharedString, Stateful, StatefulInteractiveElement, StyleRefinement, Styled,
-    Window, div, font, prelude::FluentBuilder as _, px, relative,
+    App, Context, Div, ElementId, FontFallbacks, FontWeight, Global, InteractiveElement,
+    IntoElement, KeyDownEvent, Keystroke, ParentElement, Refineable, Render, RenderOnce,
+    SharedString, Stateful, StatefulInteractiveElement, StyleRefinement, Styled, Window, div, font,
+    prelude::FluentBuilder as _, px, relative,
 };
 use std::rc::Rc;
 
@@ -531,32 +531,12 @@ impl Styled for SegmentedControl {
 }
 
 impl RenderOnce for SegmentedControl {
-    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let count = self.options.len();
+    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
         let enabled: Vec<bool> = self
             .options
             .iter()
             .map(|opt| !self.disabled && !opt.disabled)
             .collect();
-        let handles: Vec<FocusHandle> = (0..count)
-            .map(|ix| {
-                window
-                    .use_keyed_state(
-                        (
-                            self.id.clone(),
-                            SharedString::from(format!("seg-focus-{ix}")),
-                        ),
-                        cx,
-                        |_, cx| cx.focus_handle(),
-                    )
-                    .read(cx)
-                    .clone()
-            })
-            .collect();
-        let roving_ix = self
-            .selected_index
-            .filter(|&ix| enabled.get(ix).copied().unwrap_or(false))
-            .or_else(|| enabled.iter().position(|&ok| ok));
         let ring = cx.theme().ring;
         let on_select = self.on_select.clone();
         let bar_enabled = enabled.clone();
@@ -573,8 +553,6 @@ impl RenderOnce for SegmentedControl {
         }
         for (ix, opt) in self.options.into_iter().enumerate() {
             let opt_disabled = !enabled[ix];
-            let handle = handles[ix].clone();
-            let key_handles = handles.clone();
             let key_enabled = enabled.clone();
             let key_select = on_select.clone();
             let tab = Tab::new()
@@ -582,33 +560,27 @@ impl RenderOnce for SegmentedControl {
                 .disabled(opt_disabled)
                 .text_size(px(TEXT_CAPTION))
                 .when(!opt_disabled, |tab| {
-                    tab.track_focus(&handle.tab_stop(roving_ix == Some(ix)))
-                        .focus_visible(move |style| style.border_1().border_color(ring))
+                    tab.focus_visible(move |style| style.border_1().border_color(ring))
                         .on_key_down(move |event: &KeyDownEvent, window, cx| {
                             if event.keystroke.modifiers != Default::default() {
                                 return;
                             }
                             let key = event.keystroke.key.as_str();
                             let target = match key {
-                                "enter" | "space" => Some(ix),
-                                "right" | "arrowright" => (1..=key_enabled.len())
+                                "right" => (1..=key_enabled.len())
                                     .map(|step| (ix + step) % key_enabled.len())
                                     .find(|&next| key_enabled[next]),
-                                "left" | "arrowleft" => (1..=key_enabled.len())
+                                "left" => (1..=key_enabled.len())
                                     .map(|step| (ix + key_enabled.len() - step) % key_enabled.len())
                                     .find(|&next| key_enabled[next]),
                                 "home" => key_enabled.iter().position(|&ok| ok),
                                 "end" => key_enabled.iter().rposition(|&ok| ok),
                                 _ => None,
                             };
-                            if let Some(next) = target {
-                                if next != ix {
-                                    key_handles[next].focus(window, cx);
-                                }
-                                if let Some(callback) = &key_select {
-                                    callback(next, window, cx);
-                                }
-                                cx.stop_propagation();
+                            // TabBar owns the roving focus handle and processes this key
+                            // as it bubbles. Filtering follows the newly focused option.
+                            if let (Some(next), Some(callback)) = (target, &key_select) {
+                                callback(next, window, cx);
                             }
                         })
                 })

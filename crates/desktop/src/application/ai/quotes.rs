@@ -1,9 +1,9 @@
 use super::*;
 
 pub(super) fn utc_time(ms: i64) -> String {
-    chrono::DateTime::from_timestamp_millis(ms)
-        .unwrap_or_default()
-        .to_rfc3339()
+    surtitle_core::datetime::format_utc(
+        surtitle_core::datetime::from_unix_millis(ms).unwrap_or(time::OffsetDateTime::UNIX_EPOCH),
+    )
 }
 
 pub(crate) fn quote_for_ui(state: &AppState, quote: JobQuote, is_retry: bool) -> Result<AiQuote> {
@@ -43,7 +43,7 @@ pub(super) fn quote_for_ui_with_policy(
         }
     };
     let summary = state.ai.summary_for(provider)?;
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = surtitle_core::datetime::now_ms();
     let retry_not_before = state.ai.retry_not_before(&quote.id)?;
     let retry_policy = if include_retry {
         state.ai.transcription_retry_policy(&quote.id)?
@@ -326,7 +326,7 @@ pub async fn create_quote(
         let quote=state.ai.prepare(plan)?;
         let context=QuoteContext{media_id:media.id.clone(),kind:request.kind.clone(),start_ms:request.start_ms,end_ms:request.end_ms};
         {state.preferences.update(|p| {p.quotes.insert(quote.id.clone(),context);p.quote_generations.insert(quote.id.clone(),generation);Ok(()) }) ?;}
-        let quote=if quote.state=="prepared"&&quote.quote_expires_at_ms<=chrono::Utc::now().timestamp_millis(){state.ai.refresh_quote(&quote.id)?}else{quote};
+        let quote=if quote.state=="prepared"&&quote.quote_expires_at_ms<=surtitle_core::datetime::now_ms(){state.ai.refresh_quote(&quote.id)?}else{quote};
         let is_retry=quote.state!="prepared"||quote.usage.started_sends>0;
         let mut view = quote_for_ui(&state,quote,is_retry)?;
         view.skipped_unusable_cues = skipped_unusable;
@@ -358,7 +358,7 @@ pub fn review_ai_job(state: AppState, job_id: String) -> std::result::Result<AiQ
         };
         if review_for_send
             && binding.is_ok()
-            && quote.quote_expires_at_ms <= chrono::Utc::now().timestamp_millis()
+            && quote.quote_expires_at_ms <= surtitle_core::datetime::now_ms()
         {
             quote = state.ai.refresh_quote(&job_id)?;
         }

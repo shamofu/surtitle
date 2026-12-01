@@ -282,12 +282,13 @@ async fn validation_cli_reviews_request_and_campaign_scope_without_sending() {
     let root = directory.path().join("validation");
     initialize(&root).unwrap();
     let mut manifest = manifest();
-    {
+    let expires_at_ms = {
         let context = Context::open(&root).unwrap();
         let scope = context.store.prepare(manifest.prepared.clone()).unwrap();
         manifest.job_id = scope.id;
         write_json_new(&manifest_path(&root, &manifest.job_id).unwrap(), &manifest).unwrap();
-    }
+        context.store.now_ms() + 60_000
+    };
     for command in ["show", "refresh-scope"] {
         let output = run(vec![
             command.into(),
@@ -309,7 +310,7 @@ async fn validation_cli_reviews_request_and_campaign_scope_without_sending() {
         &json!({
             "label":"One offline validation request",
             "jobIds":[manifest.job_id],
-            "expiresAtMs":chrono::Utc::now().timestamp_millis()+60_000,
+            "expiresAtMs":expires_at_ms,
         }),
     )
     .unwrap();

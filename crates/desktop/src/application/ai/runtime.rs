@@ -377,7 +377,7 @@ fn record_detail(
     if changed_phase {
         value.events.push(RuntimeEvent {
             id: value.revision.to_string(),
-            timestamp: chrono::Utc::now().to_rfc3339(),
+            timestamp: surtitle_core::now(),
             phase: phase.into(),
             ordinal: request.map(|(ordinal, _)| ordinal),
             attempt_id: request.map(|(_, id)| id.into()),

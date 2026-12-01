@@ -258,7 +258,7 @@ mod tests {
             )
             .unwrap();
         let rated = db
-            .rate_card(&card.id, "good", 0.9, chrono::Utc::now())
+            .rate_card(&card.id, "good", 0.9, time::OffsetDateTime::now_utc())
             .unwrap();
         let edited = db
             .edit_card(&EditCard {
@@ -277,7 +277,7 @@ mod tests {
         assert_eq!(edited.review_count, 1);
         db.suspend_card(&card.id, true).unwrap();
         assert!(
-            db.rate_card(&card.id, "good", 0.9, chrono::Utc::now())
+            db.rate_card(&card.id, "good", 0.9, time::OffsetDateTime::now_utc())
                 .is_err()
         );
         db.suspend_card(&card.id, false).unwrap();
@@ -311,7 +311,7 @@ mod tests {
             .unwrap();
         let before = db.card_edit_state(&card.id).unwrap();
         let rated = db
-            .rate_card(&card.id, "good", 0.9, chrono::Utc::now())
+            .rate_card(&card.id, "good", 0.9, time::OffsetDateTime::now_utc())
             .unwrap();
         let mut request = EditCard {
             id: card.id.clone(),

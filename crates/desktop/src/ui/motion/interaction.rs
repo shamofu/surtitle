@@ -17,12 +17,6 @@ struct Interaction {
     child: AnyElement,
     enabled: bool,
 }
-impl IntoElement for Interaction {
-    type Element = Self;
-    fn into_element(self) -> Self {
-        self
-    }
-}
 impl Element for Interaction {
     type RequestLayoutState = ();
     type PrepaintState = ();

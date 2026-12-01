@@ -142,7 +142,8 @@ impl AiStore {
             ordinal,
             // Excessive Retry-After is not shortened merely to fit a timestamp.
             // The native numeric gate stays intact; the UI can show an indefinite wait.
-            next_send_at: chrono::DateTime::from_timestamp_millis(next).map(|at| at.to_rfc3339()),
+            next_send_at: surtitle_core::datetime::from_unix_millis(next)
+                .map(surtitle_core::datetime::format_utc),
             interval_ms: effective as u64,
             slowed: lane.interval > base || lane.cooldown > self.now_ms(),
         }))

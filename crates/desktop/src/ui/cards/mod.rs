@@ -729,7 +729,7 @@ impl CardsView {
             .flat_map(|snapshot| &snapshot.cards)
             .filter(|card| !card.suspended)
             .filter_map(|card| {
-                chrono::DateTime::parse_from_rfc3339(&card.due_at)
+                surtitle_core::datetime::parse_rfc3339(&card.due_at)
                     .ok()
                     .filter(|due| *due > now)
                     .map(|due| (due, card.due_at.clone()))
@@ -741,9 +741,7 @@ impl CardsView {
         self.due_timer.take();
         self.next_due = next.as_ref().map(|(_, raw)| raw.clone());
         if let Some((due, _)) = next {
-            let delay = due
-                .signed_duration_since(now)
-                .to_std()
+            let delay = std::time::Duration::try_from(due.duration_since(now))
                 .unwrap_or_default()
                 .min(std::time::Duration::from_secs(60));
             self.due_timer = Some(cx.spawn(async move |this, cx| {
@@ -1189,7 +1187,8 @@ impl Render for CardsView {
         let now = self.session.read(cx).utc_now();
         let due = move |card: &StudyCard| {
             !card.suspended
-                && chrono::DateTime::parse_from_rfc3339(&card.due_at).is_ok_and(|date| date <= now)
+                && surtitle_core::datetime::parse_rfc3339(&card.due_at)
+                    .is_ok_and(|date| date <= now)
         };
         let languages: BTreeSet<String> = snapshot
             .as_ref()

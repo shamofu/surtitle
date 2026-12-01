@@ -56,7 +56,7 @@ pub(super) async fn execute(root: &Path, mut args: Arguments) -> Result<Value> {
         plan_digest: digest.clone(),
         model: manifest.prepared.execution.model_id.clone(),
         max_requests: 1,
-        expires_at_ms: chrono::Utc::now().timestamp_millis() + 30 * 60 * 1000,
+        expires_at_ms: context.store.now_ms() + 30 * 60 * 1000,
     };
     let scoped = if let Some((campaign_id, campaign_digest)) = campaign {
         context

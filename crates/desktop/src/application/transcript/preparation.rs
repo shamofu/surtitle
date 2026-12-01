@@ -166,7 +166,7 @@ pub(super) fn create_audio_quote_selected(
         {
             let mut quote = state.ai.quote(&binding.job_id)?;
             if ["prepared", "paused", "needs_review"].contains(&quote.state.as_str())
-                && quote.quote_expires_at_ms <= chrono::Utc::now().timestamp_millis()
+                && quote.quote_expires_at_ms <= surtitle_core::datetime::now_ms()
             {
                 quote = state.ai.refresh_quote(&binding.job_id)?;
             }

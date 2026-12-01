@@ -116,7 +116,7 @@ pub(crate) fn fixture_receipt(
             requests,
             crate::application::models::fixture_execution(),
         )?,
-        created_at_ms: chrono::Utc::now().timestamp_millis(),
+        created_at_ms: surtitle_core::datetime::now_ms(),
     };
     surtitle_core::store::write_json_atomic(&directory.join("receipt.json"), &receipt)?;
     Ok(receipt)

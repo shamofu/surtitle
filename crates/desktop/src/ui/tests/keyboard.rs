@@ -19,7 +19,7 @@ fn assert_accessible_heading_focus(window: &Window, id: &'static str, label: &st
 }
 
 pub(super) fn assert_accessible_static_text(window: &Window, id: &'static str, expected: &str) {
-    use gpui_kit::accesskit::{Node, NodeId, Role, Tree, TreeId, TreeUpdate};
+    use gpui_kit::accesskit::{Node, NodeId, Role, TreeId, TreeInfo, TreeUpdate};
 
     // Consume the real rendered node's native accessibility properties.
     // UIA obtains a Label's name from the consumer's value, not label().
@@ -34,7 +34,7 @@ pub(super) fn assert_accessible_static_text(window: &Window, id: &'static str, e
     let tree = accesskit_consumer::Tree::new(
         TreeUpdate {
             nodes: vec![(NodeId(1), node)],
-            tree: Some(Tree::new(NodeId(1))),
+            tree: Some(TreeInfo::new(NodeId(1))),
             tree_id: TreeId::ROOT,
             focus: NodeId(1),
         },

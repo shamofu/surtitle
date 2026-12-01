@@ -366,12 +366,14 @@ fn review_surface_masks(window: &Window, app: &App) -> Vec<(f32, f32)> {
                 && quad.bounds.size.width.0 > 400. * window.scale_factor()
                 && quad.bounds.size.height.0 > 300. * window.scale_factor()
         })
-        .map(|quad| {
+        .filter_map(|quad| {
             let clipped = quad.bounds.intersect(&quad.content_mask.bounds);
-            (
+            // Sample one horizontal slice of each opaque card. GPUI can paint
+            // a rounded background in several pieces that share its full bounds.
+            (clipped.top() == quad.bounds.top() && clipped.size.height.0 > 0.).then_some((
                 clipped.left().0 / window.scale_factor(),
                 clipped.right().0 / window.scale_factor(),
-            )
+            ))
         })
         .filter(|(left, right)| right > left)
         .collect::<Vec<_>>();

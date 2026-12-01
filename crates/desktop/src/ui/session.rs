@@ -43,21 +43,21 @@ impl Backend {
         }
     }
 
-    pub fn utc_now(&self) -> chrono::DateTime<chrono::Utc> {
+    pub fn utc_now(&self) -> time::OffsetDateTime {
         #[cfg(test)]
         {
             let at = self.test_utc_ms.load(Ordering::SeqCst);
             if at != i64::MIN {
-                return chrono::DateTime::from_timestamp_millis(at)
+                return surtitle_core::datetime::from_unix_millis(at)
                     .expect("valid test UTC timestamp");
             }
         }
-        chrono::Utc::now()
+        time::OffsetDateTime::now_utc()
     }
 
     #[cfg(test)]
-    pub fn set_test_utc(&self, at: chrono::DateTime<chrono::Utc>) {
-        let millis = at.timestamp_millis();
+    pub fn set_test_utc(&self, at: time::OffsetDateTime) {
+        let millis = surtitle_core::datetime::unix_millis(at);
         assert_ne!(millis, i64::MIN, "reserved for the system clock");
         self.test_utc_ms.store(millis, Ordering::SeqCst);
     }
@@ -224,7 +224,7 @@ impl Session {
         this.refresh(cx);
         this
     }
-    pub fn utc_now(&self) -> chrono::DateTime<chrono::Utc> {
+    pub fn utc_now(&self) -> time::OffsetDateTime {
         self.backend.utc_now()
     }
     pub fn text<'a>(&self, ja: &'a str, en: &'a str) -> &'a str {

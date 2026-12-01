@@ -2,7 +2,7 @@ use crate::AudioClipRange;
 use serde::{Deserialize, Serialize};
 
 pub fn now() -> String {
-    chrono::Utc::now().to_rfc3339()
+    crate::datetime::format_utc(time::OffsetDateTime::now_utc())
 }
 pub fn id() -> String {
     uuid::Uuid::new_v4().to_string()

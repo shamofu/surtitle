@@ -57,7 +57,7 @@ impl ManualRangeRevision {
         if &self.binding != binding
             || self.ordinal != binding.ordinal
             || uuid::Uuid::parse_str(&self.id).is_err()
-            || chrono::DateTime::parse_from_rfc3339(&self.created_at).is_err()
+            || surtitle_core::datetime::parse_rfc3339(&self.created_at).is_err()
             || binding.request_start_ms >= binding.request_end_ms
             || [
                 &binding.job_digest,

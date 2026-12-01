@@ -114,7 +114,7 @@ pub fn save(
             );
         }
         lock(&state.db)?.media(&continuation.media_id)?;
-        continuation.updated_at_ms = chrono::Utc::now().timestamp_millis();
+        continuation.updated_at_ms = surtitle_core::datetime::now_ms();
         state.preferences.update(|preferences| {
             preferences
                 .ai_continuations

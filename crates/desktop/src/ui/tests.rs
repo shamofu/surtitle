@@ -294,7 +294,7 @@ impl Harness {
         self.window
     }
 
-    #[cfg(feature = "e2e-test")]
+    #[cfg(all(not(windows), feature = "e2e-test"))]
     fn pause_playback_at(&self, cx: &mut TestAppContext, position_ms: u64) {
         self.drain_callbacks(cx);
         for (action, value) in [("pause", None), ("seek", Some(position_ms as f64))] {
@@ -842,12 +842,12 @@ fn review_notifies_when_a_future_card_becomes_due_without_another_data_change(
 ) {
     let harness = Harness::open(cx);
     let backend = cx.read(|app| harness.view.read(app).session.read(app).backend.clone());
-    let start = chrono::DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z")
-        .unwrap()
-        .with_timezone(&chrono::Utc);
-    let due = start + chrono::Duration::seconds(10);
+    let start = time::macros::datetime!(2026-01-01 00:00 UTC);
+    let due = start + time::SignedDuration::seconds(10);
     backend.set_test_utc(start);
-    let card = harness.replace_card(cx, |card| card.due_at = due.to_rfc3339());
+    let card = harness.replace_card(cx, |card| {
+        card.due_at = surtitle_core::datetime::format_utc(due)
+    });
     harness.route(cx, "review");
     cx.update_window(harness.window, |_, window, app| {
         window.render_frame(app);
@@ -865,7 +865,7 @@ fn review_notifies_when_a_future_card_becomes_due_without_another_data_change(
     });
     // Do not force frames while waiting: doing so could make a broken due timer
     // look correct. Advance both clocks together without wall-clock races.
-    backend.set_test_utc(start + chrono::Duration::seconds(9));
+    backend.set_test_utc(start + time::SignedDuration::seconds(9));
     cx.executor().advance_clock(Duration::from_secs(9));
     cx.run_until_parked();
     assert!(
@@ -940,7 +940,10 @@ fn long_review_answer_can_scroll_to_a_rating_and_persist_the_review(cx: &mut Tes
         .unwrap()
         .card;
     assert_eq!(saved.meaning, card.meaning);
-    assert!(chrono::DateTime::parse_from_rfc3339(&saved.due_at).unwrap() > chrono::Utc::now());
+    assert!(
+        surtitle_core::datetime::parse_rfc3339(&saved.due_at).unwrap()
+            > time::OffsetDateTime::now_utc()
+    );
     harness.close(cx);
 }
 

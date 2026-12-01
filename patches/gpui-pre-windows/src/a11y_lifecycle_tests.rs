@@ -1,6 +1,6 @@
 use std::{collections::HashMap, sync::mpsc};
 
-use accesskit::{Node, NodeId, Rect, Role, Tree, TreeId, TreeUpdate};
+use accesskit::{Node, NodeId, Rect, Role, TreeId, TreeInfo, TreeUpdate};
 use windows::{Win32::UI::Accessibility::*, core::w};
 
 use super::*;
@@ -48,7 +48,7 @@ fn tree() -> Option<TreeUpdate> {
     child.set_bounds(Rect::new(10., 10., 110., 50.));
     Some(TreeUpdate {
         nodes: vec![(NodeId(1), root), (NodeId(2), child)],
-        tree: Some(Tree::new(NodeId(1))),
+        tree: Some(TreeInfo::new(NodeId(1))),
         tree_id: TreeId::ROOT,
         focus: NodeId(2),
     })

@@ -42,6 +42,20 @@ use session::{Backend, Route, Session, UiEvent};
 use std::{path::PathBuf, sync::mpsc::Receiver, time::Duration};
 use style::Button;
 
+fn format_date_time(date_time: time::OffsetDateTime) -> String {
+    format!(
+        "{} {:02}:{:02}",
+        date_time.date(),
+        date_time.hour(),
+        date_time.minute()
+    )
+}
+
+fn format_local_date_time(instant: time::OffsetDateTime) -> String {
+    let offset = time::UtcOffset::local_offset_at(instant).unwrap_or(time::UtcOffset::UTC);
+    format_date_time(instant.checked_to_offset(offset).unwrap_or(instant))
+}
+
 pub(crate) struct DesktopView {
     session: Entity<Session>,
     library: Entity<library::LibraryView>,
@@ -1114,7 +1128,7 @@ impl Render for DesktopView {
                 .iter()
                 .filter(|card| {
                     !card.suspended
-                        && chrono::DateTime::parse_from_rfc3339(&card.due_at)
+                        && surtitle_core::datetime::parse_rfc3339(&card.due_at)
                             .is_ok_and(|time| time <= now)
                 })
                 .count()

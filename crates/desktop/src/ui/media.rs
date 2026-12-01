@@ -431,12 +431,8 @@ impl Render for MediaView {
 }
 
 fn format_timestamp(raw: &str) -> String {
-    chrono::DateTime::parse_from_rfc3339(raw)
-        .map(|dt| {
-            dt.with_timezone(&chrono::Local)
-                .format("%Y-%m-%d %H:%M")
-                .to_string()
-        })
+    surtitle_core::datetime::parse_rfc3339(raw)
+        .map(|timestamp| super::format_local_date_time(timestamp.datetime()))
         .unwrap_or_else(|_| raw.to_owned())
 }
 

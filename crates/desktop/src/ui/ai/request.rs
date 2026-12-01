@@ -678,7 +678,7 @@ impl RequestDialog {
             &quote,
             provider,
             generation,
-            chrono::Utc::now().timestamp_millis(),
+            surtitle_core::datetime::now_ms(),
         ) {
             self.error = Some(localized(cx, error));
             return;
@@ -1454,7 +1454,7 @@ impl Render for RequestDialog {
                 quote,
                 provider,
                 generation,
-                chrono::Utc::now().timestamp_millis(),
+                surtitle_core::datetime::now_ms(),
             );
             content = column()
                 .gap_3()

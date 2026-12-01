@@ -271,7 +271,7 @@ impl Store {
         card_id: &str,
         rating: &str,
         retention: f32,
-        at: chrono::DateTime<chrono::Utc>,
+        at: time::OffsetDateTime,
     ) -> Result<StudyCard> {
         Ok(self
             .rate_card_with_receipt(card_id, rating, retention, at)?
@@ -282,7 +282,7 @@ impl Store {
         card_id: &str,
         rating: &str,
         retention: f32,
-        at: chrono::DateTime<chrono::Utc>,
+        at: time::OffsetDateTime,
     ) -> Result<ReviewReceipt> {
         ensure!((0.7..=0.97).contains(&retention), "retention out of range");
         let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
@@ -317,19 +317,20 @@ impl Store {
             .review_count
             .checked_add(1)
             .context("review count overflow")?;
-        card.last_review = Some(at.to_rfc3339());
-        card.due_at = (at
-            + if rating == "again" {
-                chrono::Duration::minutes(1)
-            } else {
-                chrono::Duration::days(days.into())
-            })
-        .to_rfc3339();
+        let reviewed_at = crate::datetime::format_utc(at);
+        card.last_review = Some(reviewed_at.clone());
+        let interval = if rating == "again" {
+            time::Duration::MINUTE
+        } else {
+            time::Duration::days(days.into())
+        };
+        card.due_at =
+            crate::datetime::format_utc(at.checked_add(interval).context("due date overflow")?);
         let review = Review {
             id: id(),
             card_id: card.id.clone(),
             rating: rating.into(),
-            reviewed_at: at.to_rfc3339(),
+            reviewed_at,
             scheduled_days: if rating == "again" { 0 } else { days },
         };
         tx.execute(
@@ -411,15 +412,15 @@ fn interval_days(interval: f32) -> u32 {
 fn compute_fsrs_states(
     card: &StudyCard,
     retention: f32,
-    at: chrono::DateTime<chrono::Utc>,
+    at: time::OffsetDateTime,
 ) -> Result<fsrs::NextStates> {
     ensure!((0.7..=0.97).contains(&retention), "retention out of range");
     let elapsed = card
         .last_review
         .as_deref()
-        .map(chrono::DateTime::parse_from_rfc3339)
+        .map(crate::datetime::parse_rfc3339)
         .transpose()?
-        .map(|last| (at - last.with_timezone(&chrono::Utc)).num_days().max(0) as u32)
+        .map(|last| (-last.duration_since(at)).whole_days().max(0) as u32)
         .unwrap_or(0);
     Ok(fsrs::FSRS::default().next_states(card.memory.map(Into::into), retention, elapsed)?)
 }
@@ -427,7 +428,7 @@ fn compute_fsrs_states(
 pub fn preview_review_intervals(
     card: &StudyCard,
     retention: f32,
-    at: chrono::DateTime<chrono::Utc>,
+    at: time::OffsetDateTime,
 ) -> Result<ReviewIntervals> {
     let states = compute_fsrs_states(card, retention, at)?;
     Ok(ReviewIntervals {
@@ -445,7 +446,8 @@ mod source_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::{Duration, TimeZone, Utc};
+    use crate::datetime::{format_utc, parse_rfc3339};
+    use time::{Duration, macros::datetime};
 
     #[test]
     fn review_sequences_preserve_audio_history_and_schedule_after_reopen() {
@@ -478,7 +480,7 @@ mod tests {
                 }))
                 .unwrap();
                 store.put_card(&card).unwrap();
-                let mut at = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+                let mut at = datetime!(2026-01-01 00:00 UTC);
                 for (ordinal, (&days, &rating)) in intervals.iter().zip(&ratings).enumerate() {
                     at += if days == 0 && ordinal > 0 {
                         Duration::minutes(1)
@@ -488,14 +490,12 @@ mod tests {
                     let rated = store.rate_card(&card.id, rating, retention, at).unwrap();
                     total_reviews += 1;
                     assert_eq!(rated.review_count, ordinal as u32 + 1);
-                    assert_eq!(rated.last_review, Some(at.to_rfc3339()));
+                    assert_eq!(rated.last_review, Some(format_utc(at)));
                     assert_eq!(rated.audio_path, card.audio_path);
                     let memory = rated.memory.unwrap();
                     assert!(memory.stability.is_finite() && memory.stability > 0.0);
                     assert!((1.0..=10.0).contains(&memory.difficulty));
-                    let due = chrono::DateTime::parse_from_rfc3339(&rated.due_at)
-                        .unwrap()
-                        .with_timezone(&Utc);
+                    let due = parse_rfc3339(&rated.due_at).unwrap().datetime();
                     if rating == "again" {
                         assert_eq!(due, at + Duration::minutes(1));
                     } else {
@@ -510,10 +510,10 @@ mod tests {
                     assert_eq!(card_reviews.len(), ordinal + 1);
                     let review = card_reviews
                         .iter()
-                        .find(|review| review.reviewed_at == at.to_rfc3339())
+                        .find(|review| review.reviewed_at == format_utc(at))
                         .unwrap();
                     assert_eq!(review.rating, rating);
-                    assert_eq!(review.scheduled_days, (due - at).num_days() as u32);
+                    assert_eq!(review.scheduled_days, (due - at).whole_days() as u32);
                 }
                 let before = store.archive().unwrap();
                 drop(store);
@@ -546,7 +546,7 @@ mod tests {
         .unwrap();
         store.put_card(&card).unwrap();
 
-        let at = Utc.with_ymd_and_hms(2026, 1, 2, 12, 0, 0).unwrap();
+        let at = datetime!(2026-01-02 12:00 UTC);
         let preview = preview_review_intervals(&card, 0.9, at).unwrap();
         assert_eq!(preview.again_minutes, 1);
         assert!(preview.hard_days >= 1 && preview.good_days >= preview.hard_days);
@@ -556,7 +556,7 @@ mod tests {
             .rate_card_with_receipt(&card.id, "good", 0.9, at)
             .unwrap();
         assert_eq!(receipt.card.review_count, 1);
-        let expected_due = (at + Duration::days(preview.good_days.into())).to_rfc3339();
+        let expected_due = format_utc(at + Duration::days(preview.good_days.into()));
         assert_eq!(receipt.card.due_at, expected_due);
         assert_eq!(store.list_reviews().unwrap().len(), 1);
 

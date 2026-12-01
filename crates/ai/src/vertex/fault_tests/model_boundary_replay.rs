@@ -16,9 +16,9 @@ fn attempt(db_path: &std::path::Path, job: &str) -> String {
 fn advance_pacing(store: &AiStore, job: &str) {
     if let Some(status) = store.pacing_status(job).unwrap() {
         store.set_test_time(
-            chrono::DateTime::parse_from_rfc3339(status.next_send_at.as_deref().unwrap())
+            surtitle_core::datetime::parse_rfc3339(status.next_send_at.as_deref().unwrap())
                 .unwrap()
-                .timestamp_millis(),
+                .unix_millis(),
         );
     }
 }

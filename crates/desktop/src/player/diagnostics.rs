@@ -195,7 +195,7 @@ impl Diagnostics {
         let (sender, receiver) = std::sync::mpsc::sync_channel::<Value>(32);
         let header = serde_json::json!({
             "type": "session", "schemaVersion": 1, "pid": std::process::id(),
-            "appVersion": env!("CARGO_PKG_VERSION"), "startedUtc": chrono::Utc::now().to_rfc3339(),
+            "appVersion": env!("CARGO_PKG_VERSION"), "startedUtc": surtitle_core::now(),
             "minimumSampleIntervalMs": SAMPLE_INTERVAL.as_millis(),
             "maximumSessionMs": SESSION_LIMIT.as_millis(), "maximumBytes": BYTE_LIMIT,
             "avSyncClock": "mpv audio output delay adjusted playback clock minus video PTS plus configured delay/timing offset; not physical speaker/display arrival",
@@ -277,7 +277,7 @@ impl Diagnostics {
             self.epoch += 1;
         }
         let record = serde_json::json!({
-            "type": "sample", "sequence": self.sequence, "utc": chrono::Utc::now().to_rfc3339(),
+            "type": "sample", "sequence": self.sequence, "utc": surtitle_core::now(),
             "elapsedMs": self.started.elapsed().as_secs_f64() * 1000.0,
             "propertyReadMs": property_read.as_secs_f64() * 1000.0,
             "loadSequence": self.load_sequence, "epoch": self.epoch,

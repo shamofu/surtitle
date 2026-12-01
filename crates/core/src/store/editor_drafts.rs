@@ -98,8 +98,8 @@ pub(crate) fn validate(draft: &EditorDraft) -> Result<()> {
         draft.source_media_signature.len() <= 32 * 1024,
         "Invalid editor source signature"
     );
-    let created = chrono::DateTime::parse_from_rfc3339(&draft.created_at)?;
-    let updated = chrono::DateTime::parse_from_rfc3339(&draft.updated_at)?;
+    let created = crate::datetime::parse_rfc3339(&draft.created_at)?;
+    let updated = crate::datetime::parse_rfc3339(&draft.updated_at)?;
     ensure!(updated >= created, "Invalid editor draft timestamps");
     Ok(())
 }

@@ -182,7 +182,7 @@ pub fn validate(a: &LearningArchive) -> Result<()> {
             media.contains(&version.media_id) && version.label.len() <= 4096,
             "invalid subtitle version"
         );
-        chrono::DateTime::parse_from_rfc3339(&version.created_at)?;
+        crate::datetime::parse_rfc3339(&version.created_at)?;
         version_segments = version_segments
             .checked_add(version.segments.len())
             .context("subtitle version size overflow")?;
@@ -240,10 +240,10 @@ pub fn validate(a: &LearningArchive) -> Result<()> {
             !c.term.trim().is_empty() && c.term.len() < 4096 && c.meaning.len() < 64 * 1024,
             "invalid card"
         );
-        chrono::DateTime::parse_from_rfc3339(&c.due_at)?;
-        chrono::DateTime::parse_from_rfc3339(&c.created_at)?;
+        crate::datetime::parse_rfc3339(&c.due_at)?;
+        crate::datetime::parse_rfc3339(&c.created_at)?;
         if let Some(last) = &c.last_review {
-            chrono::DateTime::parse_from_rfc3339(last)?;
+            crate::datetime::parse_rfc3339(last)?;
         }
         if let Some(memory) = c.memory {
             ensure!(
@@ -256,7 +256,7 @@ pub fn validate(a: &LearningArchive) -> Result<()> {
         }
     }
     for r in &a.reviews {
-        chrono::DateTime::parse_from_rfc3339(&r.reviewed_at)?;
+        crate::datetime::parse_rfc3339(&r.reviewed_at)?;
         ensure!(cards.contains(&r.card_id), "orphan review");
         ensure!(
             ["again", "hard", "good", "easy"].contains(&r.rating.as_str()),
@@ -642,6 +642,26 @@ mod tests {
     }
 
     #[test]
+    fn archived_card_timestamps_survive_json_and_zip_verbatim() {
+        let (dir, db) = setup();
+        let mut archive = db.archive().unwrap();
+        archive.cards[0].created_at = "2016-12-31 23:59:60.12500000z".into();
+        archive.cards[0].due_at = "9999-12-31T23:59:59.000+09:00".into();
+        archive.cards[0].last_review = Some("2017-01-01T00:59:60.250+01:00".into());
+        let json = dir.path().join("dates.json");
+        let zip = dir.path().join("dates.zip");
+        export_json(&archive, &json).unwrap();
+        export_zip(&archive, &dir.path().join("audio"), &zip).unwrap();
+        for source in [json, zip] {
+            let restored = read_archive(&source).unwrap();
+            let card = &restored.cards[0];
+            assert_eq!(card.created_at, archive.cards[0].created_at);
+            assert_eq!(card.due_at, archive.cards[0].due_at);
+            assert_eq!(card.last_review, archive.cards[0].last_review);
+        }
+    }
+
+    #[test]
     fn clip_context_roundtrips_without_changing_source_and_invalid_ranges_fail() {
         let (dir, db) = setup();
         let mut archive = db.archive().unwrap();
@@ -848,12 +868,12 @@ mod tests {
             Some("元の文")
         );
         let rated = db
-            .rate_card(&card.id, "good", 0.9, chrono::Utc::now())
+            .rate_card(&card.id, "good", 0.9, time::OffsetDateTime::now_utc())
             .unwrap();
         assert!(rated.memory.is_some());
         assert_eq!(rated.review_count, 1);
         let archive = db.archive().unwrap();
-        db.rate_card(&card.id, "again", 0.9, chrono::Utc::now())
+        db.rate_card(&card.id, "again", 0.9, time::OffsetDateTime::now_utc())
             .unwrap();
         let backup = dir.path().join("before.sqlite");
         db.restore(&archive, &backup).unwrap();
@@ -873,7 +893,7 @@ mod tests {
     fn restore_fixture() -> (tempfile::TempDir, Store, LearningArchive) {
         let (dir, mut db) = setup();
         let card = db.list_cards().unwrap().remove(0);
-        db.rate_card(&card.id, "good", 0.9, chrono::Utc::now())
+        db.rate_card(&card.id, "good", 0.9, time::OffsetDateTime::now_utc())
             .unwrap();
         let mut segment = db.list_segments("m").unwrap().remove(0);
         segment.translation = Some("Retained local translation".into());

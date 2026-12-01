@@ -21,10 +21,10 @@ serde_json = "1"
 rusqlite = { version = "0.43", features = ["bundled"] }
 sha2 = "0.10"
 thiserror = "2"
-chrono = { version = "0.4", features = ["serde"] }
+time.workspace = true
 uuid = { version = "1", features = ["v4", "serde"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "multipart"] }
-gcp_auth = "0.12"
+gcp_auth = "0.13"
 tokio = { version = "1", features = ["sync", "time", "rt"] }
 base64 = "0.22"
 zeroize = "1"

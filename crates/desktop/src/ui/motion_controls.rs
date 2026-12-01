@@ -387,12 +387,6 @@ struct Surface {
     default_border: bool,
     hidden: bool,
 }
-impl IntoElement for Surface {
-    type Element = Self;
-    fn into_element(self) -> Self {
-        self
-    }
-}
 impl Element for Surface {
     type RequestLayoutState = ();
     type PrepaintState = ();
@@ -524,12 +518,6 @@ struct VerticalReveal {
     progress: f32,
     from_bottom: bool,
 }
-impl IntoElement for VerticalReveal {
-    type Element = Self;
-    fn into_element(self) -> Self {
-        self
-    }
-}
 impl Element for VerticalReveal {
     type RequestLayoutState = ();
     type PrepaintState = ();
@@ -621,12 +609,6 @@ struct Wipe {
     outgoing: Option<AnyElement>,
     progress: f32,
     reverse: bool,
-}
-impl IntoElement for Wipe {
-    type Element = Self;
-    fn into_element(self) -> Self {
-        self
-    }
 }
 impl Element for Wipe {
     type RequestLayoutState = ();

@@ -215,8 +215,8 @@ pub(super) fn approval_error(
                 .into(),
         );
     }
-    if chrono::DateTime::parse_from_rfc3339(&quote.expires_at)
-        .map_or(true, |expiry| expiry.timestamp_millis() <= now)
+    if surtitle_core::datetime::parse_rfc3339(&quote.expires_at)
+        .map_or(true, |expiry| expiry.unix_millis() <= now)
     {
         return Some(
             "送信内容の有効期限が切れました。更新して再度確認してください。 / This confirmation expired. Refresh the request."
@@ -343,9 +343,9 @@ mod approval_tests {
                 &q,
                 surtitle_core::AiProvider::Vertex,
                 3,
-                chrono::DateTime::parse_from_rfc3339(&q.expires_at)
+                surtitle_core::datetime::parse_rfc3339(&q.expires_at)
                     .unwrap()
-                    .timestamp_millis()
+                    .unix_millis()
             )
             .is_some()
         );

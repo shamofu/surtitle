@@ -79,7 +79,7 @@ where
             &p,
             &key,
             &installed.install_id,
-            chrono::Utc::now().timestamp_millis(),
+            surtitle_core::datetime::now_ms(),
         )
     {
         return Ok(());
@@ -104,7 +104,7 @@ where
                 p.update_checks.insert(
                     key,
                     UpdateCheck {
-                        checked_at_ms: chrono::Utc::now().timestamp_millis(),
+                        checked_at_ms: surtitle_core::datetime::now_ms(),
                         version,
                         install_id: installed.install_id,
                     },

@@ -129,9 +129,10 @@ impl AiStore {
         let issue = JobIssue {
             code: code.into(),
             phase: phase.into(),
-            occurred_at: chrono::DateTime::from_timestamp_millis(self.now_ms())
-                .unwrap_or_default()
-                .to_rfc3339(),
+            occurred_at: surtitle_core::datetime::format_utc(
+                surtitle_core::datetime::from_unix_millis(self.now_ms())
+                    .unwrap_or(time::OffsetDateTime::UNIX_EPOCH),
+            ),
             ordinal,
             http_status,
             next_action: next_action.into(),

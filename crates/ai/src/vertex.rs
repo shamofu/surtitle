@@ -502,9 +502,9 @@ async fn execute_observed_with_io(
                 let next = retry
                     .next_retry_at
                     .as_deref()
-                    .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
+                    .and_then(|value| surtitle_core::datetime::parse_rfc3339(value).ok())
                     .ok_or(AiError::UnknownOutcome)?;
-                return Err(AiError::RetryWaiting(next.timestamp_millis()));
+                return Err(AiError::RetryWaiting(next.unix_millis()));
             }
             return Err(AiError::Provider(status));
         }

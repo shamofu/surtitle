@@ -231,7 +231,7 @@ fn zip_preview_tokens_are_single_use_and_restore_independent_audio_and_reviews()
         .unwrap();
     lock(&state.db)
         .unwrap()
-        .rate_card(&card.id, "good", 0.9, chrono::Utc::now())
+        .rate_card(&card.id, "good", 0.9, time::OffsetDateTime::now_utc())
         .unwrap();
     let archived = lock(&state.db).unwrap().archive().unwrap();
     let zip = temporary.path().join("日本語 & portable.zip");

@@ -113,10 +113,7 @@ fn cache_expires_and_manual_check_bypasses_it_without_replacing_tools() {
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         check_with(&state, true, lookup).await.unwrap();
         assert_eq!(calls.load(Ordering::SeqCst), 2);
-        for timestamp in [
-            chrono::Utc::now().timestamp_millis() - CACHE_AGE_MS,
-            i64::MAX,
-        ] {
+        for timestamp in [surtitle_core::datetime::now_ms() - CACHE_AGE_MS, i64::MAX] {
             state
                 .preferences
                 .test_value()

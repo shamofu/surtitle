@@ -56,9 +56,9 @@ impl Fixture {
     }
 
     fn advance_to(&self, when: &str) {
-        let ms = chrono::DateTime::parse_from_rfc3339(when)
+        let ms = surtitle_core::datetime::parse_rfc3339(when)
             .unwrap()
-            .timestamp_millis();
+            .unix_millis();
         self.store.clock.store(ms, Ordering::SeqCst);
     }
 
@@ -276,10 +276,15 @@ fn retry_after_is_bounded_and_invalid_headers_cannot_reduce_local_backoff() {
     let f = Fixture::new(1);
     let at = f.store.now_ms();
     assert_eq!(retry_after_delay(Some("30"), at), Some(30_000));
-    let date = chrono::DateTime::from_timestamp_millis(at + 45_000)
+    let date = surtitle_core::datetime::from_unix_millis(at + 45_000)
         .unwrap()
-        .to_rfc2822();
+        .format(&time::format_description::well_known::Rfc2822)
+        .unwrap();
     assert_eq!(retry_after_delay(Some(&date), at), Some(45_000));
+    assert_eq!(
+        retry_after_delay(Some("Sat, 31 Dec 2016 23:59:60 GMT"), 1_483_228_799_000),
+        Some(1_000),
+    );
     assert_eq!(retry_after_delay(Some("not a delay"), at), None);
     assert_eq!(
         retry_after_delay(Some("9999999999999999999999999999999"), at),
@@ -291,9 +296,9 @@ fn retry_after_is_bounded_and_invalid_headers_cannot_reduce_local_backoff() {
     assert_eq!(status.state, "deferred");
     let floor = at + 301_000;
     assert_eq!(
-        chrono::DateTime::parse_from_rfc3339(status.next_retry_at.as_deref().unwrap())
+        surtitle_core::datetime::parse_rfc3339(status.next_retry_at.as_deref().unwrap())
             .unwrap()
-            .timestamp_millis(),
+            .unix_millis(),
         floor
     );
     assert_eq!(f.store.quote(&f.quote.id).unwrap().state, "needs_review");
@@ -374,9 +379,9 @@ fn jitter_bounds_apply_to_both_retry_delays_without_exceeding_twenty_percent() {
                 .unwrap();
             assert_eq!(retry.state, "waiting");
             let next =
-                chrono::DateTime::parse_from_rfc3339(retry.next_retry_at.as_deref().unwrap())
+                surtitle_core::datetime::parse_rfc3339(retry.next_retry_at.as_deref().unwrap())
                     .unwrap()
-                    .timestamp_millis();
+                    .unix_millis();
             // The shared lane's 20/40s cooldown is stronger than
             // this individual retry's still-bounded 10/20s plus jitter floor.
             assert_eq!(
@@ -397,9 +402,10 @@ fn http_date_sets_the_persisted_retry_floor_and_reservation_time() {
     let approval = f.approve(Some(1));
     let reservation = f.reserve(&approval);
     let until = f.store.now_ms() + 45_000;
-    let date = chrono::DateTime::from_timestamp_millis(until)
+    let date = surtitle_core::datetime::from_unix_millis(until)
         .unwrap()
-        .to_rfc2822();
+        .format(&time::format_description::well_known::Rfc2822)
+        .unwrap();
     let retry = f.reject(&reservation, Some(&date));
     assert_eq!(retry.state, "waiting");
     assert_eq!(f.store.retry_not_before(&f.quote.id).unwrap(), Some(until));
@@ -407,9 +413,9 @@ fn http_date_sets_the_persisted_retry_floor_and_reservation_time() {
         matches!(f.store.reserve_next_scoped(&f.quote.id, &approval), Err(AiError::RetryWaiting(at)) if at == until)
     );
     assert_eq!(
-        chrono::DateTime::parse_from_rfc3339(retry.next_retry_at.as_deref().unwrap())
+        surtitle_core::datetime::parse_rfc3339(retry.next_retry_at.as_deref().unwrap())
             .unwrap()
-            .timestamp_millis(),
+            .unix_millis(),
         until
     );
     f.store.clock.store(until - 1, Ordering::SeqCst);

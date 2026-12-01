@@ -385,9 +385,9 @@ fn changing_the_baseline_keeps_the_provider_deadline_and_retry_authority() {
     f.store.handle_429_at(&sent, Some("35"), at, 0).unwrap();
     assert_eq!(f.lane(), (20_000, 0, at + 35_000));
     let deadline = |status: PacingStatus| {
-        chrono::DateTime::parse_from_rfc3339(&status.next_send_at.unwrap())
+        surtitle_core::datetime::parse_rfc3339(&status.next_send_at.unwrap())
             .unwrap()
-            .timestamp_millis()
+            .unix_millis()
     };
     assert_eq!(
         deadline(f.store.pacing_status(&f.quote.id).unwrap().unwrap()),
@@ -523,9 +523,9 @@ fn retry_countdown_tracks_later_shared_lane_floor_without_changing_retry_allowan
             [at + 50_000],
         )
         .unwrap();
-    let expected = chrono::DateTime::from_timestamp_millis(at + 50_000)
-        .unwrap()
-        .to_rfc3339();
+    let expected = surtitle_core::datetime::format_utc(
+        surtitle_core::datetime::from_unix_millis(at + 50_000).unwrap(),
+    );
     assert_eq!(
         f.store
             .retry_status(&f.quote.id)

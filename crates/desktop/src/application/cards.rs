@@ -59,7 +59,12 @@ pub fn rate_card_with_receipt(
 ) -> IpcResult<surtitle_core::ReviewReceipt> {
     (|| {
         let retention = state.settings()?.retention;
-        lock(&state.db)?.rate_card_with_receipt(&card_id, &rating, retention, chrono::Utc::now())
+        lock(&state.db)?.rate_card_with_receipt(
+            &card_id,
+            &rating,
+            retention,
+            time::OffsetDateTime::now_utc(),
+        )
     })()
     .map_err(err)
 }

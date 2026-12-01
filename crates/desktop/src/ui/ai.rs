@@ -2655,8 +2655,8 @@ pub(super) fn quote_content(quote: &AiQuote, cx: &gpui_kit::App) -> gpui_kit::Di
         content =
             content.child(Alert::error("quote-blocked-reason", localized(cx, reason)).small());
     }
-    if chrono::DateTime::parse_from_rfc3339(&quote.expires_at)
-        .is_ok_and(|expiry| expiry <= chrono::Utc::now())
+    if surtitle_core::datetime::parse_rfc3339(&quote.expires_at)
+        .is_ok_and(|expiry| expiry <= time::OffsetDateTime::now_utc())
     {
         content = content.child(
             Alert::error(

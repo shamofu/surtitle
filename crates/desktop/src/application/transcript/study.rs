@@ -647,7 +647,7 @@ pub async fn create_draft_selection_quote(
                 })?;
             }
             let quote = if quote.state == "prepared"
-                && quote.quote_expires_at_ms <= chrono::Utc::now().timestamp_millis()
+                && quote.quote_expires_at_ms <= surtitle_core::datetime::now_ms()
             {
                 state.ai.refresh_quote(&quote.id)?
             } else {

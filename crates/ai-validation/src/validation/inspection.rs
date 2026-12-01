@@ -63,7 +63,7 @@ pub(super) fn report(context: &Context) -> Result<Value> {
             "sourceCues":cues,"sourceAudioSha256":hash,"maxAudioSeconds":manifest.max_audio_seconds,"attempts":job_attempts,"output":context.store.response(&quote.id,0).map_err(ai_error)?}));
     }
     Ok(
-        json!({"schemaVersion":1,"evidenceKind":"provider-validation","generatedAtMs":chrono::Utc::now().timestamp_millis(),
+        json!({"schemaVersion":1,"evidenceKind":"provider-validation","generatedAtMs":context.store.now_ms(),
         "validation":context.store.validation_totals().map_err(ai_error)?,"campaigns":context.store.validation_campaigns().map_err(ai_error)?,"usage":context.store.summary().map_err(ai_error)?,"requests":requests}),
     )
 }

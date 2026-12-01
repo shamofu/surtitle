@@ -77,8 +77,8 @@ pub(crate) fn validate(selection: &DraftStudySelection, media: &Media) -> Result
             "Invalid draft study source snapshot"
         );
     }
-    let created = chrono::DateTime::parse_from_rfc3339(&selection.created_at)?;
-    let updated = chrono::DateTime::parse_from_rfc3339(&selection.updated_at)?;
+    let created = crate::datetime::parse_rfc3339(&selection.created_at)?;
+    let updated = crate::datetime::parse_rfc3339(&selection.updated_at)?;
     ensure!(updated >= created, "Invalid draft study timestamps");
     Ok(())
 }
@@ -212,8 +212,8 @@ impl Store {
         selection.timing = "manual".into();
         // A clock adjustment cannot make an existing record's history run backward.
         let timestamp = now();
-        if chrono::DateTime::parse_from_rfc3339(&timestamp)?
-            > chrono::DateTime::parse_from_rfc3339(&selection.updated_at)?
+        if crate::datetime::parse_rfc3339(&timestamp)?
+            > crate::datetime::parse_rfc3339(&selection.updated_at)?
         {
             selection.updated_at = timestamp;
         }
@@ -577,7 +577,7 @@ mod tests {
         );
         assert!(db.list_segments("media").unwrap().is_empty());
         let rated = db
-            .rate_card(&card.id, "good", 0.9, chrono::Utc::now())
+            .rate_card(&card.id, "good", 0.9, time::OffsetDateTime::now_utc())
             .unwrap();
         assert_eq!(rated.example, card.example);
         assert_eq!(std::fs::read(&audio).unwrap(), b"immutable saved audio");

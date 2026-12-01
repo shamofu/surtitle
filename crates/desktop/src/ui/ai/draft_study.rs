@@ -1545,7 +1545,7 @@ impl SelectionEditor {
             &quote,
             snapshot.settings.active_provider,
             snapshot.settings.ai_configuration_generation,
-            chrono::Utc::now().timestamp_millis(),
+            surtitle_core::datetime::now_ms(),
         ) {
             self.error = Some(error);
             return;
@@ -1935,7 +1935,7 @@ impl Render for SelectionEditor {
                     quote,
                     s.active_provider,
                     s.ai_configuration_generation,
-                    chrono::Utc::now().timestamp_millis(),
+                    surtitle_core::datetime::now_ms(),
                 )
             });
             content = content.child(quote_content(quote, cx));

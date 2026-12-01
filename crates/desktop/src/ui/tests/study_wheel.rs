@@ -158,7 +158,11 @@ mod applied {
             commands::subtitles::list_segments(&harness.state, "ui-media".into()).unwrap();
         cues[0].end_ms = 60_000;
         store.set_segments("ui-media", &cues).unwrap();
-        open_study(harness, cx);
+        // The Library's play action starts the audio clock. Wheel tests need a
+        // paused decoder at the saved position before dispatching any input.
+        harness.update(cx, |root, window, cx| {
+            root.navigate(Route::Study(media.id.clone()), window, cx)
+        });
         harness.wait(cx, "decoded paused fixture", |_, _| {
             #[cfg(windows)]
             unsafe {
@@ -171,15 +175,25 @@ mod applied {
             }
             let player = harness.state.player_state().unwrap();
             assert!(player.error.is_none(), "{:?}", player.error);
-            player.ready && player.position_ms >= 19_900
+            player.ready && player.paused && player.position_ms == media.last_position_ms
         });
         harness.host.emit(DesktopEvent::PlayerState(
             harness.state.player_state().unwrap(),
         ));
-        harness.wait_window(cx, harness.window, "enabled player", |window| {
-            window.find("play-toggle").disabled() != Some(true)
-        });
-        harness.pause_playback_at(cx, 20_000);
+        harness.wait_window(
+            cx,
+            harness.window,
+            "enabled player and transcript",
+            |window| {
+                window
+                    .try_find("play-toggle")
+                    .is_some_and(|button| button.disabled() != Some(true))
+                    && window
+                        .try_find("cue-scroll-ui-cue")
+                        .is_some_and(|row| row.visible())
+            },
+        );
+        harness.drain_callbacks(cx);
         fixture
     }
 

@@ -11,7 +11,8 @@ pub(super) async fn export_path(state: &AppState, format: &str) -> Result<Option
     Ok(rfd::AsyncFileDialog::new()
         .set_file_name(format!(
             "surtitle-{}.{}",
-            chrono::Utc::now().format("%Y%m%d"),
+            time::OffsetDateTime::now_utc()
+                .format(time::macros::format_description!("[year][month][day]"))?,
             format
         ))
         .save_file()

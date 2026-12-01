@@ -332,8 +332,8 @@ fn status(state: &str, ordinal: u32, started: u32, max: u32, next: Option<i64>) 
         },
         max_retries: max,
         next_retry_at: next
-            .and_then(chrono::DateTime::from_timestamp_millis)
-            .map(|time| time.to_rfc3339()),
+            .and_then(surtitle_core::datetime::from_unix_millis)
+            .map(surtitle_core::datetime::format_utc),
     }
 }
 
@@ -347,8 +347,12 @@ fn retry_after_delay(header: Option<&str>, at: i64) -> Option<u64> {
     if raw.bytes().all(|byte| byte.is_ascii_digit()) {
         return Some(raw.parse::<u64>().unwrap_or(u64::MAX).saturating_mul(1000));
     }
-    let date = chrono::DateTime::parse_from_rfc2822(raw).ok()?;
-    Some(date.timestamp_millis().saturating_sub(at).max(0) as u64)
+    let date =
+        time::OffsetDateTime::parse(raw, &time::format_description::well_known::Rfc2822).ok()?;
+    // HTTP dates have whole-second precision. The parser represents a leap
+    // second as :59.999999999, so round up to honor the provider's deadline.
+    let deadline_ms = (date.unix_timestamp() + i64::from(date.nanosecond() != 0)) * 1000;
+    Some(deadline_ms.saturating_sub(at).max(0) as u64)
 }
 
 fn retry_delay(started: u32, jitter: u32) -> u64 {

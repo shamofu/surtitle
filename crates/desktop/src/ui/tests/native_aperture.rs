@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::*;
-use gpui_kit::{ContentMask, NativeAperture, Quad, ScaledPixels, Scene, canvas, fill, rgb};
+use gpui_kit::{
+    ContentMask, NativeAperture, PrimitiveBatch, Quad, ScaledPixels, Scene, canvas, fill, rgb,
+};
 
 const BEFORE: u32 = 0x132435;
 const AFTER: u32 = 0x465768;
@@ -16,7 +18,7 @@ impl Render for ApertureCanvas {
                 let bounds = Bounds::new(point(px(10.2), px(20.2)), size(px(100.4), px(80.6)));
                 let clip = Bounds::new(point(px(15.3), px(25.1)), size(px(90.4), px(60.6)));
                 window.with_content_mask(Some(ContentMask { bounds: clip }), |window| {
-                    window.paint_layer(bounds, |window| {
+                    window.paint_layer(|window| {
                         window.paint_quad(fill(bounds, rgb(BEFORE)));
                         window.paint_native_aperture(bounds);
                         window.paint_quad(fill(bounds, rgb(AFTER)));
@@ -38,13 +40,6 @@ fn coordinates(bounds: Bounds<ScaledPixels>) -> [f32; 4] {
     ]
 }
 
-fn colored_quad(quads: &[Quad], color: u32) -> &Quad {
-    quads
-        .iter()
-        .find(|quad| quad.background.as_solid() == Some(rgb(color).into()))
-        .expect("painted marker quad")
-}
-
 #[gpui_kit::test]
 fn native_aperture_canvas_keeps_clip_and_overlay_order_at_three_dpi_scales(
     cx: &mut TestAppContext,
@@ -64,10 +59,7 @@ fn native_aperture_canvas_keeps_clip_and_overlay_order_at_three_dpi_scales(
             let aperture = apertures[0];
             assert_eq!(coordinates(aperture.bounds), bounds);
             assert_eq!(coordinates(aperture.content_mask.bounds), clip);
-            let quads = window.painted_quads();
-            assert!(colored_quad(&quads, BEFORE).order < aperture.order);
-            assert!(aperture.order < colored_quad(&quads, AFTER).order);
-            assert!(colored_quad(&quads, AFTER).order < colored_quad(&quads, OUTSIDE_LAYER).order);
+            assert_scene_order(window.rendered_scene());
         });
     }
 }
@@ -98,18 +90,36 @@ fn aperture(bounds: Bounds<ScaledPixels>) -> NativeAperture {
 
 fn assert_scene_order(scene: &Scene) {
     assert_eq!(scene.native_apertures.len(), 1);
-    let cutout = scene.native_apertures[0].order;
-    let before = colored_quad(&scene.quads, BEFORE).order;
-    let after = colored_quad(&scene.quads, AFTER).order;
-    let outside = colored_quad(&scene.quads, OUTSIDE_LAYER).order;
-    assert!(before < cutout && cutout < after && after < outside);
+    // The renderer processes batches in order. GPUI can place multiple
+    // overlapping quads in one batch and preserves their insertion order.
+    let mut markers = Vec::new();
+    for batch in scene.batches() {
+        match batch {
+            PrimitiveBatch::Quads(range) => {
+                for quad in &scene.quads[range] {
+                    if let Some(color) = [BEFORE, AFTER, OUTSIDE_LAYER]
+                        .into_iter()
+                        .find(|&color| quad.background.as_solid() == Some(rgb(color).into()))
+                    {
+                        markers.push(Some(color));
+                    }
+                }
+            }
+            PrimitiveBatch::NativeApertures(range) => markers.extend(range.map(|_| None)),
+            _ => {}
+        }
+    }
+    assert_eq!(
+        markers,
+        [Some(BEFORE), None, Some(AFTER), Some(OUTSIDE_LAYER)]
+    );
 }
 
 #[test]
 fn native_aperture_cached_scene_replays_barriers_and_clear_resets_them() {
     let bounds = scaled_bounds(10., 20., 100., 80.);
     let mut source = Scene::default();
-    source.push_layer(bounds);
+    source.push_layer();
     source.insert_primitive(quad(bounds, BEFORE));
     source.insert_primitive(aperture(bounds));
     source.insert_primitive(quad(bounds, AFTER));
@@ -142,7 +152,7 @@ fn native_aperture_cached_scene_replays_barriers_and_clear_resets_them() {
 fn native_aperture_barrier_preserves_later_relative_orders_and_ignores_empty_clip() {
     let bounds = scaled_bounds(10., 20., 100., 80.);
     let mut scene = Scene::default();
-    scene.push_layer(bounds);
+    scene.push_layer();
     scene.insert_primitive(quad(bounds, BEFORE));
     scene.insert_primitive(aperture(bounds));
     scene.pop_layer();
@@ -150,11 +160,6 @@ fn native_aperture_barrier_preserves_later_relative_orders_and_ignores_empty_cli
     scene.insert_primitive(quad(bounds, OUTSIDE_LAYER));
     scene.finish();
     assert_scene_order(&scene);
-    assert_eq!(
-        colored_quad(&scene.quads, OUTSIDE_LAYER).order,
-        colored_quad(&scene.quads, AFTER).order + 1,
-        "a barrier must offset raw overlap orders rather than collapse them to one floor"
-    );
 
     scene.clear();
     scene.insert_primitive(quad(bounds, BEFORE));
