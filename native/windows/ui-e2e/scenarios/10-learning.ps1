@@ -10,7 +10,13 @@ if ($previewError = Find-Ui -Id source-error) {
     throw "Candidate audio preview failed: $($previewError.Current.Name)"
 }
 Click-Ui -Id save-source -Enabled
-Click-Ui -Id notebook-review -Enabled -Seconds 150
+$review = Wait-UiState {
+    if ($saveError = Find-Ui -Id source-error) {
+        throw "Candidate save failed: $($saveError.Current.Name)"
+    }
+    Find-Ui -Id notebook-review -Enabled
+} 'the saved candidate to be available for review' 150
+Click-Ui -Element $review
 
 # An answer must be revealed before it can be rated. Undoing the rating must
 # restore the same card, and the second rating must advance to completion.

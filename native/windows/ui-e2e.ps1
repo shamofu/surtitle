@@ -20,6 +20,7 @@ $script:FixtureSecond = Join-Path $runDirectory 'Second lesson.mp4'
 $script:UiApp = $null
 $script:StepName = 'startup'
 $script:Results = [Collections.Generic.List[object]]::new()
+$failure = $null
 $null = New-Item -ItemType Directory -Path $runDirectory, $script:EvidenceDir
 
 function Start-UiApp {
@@ -74,73 +75,31 @@ function Restart-UiApp {
 
 function Save-UiFailureEvidence {
     if (!$script:UiApp -or $script:UiApp.HasExited) { return }
-    $window = Get-AppWindow
-    if (!$window) { return }
-    $fileDialog = Get-FileDialog
-    if ($fileDialog) {
-        # OS dialogs can show the runner's unrelated recently used files.
-        $fileDialog.FindAll([Windows.Automation.TreeScope]::Descendants, [Windows.Automation.Condition]::TrueCondition) |
-            Where-Object { $_.Current.ControlType.ProgrammaticName -in 'ControlType.Edit','ControlType.ComboBox','ControlType.SplitButton','ControlType.Button' } |
-            ForEach-Object { "$($_.Current.ControlType.ProgrammaticName) $($_.Current.AutomationId) | enabled=$($_.Current.IsEnabled)" } |
-            Set-Content (Join-Path $script:EvidenceDir 'window.txt')
-        return
+    # A stalled UIA provider or PrintWindow can block a thread indefinitely.
+    $info = [Diagnostics.ProcessStartInfo]::new((Join-Path $PSHOME 'pwsh.exe'))
+    $info.UseShellExecute = $false
+    $info.CreateNoWindow = $true
+    foreach ($arg in @('-NoProfile', '-NonInteractive', '-STA', '-File',
+        (Join-Path $PSScriptRoot 'ui-e2e/capture-failure.ps1'),
+        $script:UiApp.Id, $script:UiExe, $script:EvidenceDir)) {
+        $info.ArgumentList.Add([string]$arg)
     }
-    $candidates = [Collections.Generic.List[Windows.Automation.AutomationElement]]::new()
-    $candidates.Add($window)
-    if ([SurtitleUiDesktop]::ForegroundPid() -eq $script:UiApp.Id) {
-        $foreground = [SurtitleUiDesktop]::GetForegroundWindow()
-        $active = [Windows.Automation.AutomationElement]::FromHandle($foreground)
-        if ($active) { $candidates.Add($active) }
-    }
-    $isWindow = [Windows.Automation.PropertyCondition]::new(
-        [Windows.Automation.AutomationElement]::ControlTypeProperty, [Windows.Automation.ControlType]::Window)
-    foreach ($topLevel in Get-AppWindows) {
-        foreach ($owned in $topLevel.FindAll([Windows.Automation.TreeScope]::Subtree, $isWindow)) {
-            $candidates.Add($owned)
+    $capture = [Diagnostics.Process]::Start($info)
+    try {
+        if (!$capture.WaitForExit(10000)) {
+            $capture.Kill($true)
+            Write-Warning 'Window capture exceeded 10 seconds.'
+        } elseif ($capture.ExitCode -ne 0) {
+            Write-Warning "Window capture exited with code $($capture.ExitCode)."
         }
-    }
-    $seen = [Collections.Generic.HashSet[int]]::new()
-    foreach ($candidate in $candidates) {
-        $c = $candidate.Current
-        # Only named GPUI windows of the owned fixture, never Explorer, IME
-        # popups or common dialogs. Keep one main and at most two dialog crops.
-        if ($c.ProcessId -ne $script:UiApp.Id -or $c.Name -notmatch '^Surtitle(?:$| · )' -or
-            ![SurtitleUiDesktop]::IsWindowVisible([IntPtr]$c.NativeWindowHandle) -or !$seen.Add($c.NativeWindowHandle)) { continue }
-        $stem = if ($seen.Count -eq 1) { 'window' } else { "dialog-$($seen.Count - 1)" }
-        Save-UiWindowSnapshot $candidate $stem
-        if ($seen.Count -ge 3) { break }
+    } finally {
+        $capture.Dispose()
     }
 }
 
-function Save-UiWindowSnapshot($Window, [string]$Stem) {
-    $controls = $window.FindAll([Windows.Automation.TreeScope]::Descendants, [Windows.Automation.Condition]::TrueCondition)
-    & {
-        "Window: $($window.Current.Name)"
-        foreach ($element in $controls) {
-            $c = $element.Current
-            if ($c.IsPassword -or $c.ControlType.ProgrammaticName -eq 'ControlType.Edit') {
-                "$($c.ControlType.ProgrammaticName) $($c.AutomationId)"
-            } else {
-                "$($c.ControlType.ProgrammaticName) $($c.AutomationId) | $($c.Name)"
-            }
-        }
-    } | Set-Content -LiteralPath (Join-Path $script:EvidenceDir "$Stem.txt")
-    $size = $window.Current.BoundingRectangle
-    if ($size.Width -le 0 -or $size.Height -le 0 -or $size.Width -gt 8192 -or $size.Height -gt 8192) { return }
-    $bitmap = [Drawing.Bitmap]::new([int]$size.Width, [int]$size.Height)
-    $graphics = [Drawing.Graphics]::FromImage($bitmap)
-    $dc = $graphics.GetHdc()
-    try {
-        if ([SurtitleUiDesktop]::PrintWindow([IntPtr]$window.Current.NativeWindowHandle, $dc, 2)) {
-            $graphics.ReleaseHdc($dc)
-            $dc = [IntPtr]::Zero
-            $bitmap.Save((Join-Path $script:EvidenceDir "$Stem.png"), [Drawing.Imaging.ImageFormat]::Png)
-        }
-    } finally {
-        if ($dc -ne [IntPtr]::Zero) { $graphics.ReleaseHdc($dc) }
-        $graphics.Dispose()
-        $bitmap.Dispose()
-    }
+function Save-UiScenarioResults {
+    ConvertTo-Json -InputObject ($script:Results.ToArray()) |
+        Set-Content -LiteralPath (Join-Path $script:EvidenceDir 'scenarios.json')
 }
 
 function Invoke-UiStory([string]$Name, [scriptblock]$Run) {
@@ -231,19 +190,38 @@ try {
         Invoke-UiStory 'ai-fault-recovery' { Test-UiFaultRecovery }
         Stop-UiApp
     }
+    Save-UiScenarioResults
 } catch {
-    Write-Warning "Native scenario failed during '$script:StepName'. Evidence: $script:EvidenceDir"
+    $failure = [ordered]@{
+        scenario = $script:StepName
+        message = $_.Exception.Message
+        script = $_.InvocationInfo.ScriptName
+        line = $_.InvocationInfo.ScriptLineNumber
+        stack = $_.ScriptStackTrace
+    }
+    Write-Warning "Native scenario '$script:StepName' failed: $($failure.message)`n$($failure.stack)"
+    try {
+        $failure | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $script:EvidenceDir 'failure.json')
+        Save-UiScenarioResults
+    } catch {
+        Write-Warning "Could not write failure details: $_"
+    }
     try { Save-UiFailureEvidence } catch { Write-Warning "Could not capture window: $_" }
     throw
 } finally {
-    if ($script:UiApp -and !$script:UiApp.HasExited) {
-        # A failing dialog may still be modal. Terminate only this owned process tree.
-        $script:UiApp.Kill($true)
-        $null = $script:UiApp.WaitForExit(10000)
+    try {
+        if ($script:UiApp -and !$script:UiApp.HasExited) {
+            # A failing dialog may still be modal. Terminate only this owned process tree.
+            $script:UiApp.Kill($true)
+            $null = $script:UiApp.WaitForExit(10000)
+        }
+        if ($script:UiExe -and (Test-Path -LiteralPath $script:UiExe)) {
+            Remove-Item -LiteralPath $script:UiExe
+        }
+    } catch {
+        if (!$failure) { throw }
+        Write-Warning "Could not clean up the UI fixture: $_"
+    } finally {
+        Pop-Location
     }
-    if ($script:UiExe -and (Test-Path -LiteralPath $script:UiExe)) {
-        Remove-Item -LiteralPath $script:UiExe
-    }
-    ConvertTo-Json -InputObject ($script:Results.ToArray()) | Set-Content -LiteralPath (Join-Path $script:EvidenceDir 'scenarios.json')
-    Pop-Location
 }
