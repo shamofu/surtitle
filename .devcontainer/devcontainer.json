@@ -1,8 +1,9 @@
 {
   "name": "Surtitle • Ubuntu 24.04",
   "build": {
-    "dockerfile": "Dockerfile",
-    "context": ".."
+    "dockerfile": "../native/build/Dockerfile",
+    "context": "..",
+    "target": "devcontainer"
   },
   "containerUser": "vscode",
   "remoteUser": "vscode",

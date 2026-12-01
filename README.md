@@ -55,7 +55,7 @@ Build output and staged resources live under `work/` (`CARGO_TARGET_DIR = "work/
 
 ## CI and releases
 
-The **Test and release** workflow runs for pushes and PRs to `main` and pushes of `v*` tags. Linux and Windows Rust checks run alongside the native dependency build. Once its DLL and source archive are ready, Windows runtime and desktop UI tests run in parallel with installer packaging. The aggregate `ci` check requires all five jobs to succeed.
+The **Test and release** workflow runs for pushes and PRs to `main` and pushes of `v*` tags. Linux checks and the native dependency build start in parallel. Once the native DLL and source archive are ready, one Windows runner runs the Rust checks, native integration tests, and desktop UI tests in sequence so Cargo can reuse builds in `work/target`. Installer packaging runs alongside the Windows tests with its own release build. The aggregate `ci` check requires all four jobs to succeed.
 
 Only a stable `vX.Y.Z` tag matching the application version and a commit in `main` history can publish, after that tag's required CI jobs succeed. Publication uses artifacts from the same workflow run and verifies the remote tag still identifies the tested commit. Release notes use GitHub CLI's standard generated notes. Published versions and assets are not replaced; Windows installers are unsigned.
 

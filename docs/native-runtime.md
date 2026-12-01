@@ -6,6 +6,7 @@ The Windows x64 payload contains source-built `mpv-2.dll` and official CPU ONNX 
 
 | Input | Authoritative definition |
 | --- | --- |
+| Ubuntu 24.04 build image | The `ubuntu-base` stage in the [shared Dockerfile](../native/build/Dockerfile) pins the multi-platform image index for the native build, Linux test FFmpeg and the Dev Container. |
 | mpv, FFmpeg, dav1d and other libmpv sources | [sources.json](../native/build/sources.json): repository, ref, fixed commit, archive SHA-256 and child destinations. Acquisition derives URLs and filenames. |
 | Official ORT runtime, libmpv location, notices, Silero and VC Runtime | [runtime-windows-x64.json](../native/runtime-windows-x64.json). libmpv `sourceId` refers to the source catalog; its display version is not a second source selector. |
 | Rust toolchain and compiler minimum | [rust-toolchain.toml](../rust-toolchain.toml) and `rust-version` in [Cargo.toml](../Cargo.toml). |

@@ -3,7 +3,6 @@
 
 # Byte-bound inputs retain original bytes on all hosts.
 /.cargo/config.toml -text
-/.devcontainer/Dockerfile -text
 /.devcontainer/README.md -text
 /.devcontainer/devcontainer.json -text
 /.dockerignore -text

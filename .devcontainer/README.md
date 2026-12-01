@@ -1,6 +1,6 @@
 # Development container
 
-The optional Ubuntu 24.04 environment supports shared Rust and GPUI compilation with conservative defaults compatible with both Docker and `wslc`. It installs the Rust toolchain from `rust-toolchain.toml`, `cargo-nextest` from `.config/nextest.toml` and `cargo-deny`, and builds `ffmpeg`/`ffprobe` from the pinned source in `native/build/sources.json` (whose `ffmpeg-export` stage is also reused by Linux CI). Windows libmpv rendering, DPAPI, native input, and NSIS packaging require Windows.
+The optional Ubuntu 24.04 environment supports Rust and GPUI compilation with Docker and `wslc`. It uses the `devcontainer` target in the [shared Dockerfile](../native/build/Dockerfile). Ubuntu's `rustup` package installs the toolchain selected by `rust-toolchain.toml`. The image also includes `cargo-deny`, the `cargo-nextest` version from `.config/nextest.toml` and the same source-built `ffmpeg` and `ffprobe` that Linux CI obtains from the `ffmpeg-export` target. Windows libmpv rendering, DPAPI, native input, and NSIS packaging require Windows.
 
 ## Open the workspace
 
@@ -23,7 +23,7 @@ Follow the container-operation rules for the current machine.
 The image and `devcontainer.json` apply container defaults that remain compatible with both Docker and `wslc` (avoiding Docker-only flags such as `--security-opt`, `--read-only`, `--pids-limit`, or `--init` that `wslc` does not accept):
 
 - **Non-root default with `sudo` for `apt-get`**: Built from minimal `ubuntu:24.04` without SSH or cloud CLIs. Container processes run as non-root `vscode` by default with standard container capabilities so `sudo apt-get` works inside the container (`/etc/sudoers.d/vscode` grants passwordless `sudo`). Root login is password-locked, and setuid/setgid bits are stripped from all binaries except `/usr/bin/sudo`.
-- **Root-owned preinstalled toolchain**: `RUSTUP_HOME` (`/usr/local/rustup`), Rust/Cargo binaries (`/usr/local/cargo/bin`), and `ffmpeg`/`ffprobe` (`/usr/local/bin`) are root-owned and read-only to normal `vscode` processes; writable Cargo caches live separately in `CARGO_HOME=/workspaces/surtitle/work/cargo-home`.
+- **Root-owned preinstalled toolchain.** The Rust command proxies in `/usr/bin`, installed toolchain in `/usr/local/rustup`, Cargo extensions in `/usr/local/cargo/bin` and FFmpeg tools in `/usr/local/bin` are read-only to normal `vscode` processes. Cargo writes its cache to `CARGO_HOME=/workspaces/surtitle/work/cargo-home`.
 - **Resource bounds**: `runArgs` sets `--ulimit=nofile=1024:8192`, `--ulimit=nproc=2048:4096`, and a bounded `--tmpfs=/tmp:rw,nosuid,nodev,exec,size=2g` (`exec` is required for test fixtures compiled in `TempDir`). Apply host-level CPU/memory caps via `.wslconfig` (for wslc) or Docker engine settings.
 - **Reduced credential exposure**: `remoteEnv` clears `SSH_AUTH_SOCK` and sets `GIT_TERMINAL_PROMPT=0` / `GCM_INTERACTIVE=never`, and `/etc/gitconfig` clears system credential helpers.
 

@@ -28,7 +28,7 @@ jobs:
       CARGO_BUILD_JOBS: 4
       LIBGL_ALWAYS_SOFTWARE: 1
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
       - name: Validate version and release tag
@@ -130,13 +130,14 @@ jobs:
 
           source = next(s for s in read_sources(pathlib.Path("."))["sources"] if s["id"] == "ffmpeg")
           version = source["ref"].removeprefix("n")
-          dockerfile = pathlib.Path(".devcontainer/Dockerfile").read_text(encoding="utf-8")
+          dockerfile = pathlib.Path("native/build/Dockerfile").read_text(encoding="utf-8")
+          # The shared base and FFmpeg stages precede the other build targets.
           match = re.search(
-              r"(?ms)^FROM [^\n]+ AS ffmpeg-build\n.*?^FROM scratch AS ffmpeg-export\n.*?(?=^FROM |\Z)",
+              r"(?ms)\A.*?^FROM scratch AS ffmpeg-export\n.*?(?=^FROM |\Z)",
               dockerfile,
           )
           if not match:
-              raise SystemExit("Missing ffmpeg-build/ffmpeg-export stages in .devcontainer/Dockerfile.")
+              raise SystemExit("Missing ffmpeg-export stage in native/build/Dockerfile.")
           digest = hashlib.sha256()
           digest.update(json.dumps({
               "ref": source["ref"],
@@ -153,7 +154,7 @@ jobs:
           PY
       - name: Cache pinned test FFmpeg
         id: ffmpeg-cache
-        uses: actions/cache@v6.1.0
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             work/ci-ffmpeg/ffmpeg
@@ -167,7 +168,7 @@ jobs:
         uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7.3.0
         with:
           context: .
-          file: .devcontainer/Dockerfile
+          file: native/build/Dockerfile
           target: ffmpeg-export
           provenance: false
           outputs: type=local,dest=work/ci-ffmpeg
@@ -188,25 +189,24 @@ jobs:
           cargo nextest run -p surtitle --lib --features e2e-test --locked --profile required --run-ignored only --ignore-default-filter --no-tests fail -E 'test(=application::media_tools::card_audio::tests::installed_ffmpeg_preserves_native_rate_wav_tail_without_padding) | test(=application::media_tools::card_audio::tests::installed_ffmpeg_preserves_source_clock_and_cleans_failed_outputs) | test(=ui::tests::notebook_flow::watch_capture_promote_review_and_return)'
           cargo nextest run -p surtitle-tools --lib --locked --profile required --run-ignored only --ignore-default-filter --no-tests fail -E 'test(=command::tests::multitrack_extraction_preserves_selected_stream)'
           cargo nextest run -p surtitle-ai --lib --no-default-features --locked --profile required --run-ignored only --ignore-default-filter --no-tests fail -E 'test(=prepare::encoding::file_tests::openai_file_real_encoding_splits_only_oversized_files_and_preserves_pcm)'
-      - uses: actions/upload-artifact@v7.0.1
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         if: always()
         with:
           name: linux-evidence-${{ github.sha }}
           path: work/test-results/
           if-no-files-found: ignore
   windows:
-    if: github.event.deleted != true
+    needs: [native-build]
     runs-on: windows-2025
     timeout-minutes: 120
     defaults: &windows-defaults
       run:
         shell: pwsh -NoProfile -Command "$ErrorActionPreference = 'Stop'; $PSNativeCommandUseErrorActionPreference = $true; & '{0}'"
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - *read-tool-versions
       - *install-rust-checks
-      - &install-nextest
-        uses: taiki-e/install-action@1168f6810a3cb30a3514bf5756a3b7f0422c6df8 # v2.87.28
+      - uses: taiki-e/install-action@1168f6810a3cb30a3514bf5756a3b7f0422c6df8 # v2.87.28
         with:
           tool: cargo-nextest@${{ steps.tools.outputs.nextest }}
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
@@ -237,36 +237,13 @@ jobs:
           cargo test -p surtitle-ai --no-default-features --locked --doc
       - name: Rust lint
         run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
-      - uses: actions/upload-artifact@v7.0.1
-        if: always()
-        with:
-          name: windows-rust-evidence-${{ github.sha }}
-          path: work/test-results/
-          if-no-files-found: ignore
-  windows-native:
-    needs: [native-build]
-    runs-on: windows-2025
-    timeout-minutes: 120
-    defaults: *windows-defaults
-    steps:
-      - uses: actions/checkout@v7.0.1
-      - *read-tool-versions
-      - &install-rust
-        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
-        with:
-          toolchain: ${{ steps.tools.outputs.rust }}
-      - *install-nextest
       - &download-native-build
-        uses: actions/download-artifact@v8.0.1
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
           name: native-build-${{ github.sha }}
           path: work/native-ci-artifact/
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-        with:
-          key: windows-2025-native-debug
-          workspaces: . -> work/target
       - name: Cache ONNX Runtime archive
-        uses: actions/cache@v6.1.0
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: work/native-cache/onnxruntime-1.29.0/microsoft.ml.onnxruntime.1.29.0.zip
           key: ort-windows-1.29.0-nuget
@@ -275,7 +252,7 @@ jobs:
           pwsh native/windows/native-prepare.ps1 -WithDevModel
           pwsh native/windows/native-smoke.ps1
       - name: Cache pinned test FFmpeg archive
-        uses: actions/cache@v6.1.0
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: work/ci-ffmpeg/ffmpeg-9.0.2-essentials_build.zip
           key: test-ffmpeg-windows-9.0.2
@@ -310,7 +287,7 @@ jobs:
       - name: Drive the desktop from the Windows file picker through study and review
         timeout-minutes: 30
         run: pwsh -NoProfile -STA -File native/windows/ui-e2e.ps1
-      - uses: actions/upload-artifact@v7.0.1
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         if: always()
         with:
           name: windows-evidence-${{ github.sha }}
@@ -324,13 +301,15 @@ jobs:
     timeout-minutes: 60
     defaults: *windows-defaults
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Verify the system VC runtime before building the installer
         run: |
           & "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File native/vc-prerequisite.ps1 -CheckOnly
           if ($LASTEXITCODE -ne 0) { throw 'The package runner failed the VC runtime prerequisite check.' }
       - *read-tool-versions
-      - *install-rust
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: ${{ steps.tools.outputs.rust }}
       - uses: taiki-e/install-action@1168f6810a3cb30a3514bf5756a3b7f0422c6df8 # v2.87.28
         with:
           tool: cargo-about@0.9.2
@@ -344,7 +323,7 @@ jobs:
             work/target/debug
             work/target/release
       - name: Cache pinned NSIS archive
-        uses: actions/cache@v6.1.0
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: work/tools/nsis/nsis-3.11.zip
           key: nsis-windows-3.11
@@ -373,7 +352,7 @@ jobs:
           if ($actualVersion -ne "v$version") { throw "Expected NSIS v$version, got $actualVersion" }
           "SURTITLE_NSIS_COMPILER=$makensis" | Out-File -LiteralPath $env:GITHUB_ENV -Append -Encoding utf8
       - name: Cache ONNX Runtime archive
-        uses: actions/cache@v6.1.0
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: work/native-cache/onnxruntime-1.29.0/microsoft.ml.onnxruntime.1.29.0.zip
           key: ort-windows-1.29.0-nuget
@@ -383,14 +362,14 @@ jobs:
           New-Item -ItemType Directory -Path work/artifacts/release -Force | Out-Null
           Copy-Item -Path work/target/release/bundle/nsis/*_x64-setup.exe -Destination work/artifacts/release/ -Force
           Copy-Item -LiteralPath work/native-ci-artifact/libmpv-source.tar.gz -Destination work/artifacts/release/ -Force
-      - uses: actions/upload-artifact@v7.0.1
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: release-${{ github.sha }}
           path: work/artifacts/release/
           if-no-files-found: error
   ci:
     name: ci
-    needs: [native-build, linux, windows, windows-native, package]
+    needs: [native-build, linux, windows, package]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -398,7 +377,7 @@ jobs:
       - name: Require every validation job to succeed
         env:
           RESULTS: ${{ toJSON(needs) }}
-        run: jq -e 'length == 5 and all(.[]; .result == "success")' <<< "$RESULTS"
+        run: jq -e 'length == 4 and all(.[]; .result == "success")' <<< "$RESULTS"
   publish:
     needs: [ci]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && github.event.deleted != true
@@ -406,10 +385,10 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
-      - uses: actions/download-artifact@v8.0.1
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
           name: release-${{ github.sha }}
           path: work/artifacts/release/
