@@ -13,6 +13,10 @@ allow = ["GPL-3.0-or-later", "LGPL-2.1-or-later", "LGPL-3.0-or-later", "MIT", "A
 crate = "xxhash-rust"
 allow = ["BSL-1.0"]
 
+[[licenses.exceptions]]
+crate = "libfuzzer-sys"
+allow = ["NCSA"]
+
 [bans]
 multiple-versions = "allow"
 wildcards = "deny"
