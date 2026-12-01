@@ -1,0 +1,37 @@
+name: Security / Subtitle fuzzing
+
+on:
+  pull_request:
+    branches: [main]
+    paths: &fuzz-paths
+      - '.github/workflows/fuzz.yml'
+      - '.cargo/config.toml'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'crates/core/**'
+      - 'fuzz/**'
+  push:
+    branches: [main]
+    paths: *fuzz-paths
+
+permissions:
+  contents: read
+
+jobs:
+  subtitles:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: fuzz
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install cargo-fuzz
+        run: cargo install cargo-fuzz --version 0.13.2 --locked
+      - name: Fuzz the subtitle parser
+        run: |
+          mkdir -p ../work/test-results/fuzz/corpus
+          cargo fuzz-subtitles
+          git diff --exit-code -- ../Cargo.lock

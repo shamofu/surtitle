@@ -61,13 +61,17 @@ fn strip_ass_overrides(input: &str) -> String {
     out
 }
 
+fn strip_prefix_ignore_ascii_case<'a>(input: &'a str, prefix: &str) -> Option<&'a str> {
+    let (head, tail) = input.split_at_checked(prefix.len())?;
+    head.eq_ignore_ascii_case(prefix).then_some(tail)
+}
+
 fn find_closing_tag(haystack: &str, name: &str) -> Option<usize> {
     let mut offset = 0;
     while let Some(pos) = haystack[offset..].find("</") {
         let start = offset + pos;
         let after = &haystack[start + 2..];
-        if after.len() > name.len() && after[..name.len()].eq_ignore_ascii_case(name) {
-            let tail = &after[name.len()..];
+        if let Some(tail) = strip_prefix_ignore_ascii_case(after, name) {
             let trimmed = tail.trim_start_matches(|c: char| c.is_ascii_whitespace());
             if trimmed.starts_with('>') {
                 let consumed = after.len() - trimmed.len() + 1;
@@ -86,12 +90,8 @@ fn strip_ruby_annotations(input: &str) -> String {
         out.push_str(&rest[..pos]);
         let after = &rest[pos + 1..];
         let matched = ["rt", "rp"].into_iter().find(|name| {
-            after.len() > name.len()
-                && after[..name.len()].eq_ignore_ascii_case(name)
-                && after[name.len()..]
-                    .chars()
-                    .next()
-                    .is_some_and(|c| c == '>' || c.is_ascii_whitespace())
+            strip_prefix_ignore_ascii_case(after, name)
+                .is_some_and(|tail| tail.starts_with(|c: char| c == '>' || c.is_ascii_whitespace()))
         });
         if let Some(name) = matched
             && let Some(open_end) = after.find('>')
@@ -174,12 +174,12 @@ fn decode_entities(input: &str) -> String {
             ("&rlm;", ""),
         ]
         .into_iter()
-        .find(|(entity, _)| {
-            after.len() >= entity.len() && after[..entity.len()].eq_ignore_ascii_case(entity)
+        .find_map(|(entity, replacement)| {
+            strip_prefix_ignore_ascii_case(after, entity).map(|tail| (replacement, tail))
         });
-        if let Some((entity, replacement)) = matched {
+        if let Some((replacement, tail)) = matched {
             out.push_str(replacement);
-            rest = &after[entity.len()..];
+            rest = tail;
         } else {
             out.push('&');
             rest = &after[1..];
@@ -324,6 +324,18 @@ mod tests {
             })
             .collect();
         assert_eq!(parse(&input, "six-hour").unwrap().len(), 20_000);
+    }
+
+    #[test]
+    fn japanese_cue_preserves_literal_markup_and_decodes_known_markup() {
+        assert_eq!(
+            clean_cue_text("<曲名>春&夏の歌</曲名> &AMP; 秋"),
+            "<曲名>春&夏の歌</曲名> & 秋"
+        );
+        assert_eq!(
+            clean_cue_text("<ruby>空<RT><読み>そら</読み></rT></ruby>の色"),
+            "空の色"
+        );
     }
 
     #[test]

@@ -7402,6 +7402,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "surtitle-core-fuzz"
+version = "0.0.0"
+dependencies = [
+ "libfuzzer-sys",
+ "surtitle-core",
+]
+
+[[package]]
 name = "surtitle-tools"
 version = "0.2.0"
 dependencies = [

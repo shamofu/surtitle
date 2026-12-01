@@ -38,6 +38,18 @@ Verify the production dependency graph (`surtitle --no-default-features`) exclud
 
 Before publishing platform-dependent Rust changes, run the build, workspace tests and strict Clippy on both Windows and Linux; the [Dev Container](../.devcontainer/README.md) provides the Linux environment. On Windows, also run `cargo test -p gpui-pre-windows --lib --locked` (`patches/gpui-pre-windows` and `patches/gpui-pre` are in `workspace.exclude`).
 
+### Subtitle parser fuzzing
+
+On Linux x86-64, use the `cargo-fuzz` version from the [fuzz workflow](../.github/workflows/fuzz.yml). In the Dev Container, set `RUSTUP_HOME="$PWD/work/rustup-fuzz"` from the repository root and add `$CARGO_HOME/bin` to `PATH` before installing it. Run from the repository root:
+
+```sh
+cd fuzz
+mkdir -p ../work/test-results/fuzz/corpus
+cargo fuzz-subtitles
+```
+
+The fuzz directory selects its pinned Rust nightly. The target uses the workspace lockfile and starts with Japanese SRT and WebVTT seeds. Each run spends 60 seconds checking parsing, positive cue durations, and start-time order. Local runs keep generated inputs and failure artifacts under `work/test-results/fuzz/`.
+
 ## Isolated native development checks
 
 Fixture-enabled development builds (`cargo build -p surtitle --features e2e-test --locked`) require an explicit absolute `SURTITLE_E2E_DATA_DIR` and refuse startup without it. Never point a fixture build or `cargo run -p surtitle-core --example seed_fixture` at normal `%LOCALAPPDATA%\app.surtitle.desktop` learning data.

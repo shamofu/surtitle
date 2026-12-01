@@ -1,0 +1,7 @@
+[alias]
+fuzz-subtitles = [
+    "fuzz", "run", "--fuzz-dir", ".", "--target-dir", "../work/target/fuzz",
+    "--features", "libfuzzer-sys/link_libfuzzer", "subtitle_parse",
+    "../work/test-results/fuzz/corpus", "seeds/subtitle_parse", "--",
+    "-max_total_time=60", "-artifact_prefix=../work/test-results/fuzz/",
+]
