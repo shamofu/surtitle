@@ -156,17 +156,13 @@ impl SettingsView {
             if custom {
                 super::super::motion::DISCLOSE_ENTER
             } else {
-                super::super::motion::DISCLOSE_EXIT
+                std::time::Duration::ZERO
             },
-            if custom {
-                super::super::motion::entering_easing()
-            } else {
-                super::super::motion::exiting_easing()
-            },
+            super::super::motion::entering_easing(),
             window,
             cx,
         );
-        if custom || retention_progress > 0. {
+        if custom {
             let details = self.raw_input(
                 "retentionInput",
                 self.t("目標の記憶保持率（%）", "Target retention (%)", cx),
@@ -179,7 +175,7 @@ impl SettingsView {
                 cx,
             );
             review = review.child(super::super::motion_controls::reveal_vertical(
-                super::super::motion::interactive(details, custom),
+                details,
                 retention_progress,
             ));
         }

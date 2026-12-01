@@ -41,7 +41,6 @@ fn transfer_wraps_the_full_export_path_and_announces_the_error(cx: &mut TestAppC
     for (width, stacked) in [(390., true), (720., false)] {
         cx.simulate_window_resize(dialog, size(px(width), px(920.)));
         cx.update_window(dialog, |_, window, app| {
-            window.activate_accessibility_for_test();
             window.render_frame(app);
             let destination = window.find(("export-path", 0usize)).bounds();
             let reveal = window.find(("reveal-export", 0usize)).bounds();
@@ -69,15 +68,12 @@ fn transfer_wraps_the_full_export_path_and_announces_the_error(cx: &mut TestAppC
         .unwrap();
     }
     cx.update_window(dialog, |_, window, _| {
-        let tree: serde_json::Value =
-            serde_json::from_str(&window.debug_a11y_tree_json().unwrap()).unwrap();
-        let nodes = tree["nodes"].as_object().unwrap();
-        assert!(nodes.values().any(|node| {
-            node["aria"]["role"] == "Label" && node["aria"]["value"] == path.as_str()
-        }));
-        assert!(nodes.values().any(|node| {
-            node["aria"]["role"] == "Alert" && node["aria"]["label"] == error.as_str()
-        }));
+        let destination = window.find(("export-path", 0usize));
+        assert_eq!(destination.role(), Some(gpui_kit::Role::Label));
+        assert_eq!(destination.value(), Some(path.as_str()));
+        let alert = window.find("transfer-error");
+        assert_eq!(alert.role(), Some(gpui_kit::Role::Alert));
+        assert_eq!(alert.label(), Some(error.as_str()));
         window.remove_window();
     })
     .unwrap();

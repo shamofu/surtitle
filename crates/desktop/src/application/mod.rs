@@ -239,6 +239,7 @@ impl Services {
     ) -> Result<()> {
         *lock(&self.runtime_dir)? = resources.join("native");
         let volume = self.preferences.read()?.playback.volume;
+        let _runtime = self.runtime.enter();
         self.playback
             .install(
                 crate::player::Player::new(resources, parent).and_then(|mut player| {

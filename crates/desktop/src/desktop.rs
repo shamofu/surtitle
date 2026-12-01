@@ -29,6 +29,11 @@ fn resources(executable: &Path, development: Option<&Path>) -> Result<PathBuf> {
             .context("Application directory is unavailable")?
             .to_path_buf(),
     };
+    // An isolated UI run can exercise a candidate DLL before the packaged pin changes.
+    #[cfg(all(feature = "e2e-test", debug_assertions))]
+    let root = std::env::var_os("SURTITLE_E2E_RESOURCE_DIR")
+        .map(PathBuf::from)
+        .unwrap_or(root);
     ensure!(
         root.is_absolute(),
         "Application resources require an absolute directory"

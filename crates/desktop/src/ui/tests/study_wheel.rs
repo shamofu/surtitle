@@ -63,8 +63,8 @@ fn wheel_over_unavailable_video_and_volume_preserves_search_focus(cx: &mut TestA
     harness.close(cx);
 }
 
-// The existing synthetic player exercises real media leases and persistence
-// without a native HWND. Windows routing is covered above and in native/input.
+// GPUI routes pointer input on the fake platform. Playback uses a local WAV
+// on Windows and the synthetic player on other platforms.
 #[cfg(feature = "e2e-test")]
 mod applied {
     use super::*;
@@ -252,7 +252,7 @@ mod applied {
             assert!(position.x > panel.left());
             assert!(
                 expanded.contains(&position),
-                "exercise the panel strip which an older, wider HWND can still cover"
+                "exercise the strip previously occupied by the wider video"
             );
             assert!(
                 position.x > window.find("player-viewport").bounds().right(),
@@ -272,6 +272,63 @@ mod applied {
         .unwrap();
         harness.drain_callbacks(cx);
         assert_eq!(harness.state.player_state().unwrap().paused, !paused);
+        cx.update_window(harness.window, |_, window, app| {
+            window.click("player-viewport", app);
+        })
+        .unwrap();
+        harness.drain_callbacks(cx);
+        assert_eq!(harness.state.player_state().unwrap().paused, paused);
+
+        // The component's tooltip is painted but does not register a test element.
+        use gpui_kit::component::ActiveTheme;
+        let popover = cx.read(|app| *app.theme().tokens.popover);
+        let popup_bounds = |window: &Window| {
+            window
+                .painted_quads()
+                .into_iter()
+                .filter(|quad| quad.background.as_solid() == Some(popover))
+                .map(|quad| quad.bounds)
+                .collect::<Vec<_>>()
+        };
+        let before_hover = cx
+            .update_window(harness.window, |_, window, app| {
+                window.hover("playback-rate-trigger", app);
+                popup_bounds(window)
+            })
+            .unwrap();
+        harness.wait_window(cx, harness.window, "playback speed tooltip", |window| {
+            popup_bounds(window)
+                .iter()
+                .any(|bounds| !before_hover.contains(bounds))
+        });
+        let tooltip = cx
+            .update_window(harness.window, |_, window, app| {
+                let tooltip = popup_bounds(window)
+                    .into_iter()
+                    .find(|bounds| !before_hover.contains(bounds))
+                    .unwrap();
+                window.click("playback-settings", app);
+                tooltip
+            })
+            .unwrap();
+        harness.wait_window(cx, harness.window, "settings over video", |window| {
+            window
+                .try_find("close-playback-settings")
+                .is_some_and(|close| close.visible())
+                && !popup_bounds(window).contains(&tooltip)
+        });
+        cx.update_window(harness.window, |_, window, app| {
+            let close = window.find("close-playback-settings").bounds().center();
+            assert!(window.find("player-viewport").bounds().contains(&close));
+            window.pointer_down(close, gpui_kit::MouseButton::Left, app);
+            window.pointer_up(close, gpui_kit::MouseButton::Left, app);
+        })
+        .unwrap();
+        harness.wait_window(cx, harness.window, "settings closed", |window| {
+            window.try_find("close-playback-settings").is_none()
+        });
+        harness.drain_callbacks(cx);
+        assert_eq!(harness.state.player_state().unwrap().paused, paused);
         cx.update_window(harness.window, |_, window, app| {
             window.scroll("player-viewport", ScrollDelta::Lines(point(0., 3.)), app);
         })

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 [CmdletBinding()]
-param([switch]$NoBuild)
+param([switch]$NoBuild, [switch]$PublicD3D11)
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 
@@ -106,7 +106,7 @@ $vcMinDisplay = if ($vcMinimum.EndsWith('.0')) { $vcMinimum.Substring(0, $vcMini
 
 $targetDirRaw = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } elseif ($env:CARGO_BUILD_TARGET_DIR) { $env:CARGO_BUILD_TARGET_DIR } else { 'work/target' }
 $targetDir = if ([IO.Path]::IsPathRooted($targetDirRaw)) { [IO.Path]::GetFullPath($targetDirRaw) } else { [IO.Path]::GetFullPath((Join-Path $repoRoot $targetDirRaw)) }
-$resourcesDir = [IO.Path]::GetFullPath((Join-Path $repoRoot 'work/resources'))
+$resourcesDir = if ($PublicD3D11) { Join-Path $repoRoot 'work/native-candidate/resources' } else { Join-Path $repoRoot 'work/resources' }
 $nativeDir = [IO.Path]::GetFullPath((Join-Path $resourcesDir 'native'))
 $noticesDir = [IO.Path]::GetFullPath((Join-Path $resourcesDir 'notices'))
 
@@ -145,9 +145,8 @@ try {
         }
     }
     $missingNative = @($expectedNativeFiles | Where-Object { -not (Test-Path -LiteralPath (Join-Path $nativeDir $_) -PathType Leaf) })
-    if ($missingNative.Count -gt 0) {
-        & pwsh -NoProfile -NonInteractive -File (Join-Path $repoRoot 'native/windows/native-prepare.ps1')
-        if ($LASTEXITCODE -ne 0) { throw 'native-prepare.ps1 failed.' }
+    if ($missingNative.Count -gt 0 -or $PublicD3D11) {
+        & (Join-Path $repoRoot 'native/windows/native-prepare.ps1') -PublicD3D11:$PublicD3D11
     }
     foreach ($file in $expectedNativeFiles) {
         Assert-RegularFile (Join-Path $nativeDir $file) 'native runtime resource'
@@ -199,7 +198,7 @@ try {
         Copy-Item -LiteralPath $lucideNotice -Destination (Join-Path $noticesDir 'gpui-kit-assets-LICENSE-LUCIDE') -Force
     }
 
-    $nsisDir = [IO.Path]::GetFullPath((Join-Path $targetDir 'release/bundle/nsis'))
+    $nsisDir = if ($PublicD3D11) { Join-Path $repoRoot 'work/native-candidate/installer' } else { Join-Path $targetDir 'release/bundle/nsis' }
     if (Test-Path -LiteralPath $nsisDir) {
         Remove-Item -LiteralPath $nsisDir -Recurse -Force
     }

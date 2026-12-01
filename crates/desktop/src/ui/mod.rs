@@ -1516,11 +1516,14 @@ impl Render for DesktopView {
                                                     .w(px(drawer_width))
                                                     .h_full()
                                                     .min_h(px(0.))
-                                                    .child(motion::interactive(
-                                                        self.activity_drawer.clone(),
+                                                    .when(
                                                         self.activity_open
                                                             && !window.is_fullscreen(),
-                                                    )),
+                                                        |drawer| {
+                                                            drawer
+                                                                .child(self.activity_drawer.clone())
+                                                        },
+                                                    ),
                                             ),
                                     )
                                 },

@@ -54,7 +54,10 @@ fn native_aperture_preserves_alpha_clip_and_later_overlay_on_both_gpu_paths() {
         background: hsla(0., 1., 0.5, 1.).into(),
         ..Default::default()
     });
-    scene.insert_primitive(NativeAperture {
+    scene.insert_primitive(PaintNativeView {
+        id: NativeViewId::for_test(1),
+        hitbox_id: HitboxId::placeholder(),
+        background: Hsla::transparent_black(),
         order: 0,
         bounds: rect(8., 8., 48., 48.),
         content_mask: ContentMask {
@@ -111,4 +114,92 @@ fn native_aperture_preserves_alpha_clip_and_later_overlay_on_both_gpu_paths() {
             .native_backing
             .is_some()
     );
+}
+
+#[::core::prelude::v1::test]
+fn composition_view_submits_its_actual_clipped_geometry_at_three_dpi_scales() {
+    use gpui::prelude::*;
+    use std::{cell::RefCell, rc::Rc};
+
+    struct Viewport(NativeView);
+    impl Render for Viewport {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().relative().size_full().child(
+                div()
+                    .absolute()
+                    .left(px(16.))
+                    .top(px(24.))
+                    .w(px(88.))
+                    .h(px(60.))
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(-6.))
+                            .top(px(-4.))
+                            .w(px(100.))
+                            .h(px(80.))
+                            .child(self.0.clone()),
+                    ),
+            )
+        }
+    }
+    #[derive(Clone, Default)]
+    struct Capture(Rc<RefCell<Vec<PaintNativeView>>>);
+    impl PlatformHeadlessRenderer for Capture {
+        fn render_scene(&mut self, scene: &Scene, _: Size<DevicePixels>) -> Result<()> {
+            self.0.borrow_mut().clone_from(&scene.native_views);
+            Ok(())
+        }
+        fn render_scene_to_image(
+            &mut self,
+            scene: &Scene,
+            size: Size<DevicePixels>,
+        ) -> Result<image::RgbaImage> {
+            self.render_scene(scene, size)?;
+            Ok(image::RgbaImage::default())
+        }
+        fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
+            Arc::new(HeadlessAtlas::default())
+        }
+    }
+    let capture = Capture::default();
+    let recorder = capture.clone();
+    let mut cx =
+        HeadlessAppContext::with_platform(Arc::new(NoopTextSystem), Arc::new(()), move || {
+            Ok(Some(Box::new(recorder.clone())))
+        });
+    let window = cx
+        .open_window(size(px(180.), px(140.)), |window, cx| {
+            // SAFETY: HeadlessAppContext creates a stock GPUI test window.
+            let viewport = unsafe { crate::composition_video_view(window, cx) }.unwrap();
+            cx.new(|_| Viewport(viewport))
+        })
+        .unwrap();
+    for (scale, expected_x, expected_right) in
+        [(1., 10., 110.), (1.25, 13., 138.), (1.5, 15., 165.)]
+    {
+        cx.simulate_window_scale_factor_change(window.into(), scale);
+        cx.update_window(window.into(), |_, window, cx| {
+            let arena = window.draw(cx);
+            window.render_to_image().unwrap();
+            arena.clear(cx);
+        })
+        .unwrap();
+        let views = capture.0.borrow();
+        assert_eq!(views.len(), 1);
+        let view = views[0];
+        assert_eq!(view.bounds.left().0, expected_x);
+        assert_eq!(view.bounds.right().0, expected_right);
+        assert_eq!(view.bounds.top().0, 20. * scale);
+        assert_eq!(view.bounds.bottom().0, 100. * scale);
+        assert_eq!(
+            view.content_mask.bounds.origin,
+            point(ScaledPixels(16. * scale), ScaledPixels(24. * scale))
+        );
+        assert_eq!(
+            view.content_mask.bounds.size,
+            size(ScaledPixels(88. * scale), ScaledPixels(60. * scale))
+        );
+    }
 }

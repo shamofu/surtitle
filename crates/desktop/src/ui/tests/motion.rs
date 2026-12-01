@@ -176,6 +176,13 @@ fn preedit_navigation_does_not_dispatch_text_to_the_outgoing_input(cx: &mut Test
     harness.close(cx);
 }
 
+struct Help;
+impl Render for Help {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div().id("help-popup").test_support().child("Retained help")
+    }
+}
+
 struct RetainedPage {
     active: bool,
     calls: Rc<Cell<usize>>,
@@ -187,19 +194,24 @@ impl Render for RetainedPage {
             .id("retained-pages")
             .tab_group()
             .size_full()
-            .child(super::super::motion::interactive(
-                style::button("retained-action")
-                    .label("Retained action")
-                    .tooltip("Retained help")
-                    .on_click(move |_, _, _| calls.set(calls.get() + 1)),
-                self.active,
-            ))
+            .when(self.active, |page| {
+                page.child(
+                    div()
+                        .id("help-owner")
+                        .tooltip(|_, cx| cx.new(|_| Help).into())
+                        .child(
+                            style::button("retained-action")
+                                .label("Retained action")
+                                .on_click(move |_, _, _| calls.set(calls.get() + 1)),
+                        ),
+                )
+            })
             .child(style::button("current-action").label("Current action"))
     }
 }
 
 #[gpui_kit::test]
-fn already_open_tooltip_is_removed_when_its_owner_becomes_inert(cx: &mut TestAppContext) {
+fn open_tooltip_disappears_when_its_owner_unmounts(cx: &mut TestAppContext) {
     cx.update(|app| {
         gpui_kit::init(app);
         style::init(app);
@@ -210,7 +222,6 @@ fn already_open_tooltip_is_removed_when_its_owner_becomes_inert(cx: &mut TestApp
     });
     let (_, visual) = cx.add_window_view(|window, app| Root::new(view.clone(), window, app));
     visual.update(|window, app| {
-        window.activate_accessibility_for_test();
         window.render_frame(app);
         window.hover("retained-action", app);
     });
@@ -218,25 +229,13 @@ fn already_open_tooltip_is_removed_when_its_owner_becomes_inert(cx: &mut TestApp
     visual.run_until_parked();
     visual.update(|window, app| {
         window.render_frame(app);
-        assert!(
-            window
-                .debug_a11y_tree_json()
-                .unwrap()
-                .contains("Retained help"),
-            "tooltip must actually be open before navigation"
-        );
+        assert!(window.find("help-popup").visible());
         view.update(app, |view, cx| {
             view.active = false;
             cx.notify();
         });
         window.render_frame(app);
-        assert!(
-            !window
-                .debug_a11y_tree_json()
-                .unwrap()
-                .contains("Retained help"),
-            "outgoing tooltip cannot escape inert scope"
-        );
+        assert!(window.try_find("help-popup").is_none());
     });
 }
 
@@ -339,7 +338,7 @@ fn actual_navigation_switches_routes_cleanly_and_keeps_header_operable(cx: &mut 
 }
 
 #[gpui_kit::test]
-fn retained_visual_page_cannot_receive_input_or_accessibility_focus(cx: &mut TestAppContext) {
+fn unmounted_page_leaves_keyboard_and_pointer_input(cx: &mut TestAppContext) {
     cx.update(|app| {
         gpui_kit::init(app);
         style::init(app);
@@ -351,7 +350,6 @@ fn retained_visual_page_cannot_receive_input_or_accessibility_focus(cx: &mut Tes
     });
     let (_, visual) = cx.add_window_view(|window, app| Root::new(view.clone(), window, app));
     visual.update(|window, app| {
-        window.activate_accessibility_for_test();
         window.render_frame(app);
         window.focus_next(app);
         window.render_frame(app);
@@ -364,17 +362,10 @@ fn retained_visual_page_cannot_receive_input_or_accessibility_focus(cx: &mut Tes
             cx.notify();
         });
         window.render_frame(app);
-        let retained = window.find("retained-action");
-        assert!(retained.visible(), "outgoing page must still be drawn");
-        let accessibility = window
-            .debug_a11y_tree_json()
-            .expect("test accessibility enabled");
         assert!(
-            !accessibility.contains("Retained action"),
-            "outgoing page is absent from AccessKit: {accessibility}"
+            window.try_find("retained-action").is_none(),
+            "inactive controls must unmount immediately"
         );
-        assert!(accessibility.contains("Current action"));
-        window.click("retained-action", app);
         window.press("enter", app);
         window.press("space", app);
         // Applications hand focus to the selected page during navigation.

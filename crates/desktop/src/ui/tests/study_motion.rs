@@ -25,17 +25,15 @@ fn companion_width_and_tab_midflight_reduction_settle_without_replay(cx: &mut Te
     advance(&harness, cx, 35);
     cx.update_window(harness.window, |_, window, app| {
         assert!(window.find("player-viewport").bounds().size.width > original.size.width);
-        assert!(
-            companion_poses(window).len() > 1,
-            "tab and width must both be moving"
-        );
+        assert_eq!(companion_poses(window).len(), 1);
+        assert!(window.find("study-page-tools").visible());
         app.set_reduce_motion(true);
         window.render_frame(app);
         assert_eq!(window.find("player-viewport").bounds(), original);
         assert_eq!(companion_poses(window).len(), 1);
         assert!(window.find("study-page-tools").visible());
         assert_companion_covered(window);
-        assert_accessibility_contains(window, "Add or switch subtitles", false);
+
         app.set_reduce_motion(false);
         window.render_frame(app);
         assert_eq!(window.find("player-viewport").bounds(), original);
@@ -75,10 +73,7 @@ fn preedit_panel_handoff_retires_the_outgoing_window_input_handler(cx: &mut Test
         .unwrap();
     advance(&harness, cx, 70);
     cx.update_window(harness.window, |_, window, app| {
-        assert!(
-            window.find("study-page-transcript").visible(),
-            "old input remains painted during the test"
-        );
+        assert!(window.try_find("study-page-transcript").is_none());
         let previous = input.read(app).value().to_string();
         window.input("追加", app);
         assert_eq!(input.read(app).value().as_str(), previous);
@@ -198,7 +193,6 @@ fn repeated_caption_reversal_finishes_at_the_remaining_distance_deadline(cx: &mu
 
 fn open(harness: &Harness, cx: &mut TestAppContext) {
     cx.update_window(harness.window, |_, window, app| {
-        window.activate_accessibility_for_test();
         window.click(("study", 0usize), app)
     })
     .unwrap();
@@ -209,17 +203,6 @@ fn open(harness: &Harness, cx: &mut TestAppContext) {
     });
     harness.drain_callbacks(cx);
     cx.update(|app| app.set_reduce_motion(false));
-}
-
-fn assert_accessibility_contains(window: &Window, text: &str, present: bool) {
-    let tree = window
-        .debug_a11y_tree_json()
-        .expect("activated AccessKit tree");
-    assert_eq!(
-        tree.contains(text),
-        present,
-        "AccessKit visibility of {text}: {tree}"
-    );
 }
 
 fn companion_poses(window: &Window) -> Vec<(&'static str, Bounds<gpui_kit::Pixels>)> {
@@ -513,7 +496,7 @@ fn companion_motion_reverses_without_jumping_and_preserves_the_query(cx: &mut Te
                 bounds,
                 "closing starts at displayed geometry"
             );
-            assert_accessibility_contains(window, "Add or switch subtitles", false);
+
             assert!(
                 window
                     .try_find("subtitle-search")
@@ -591,90 +574,24 @@ fn caption_translation_reallocates_inside_fixed_frame_and_reduced_motion_settles
 }
 
 #[gpui_kit::test]
-fn companion_pages_retarget_displayed_poses_and_select_immediately(cx: &mut TestAppContext) {
+fn switching_companion_tabs_keeps_only_the_selected_page_mounted(cx: &mut TestAppContext) {
     let harness = Harness::open(cx);
     open(&harness, cx);
-    let start = cx
-        .update_window(harness.window, |_, window, app| {
-            let start = window.find("study-page-transcript").bounds();
-            window.click("study-rail-tools", app);
-            assert_eq!(window.find("study-page-transcript").bounds(), start);
-            assert_accessibility_contains(window, "Add or switch subtitles", false);
-            start
+    for (action, selected) in [
+        ("explore-meaning", "study-page-meaning"),
+        ("study-rail-tools", "study-page-tools"),
+        ("study-rail-transcript", "study-page-transcript"),
+    ] {
+        cx.update_window(harness.window, |_, window, app| {
+            window.click(action, app);
+            let pages = companion_poses(window);
+            assert_eq!(pages.len(), 1);
+            assert_eq!(pages[0].0, selected);
+            assert_companion_covered(window);
         })
         .unwrap();
-    advance(&harness, cx, 90);
-    cx.update_window(harness.window, |_, window, app| {
-        assert!(
-            window.try_find("study-page-transcription").is_none(),
-            "skipped destinations must not fly through the panel"
-        );
-        assert!(window.try_find("study-page-suggestions").is_none());
-        let transcript = window.find("study-page-transcript").bounds();
-        let tools = window.find("study-page-tools").bounds();
-        assert_eq!(
-            transcript, start,
-            "rail sibling switch keeps the outgoing page stationary underneath"
-        );
-        assert_eq!(
-            tools.origin.x, start.origin.x,
-            "rail sibling switch moves vertically, not horizontally"
-        );
-        assert!(
-            tools.origin.y > start.origin.y && tools.origin.y < start.origin.y + px(12.),
-            "lower rail destination Tools enters vertically from below: {tools:?} vs {start:?}"
-        );
-        window.click("study-rail-transcript", app);
-        assert_eq!(window.find("study-page-transcript").bounds(), transcript);
-        assert_eq!(window.find("study-page-tools").bounds(), tools);
-        assert_accessibility_contains(window, "Manage media", false);
-    })
-    .unwrap();
-    advance(&harness, cx, 260);
-    cx.update_window(harness.window, |_, window, _| {
-        assert_eq!(window.find("study-page-transcript").bounds(), start);
-        assert!(window.try_find("study-page-tools").is_none());
-    })
-    .unwrap();
-    harness.close(cx);
-}
-
-#[gpui_kit::test]
-fn meaning_drill_in_slides_horizontally_and_reverses_continuously(cx: &mut TestAppContext) {
-    let harness = Harness::open(cx);
-    open(&harness, cx);
-    let start = cx
-        .update_window(harness.window, |_, window, app| {
-            let start = window.find("study-page-transcript").bounds();
-            window.click("explore-meaning", app);
-            assert_eq!(window.find("study-page-transcript").bounds(), start);
-            start
-        })
-        .unwrap();
-    advance(&harness, cx, 120);
-    cx.update_window(harness.window, |_, window, app| {
-        let transcript = window.find("study-page-transcript").bounds();
-        let meaning = window.find("study-page-meaning").bounds();
-        assert!(
-            transcript.origin.x < start.origin.x && transcript.origin.y == start.origin.y,
-            "Meaning drill-in pushes Transcript horizontally left: {transcript:?} vs {start:?}"
-        );
-        assert!(
-            meaning.origin.x > start.origin.x && meaning.origin.y == start.origin.y,
-            "Meaning drill-in enters horizontally from the right: {meaning:?} vs {start:?}"
-        );
-        assert_companion_covered(window);
-        window.click("meaning-back-transcript", app);
-        assert_eq!(window.find("study-page-transcript").bounds(), transcript);
-        assert_eq!(window.find("study-page-meaning").bounds(), meaning);
-    })
-    .unwrap();
-    advance(&harness, cx, 350);
-    cx.update_window(harness.window, |_, window, _| {
-        assert_eq!(window.find("study-page-transcript").bounds(), start);
-        assert!(window.try_find("study-page-meaning").is_none());
-    })
-    .unwrap();
+        advance(&harness, cx, 30);
+    }
     harness.close(cx);
 }
 
@@ -726,7 +643,7 @@ fn activity_rail_indicator_glides_vertically_and_hides_when_closed(cx: &mut Test
 }
 
 #[gpui_kit::test]
-fn translation_exit_retains_paint_until_finished_and_reverses_continuously(
+fn translation_exit_unmounts_text_while_its_reserved_space_reverses_continuously(
     cx: &mut TestAppContext,
 ) {
     let harness = Harness::open(cx);
@@ -741,7 +658,7 @@ fn translation_exit_retains_paint_until_finished_and_reverses_continuously(
             let bounds = window.find("caption-selection").bounds();
             window.click("caption-translation", app);
             assert_eq!(window.find("caption-selection").bounds(), bounds);
-            assert_accessibility_contains(window, "くつろいでください。", false);
+
             bounds
         })
         .unwrap();
@@ -749,7 +666,7 @@ fn translation_exit_retains_paint_until_finished_and_reverses_continuously(
     cx.update_window(harness.window, |_, window, app| {
         let middle = window.find("caption-selection").bounds();
         assert!(middle.size.height > shown.size.height);
-        assert!(window.find("caption-translation-text").visible());
+        assert!(window.try_find("caption-translation-text").is_none());
         window.click("caption-translation", app);
         assert_eq!(window.find("caption-selection").bounds(), middle);
     })
@@ -824,56 +741,6 @@ fn viewport_resize_settles_active_companion_and_caption_exits(cx: &mut TestAppCo
         let rail = window.find("study-activity-rail").bounds();
         assert!(video.size.width > window.viewport_size().width * 0.8);
         assert!(video.right() < rail.left() && rail.left() - video.right() <= px(12.));
-    })
-    .unwrap();
-    harness.close(cx);
-}
-
-#[gpui_kit::test]
-fn rapid_three_destination_retargets_keep_every_visible_pose_and_cover_the_companion(
-    cx: &mut TestAppContext,
-) {
-    let harness = Harness::open(cx);
-    open(&harness, cx);
-    for action in [
-        "explore-meaning",
-        "study-rail-tools",
-        "study-rail-transcript",
-        "study-rail-tools",
-        "study-rail-transcript",
-    ] {
-        cx.update_window(harness.window, |_, window, app| {
-            let before = companion_poses(window);
-            window.click(action, app);
-            let after = companion_poses(window);
-            for (id, bounds) in before {
-                assert_eq!(
-                    after
-                        .iter()
-                        .find(|(other, _)| other == &id)
-                        .map(|(_, bounds)| *bounds),
-                    Some(bounds),
-                    "retarget moved or discarded visible {id}"
-                );
-            }
-            assert_companion_covered(window);
-        })
-        .unwrap();
-        for _ in 0..7 {
-            advance(&harness, cx, 10);
-            cx.update_window(harness.window, |_, window, _| {
-                assert_companion_covered(window);
-                assert!(window.try_find("study-page-transcription").is_none());
-                assert!(window.try_find("study-page-suggestions").is_none());
-            })
-            .unwrap();
-        }
-    }
-    advance(&harness, cx, 350);
-    cx.update_window(harness.window, |_, window, _| {
-        assert_eq!(companion_poses(window).len(), 1);
-        assert_companion_covered(window);
-        assert_accessibility_contains(window, "Add or switch subtitles", true);
     })
     .unwrap();
     harness.close(cx);
@@ -1021,12 +888,10 @@ fn companion_header_stays_stationary_and_resize_handle_adjusts_width(cx: &mut Te
         assert_eq!(
             window.find("study-companion-header").bounds(),
             header_bounds,
-            "panel header must stay fixed while page bodies slide underneath"
+            "panel header stays fixed when the selected panel changes"
         );
-        assert!(
-            companion_poses(window).len() > 1,
-            "page bodies must still animate during the transition"
-        );
+        assert_eq!(companion_poses(window).len(), 1);
+        assert!(window.find("study-page-tools").visible());
     })
     .unwrap();
     advance(&harness, cx, 260);
@@ -1078,50 +943,6 @@ fn companion_header_stays_stationary_and_resize_handle_adjusts_width(cx: &mut Te
             default_width,
             "double-clicking the resize handle must restore the responsive default width"
         );
-    })
-    .unwrap();
-    harness.close(cx);
-}
-
-#[gpui_kit::test]
-fn companion_rail_switch_uses_opaque_directional_clip(cx: &mut TestAppContext) {
-    use gpui_kit::component::ActiveTheme;
-    let harness = Harness::open(cx);
-    open(&harness, cx);
-    cx.update_window(harness.window, |_, window, app| {
-        window.click("study-rail-tools", app);
-    })
-    .unwrap();
-    advance(&harness, cx, 70);
-    cx.update_window(harness.window, |_, window, app| {
-        let tools = window.find("study-page-tools").bounds();
-        let popover = app.theme().popover;
-        let scale = window.scale_factor();
-        let incoming = window
-            .painted_quads()
-            .into_iter()
-            .filter(|quad| {
-                quad.background.as_solid().is_some_and(|color| {
-                    color.h == popover.h && color.s == popover.s && color.l == popover.l
-                }) && (quad.bounds.origin.x.0 / scale - f32::from(tools.origin.x)).abs() < 1.5
-                    && (quad.bounds.origin.y.0 / scale - f32::from(tools.origin.y)).abs() < 1.5
-            })
-            .collect::<Vec<_>>();
-        assert!(
-            !incoming.is_empty(),
-            "incoming Tools companion layer must paint its popover surface"
-        );
-        for quad in incoming {
-            assert_eq!(
-                quad.background.as_solid().unwrap().a,
-                1.,
-                "rail switch layer must remain opaque (no GPUI non-composited opacity bleed): {quad:?}"
-            );
-            assert!(
-                quad.content_mask.bounds.size.height.0 < f32::from(tools.size.height) * scale,
-                "mid-flight rail switch must clip incoming panel directionally: {quad:?}"
-            );
-        }
     })
     .unwrap();
     harness.close(cx);

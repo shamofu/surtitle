@@ -8,7 +8,6 @@ use gpui_kit::{
 
 type DisplayArea = (DisplayId, Bounds<Pixels>);
 mod host;
-mod motion;
 pub(crate) use host::{activate, close_then, install, on_closed, request_close, set_close_guard};
 
 struct DialogContent<V: gpui_kit::Render> {
@@ -39,10 +38,9 @@ fn escape_belongs_to_child(window: &mut gpui_kit::Window, cx: &mut App) -> bool 
 impl<V: gpui_kit::Render> gpui_kit::Render for DialogContent<V> {
     fn render(
         &mut self,
-        window: &mut gpui_kit::Window,
+        _: &mut gpui_kit::Window,
         cx: &mut gpui_kit::Context<Self>,
     ) -> impl gpui_kit::IntoElement {
-        let enabled = host::interactive(window, cx);
         gpui_kit::div()
             .id("owned-dialog-content")
             .size_full()
@@ -78,14 +76,13 @@ impl<V: gpui_kit::Render> gpui_kit::Render for DialogContent<V> {
                         && !event.prefer_character_input
                         && event.keystroke.modifiers == Default::default()
                         && !this.escape_blocked
-                        && host::interactive(window, cx)
                     {
                         cx.stop_propagation();
                         request_close(window, cx);
                     }
                 }),
             )
-            .child(crate::ui::motion::interactive(self.view.clone(), enabled))
+            .child(self.view.clone())
     }
 }
 
@@ -391,9 +388,6 @@ mod keyboard_tests {
         cx.run_until_parked();
         assert_eq!(attempts.get(), 2);
         assert_eq!(saves.get(), 1);
-        cx.executor().advance_clock(crate::ui::motion::EXIT);
-        let _ = dialog.update(cx, |_, window, app| window.render_frame(app));
-        cx.run_until_parked();
         assert_eq!(closed.get(), 1);
         assert!(dialog.update(cx, |_, _, _| ()).is_err());
     }

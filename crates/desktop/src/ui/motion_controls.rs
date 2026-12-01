@@ -495,28 +495,15 @@ pub(crate) fn progress(
 /// intrinsic layout or scroll extent. Current semantics remain independently
 /// controlled by the caller, even while the visual mask is still empty.
 pub(crate) fn reveal_vertical(child: impl IntoElement, progress: f32) -> impl IntoElement {
-    reveal_vertical_edge(child, progress, false)
-}
-
-/// Reveal opaque content from either the top (`from_bottom = false`) or bottom
-/// (`from_bottom = true`) edge using a crisp content mask instead of GPUI's
-/// non-composited per-descendant opacity.
-pub(crate) fn reveal_vertical_edge(
-    child: impl IntoElement,
-    progress: f32,
-    from_bottom: bool,
-) -> impl IntoElement {
     VerticalReveal {
         child: child.into_any_element(),
         progress: progress.clamp(0., 1.),
-        from_bottom,
     }
 }
 
 struct VerticalReveal {
     child: AnyElement,
     progress: f32,
-    from_bottom: bool,
 }
 impl Element for VerticalReveal {
     type RequestLayoutState = ();
@@ -565,135 +552,16 @@ impl Element for VerticalReveal {
         // visible viewport, including after scrolling, rather than that full
         // intrinsic height; otherwise it would appear almost immediately.
         let visible = bounds.intersect(&window.content_mask().bounds);
-        let mask_bounds = if self.from_bottom {
-            Bounds::from_corners(
-                point(
-                    visible.left(),
-                    visible.bottom() - visible.size.height * self.progress,
-                ),
-                visible.bottom_right(),
-            )
-        } else {
-            Bounds::from_corners(
-                visible.origin,
-                point(
-                    visible.right(),
-                    visible.top() + visible.size.height * self.progress,
-                ),
-            )
-        };
+        let mask_bounds = Bounds::from_corners(
+            visible.origin,
+            point(
+                visible.right(),
+                visible.top() + visible.size.height * self.progress,
+            ),
+        );
         let mask = ContentMask {
             bounds: mask_bounds,
         };
         window.with_content_mask(Some(mask), |window| self.child.paint(window, cx));
-    }
-}
-
-/// Opaque complementary masks share exactly one edge: outgoing text never
-/// crossfades over incoming text, and there is no empty middle frame.
-pub(crate) fn wipe_direction(
-    current: AnyElement,
-    outgoing: Option<AnyElement>,
-    progress: f32,
-    reverse: bool,
-) -> impl IntoElement {
-    Wipe {
-        current: super::motion::interactive(current, true).into_any_element(),
-        outgoing: outgoing.map(|child| super::motion::interactive(child, false).into_any_element()),
-        progress,
-        reverse,
-    }
-}
-struct Wipe {
-    current: AnyElement,
-    outgoing: Option<AnyElement>,
-    progress: f32,
-    reverse: bool,
-}
-impl Element for Wipe {
-    type RequestLayoutState = ();
-    type PrepaintState = ();
-    fn id(&self) -> Option<ElementId> {
-        None
-    }
-    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
-        None
-    }
-    fn request_layout(
-        &mut self,
-        _: Option<&GlobalElementId>,
-        _: Option<&InspectorElementId>,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> (LayoutId, ()) {
-        (self.current.request_layout(window, cx), ())
-    }
-    fn prepaint(
-        &mut self,
-        _: Option<&GlobalElementId>,
-        _: Option<&InspectorElementId>,
-        bounds: Bounds<Pixels>,
-        _: &mut (),
-        window: &mut Window,
-        cx: &mut App,
-    ) {
-        if let Some(outgoing) = self.outgoing.take() {
-            let mut outgoing = div()
-                .w(bounds.size.width)
-                .h(bounds.size.height)
-                .flex()
-                .flex_col()
-                .child(outgoing)
-                .into_any_element();
-            outgoing.layout_as_root(
-                size(
-                    AvailableSpace::Definite(bounds.size.width),
-                    AvailableSpace::Definite(bounds.size.height),
-                ),
-                window,
-                cx,
-            );
-            outgoing.prepaint_at(bounds.origin, window, cx);
-            self.outgoing = Some(outgoing);
-        }
-        // Current semantics/focus become active on the very first frame, even
-        // while the wipe edge is still at the beginning of the visual region.
-        self.current.prepaint(window, cx);
-    }
-    fn paint(
-        &mut self,
-        _: Option<&GlobalElementId>,
-        _: Option<&InspectorElementId>,
-        bounds: Bounds<Pixels>,
-        _: &mut (),
-        _: &mut (),
-        window: &mut Window,
-        cx: &mut App,
-    ) {
-        if self.reverse {
-            let edge = bounds.right() - bounds.size.width * self.progress;
-            if let Some(outgoing) = &mut self.outgoing {
-                let mask = ContentMask {
-                    bounds: Bounds::from_corners(bounds.origin, point(edge, bounds.bottom())),
-                };
-                window.with_content_mask(Some(mask), |window| outgoing.paint(window, cx));
-            }
-            let mask = ContentMask {
-                bounds: Bounds::from_corners(point(edge, bounds.top()), bounds.bottom_right()),
-            };
-            window.with_content_mask(Some(mask), |window| self.current.paint(window, cx));
-        } else {
-            let edge = bounds.left() + bounds.size.width * self.progress;
-            if let Some(outgoing) = &mut self.outgoing {
-                let mask = ContentMask {
-                    bounds: Bounds::from_corners(point(edge, bounds.top()), bounds.bottom_right()),
-                };
-                window.with_content_mask(Some(mask), |window| outgoing.paint(window, cx));
-            }
-            let mask = ContentMask {
-                bounds: Bounds::from_corners(bounds.origin, point(edge, bounds.bottom())),
-            };
-            window.with_content_mask(Some(mask), |window| self.current.paint(window, cx));
-        }
     }
 }

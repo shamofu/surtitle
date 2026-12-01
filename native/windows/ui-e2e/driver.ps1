@@ -241,6 +241,12 @@ function Click-Ui {
         $pattern.Toggle()
         return
     }
+    Move-UiPointer $Element
+    [SurtitleUiDesktop]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero)
+    [SurtitleUiDesktop]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero)
+}
+
+function Move-UiPointer($Element) {
     $point = [Windows.Point]::new(0.0, 0.0)
     if (!$Element.TryGetClickablePoint([ref]$point)) {
         # For an AccessKit group, a visible child (e.g. selectable subtitle
@@ -260,8 +266,6 @@ function Click-Ui {
     $at = [Windows.Automation.AutomationElement]::FromPoint($point)
     if (!$at -or $at.Current.ProcessId -ne $script:UiApp.Id) { throw 'Clickable point is outside Surtitle.' }
     if (![SurtitleUiDesktop]::SetCursorPos([int]$point.X, [int]$point.Y)) { throw 'Cannot position pointer.' }
-    [SurtitleUiDesktop]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero)
-    [SurtitleUiDesktop]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero)
 }
 
 function Send-UiKeys {

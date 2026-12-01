@@ -33,16 +33,18 @@ fn snapshot_player() -> Mpv {
         let option: Set = *library.get(b"mpv_set_option_string\0").unwrap();
         let handle = create();
         assert!(!handle.is_null());
-        let player = Mpv {
+        let public = render::available(&library).unwrap();
+        let mut player = Mpv {
             handle,
             child: ptr::null_mut(),
             placement: Arc::default(),
-            composition: Some(
+            composition: (!public).then(|| {
                 *library
                     .get(b"mpv_surtitle_acquire_d3d11_swapchain\0")
-                    .unwrap(),
-            ),
+                    .unwrap()
+            }),
             composition_size: [160, 90],
+            render: None,
             video_snapshot: Mutex::default(),
             set: *library.get(b"mpv_set_property_string\0").unwrap(),
             command: *library.get(b"mpv_command\0").unwrap(),
@@ -55,7 +57,7 @@ fn snapshot_player() -> Mpv {
             wait: *library.get(b"mpv_wait_event\0").unwrap(),
             _library: Arc::new(library),
         };
-        for (key, value) in [
+        for (key, mut value) in [
             ("config", "no"),
             ("load-scripts", "no"),
             ("ao", "null"),
@@ -70,6 +72,19 @@ fn snapshot_player() -> Mpv {
             ("pause", "yes"),
             ("force-window", "yes"),
         ] {
+            if key == "hwdec" && std::env::var("SURTITLE_E2E_REAL_RENDERER").as_deref() == Ok("1") {
+                value = "auto-safe";
+            }
+            if public {
+                match key {
+                    "vo" => value = "libmpv",
+                    "force-window" => value = "no",
+                    "gpu-api" | "gpu-context" | "d3d11-output-mode" | "d3d11-composition-size" => {
+                        continue;
+                    }
+                    _ => (),
+                }
+            }
             assert!(
                 accepts_mpv_option_result(
                     key,
@@ -84,11 +99,112 @@ fn snapshot_player() -> Mpv {
             );
         }
         assert!(initialize(handle) >= 0);
+        if public {
+            let runtime = crate::runtime::test_runtime();
+            let _entered = runtime.enter();
+            player.render =
+                Some(render::Host::start(handle, player._library.clone(), [160, 90]).unwrap());
+        }
         player
     }
 }
 
+#[test]
+#[ignore = "requires prepared native resources, the test FFmpeg and a D3D11 adapter"]
+fn composition_renders_h264_after_audio_track_switch_and_seek() {
+    let fixture = tempfile::tempdir().unwrap();
+    let source = fixture.path().join("transport.mkv");
+    let ffmpeg = std::env::var_os("SURTITLE_TEST_FFMPEG").expect("SURTITLE_TEST_FFMPEG");
+    let encoded = std::process::Command::new(ffmpeg)
+        .args([
+            "-nostdin",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=640x360:rate=30",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=880",
+            "-t",
+            "4",
+            "-map",
+            "0:v",
+            "-map",
+            "1:a",
+            "-map",
+            "2:a",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-preset",
+            "veryfast",
+            "-c:a",
+            "aac",
+        ])
+        .arg(&source)
+        .output()
+        .unwrap();
+    assert!(
+        encoded.status.success(),
+        "{}",
+        String::from_utf8_lossy(&encoded.stderr)
+    );
+    let player = snapshot_player();
+    player
+        .command(&["loadfile", source.to_str().unwrap()])
+        .unwrap();
+    wait_snapshot(&player, Some(16. / 9.));
+    let audio: Vec<_> = player
+        .tracks()
+        .into_iter()
+        .filter(|track| track.kind == "audio")
+        .collect();
+    assert_eq!(audio.len(), 2);
+    player.set("aid", &audio[1].id.to_string()).unwrap();
+    player.command(&["seek", "1.75", "absolute+exact"]).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        player.drain_events();
+        if player.number("aid") == Some(audio[1].id as f64)
+            && player
+                .number("time-pos")
+                .is_some_and(|t| (t - 1.75).abs() < 0.05)
+            && player.string("seeking").as_deref() == Some("no")
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "selected audio/seek did not settle"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    player.set("video-rotate", "90").unwrap();
+    wait_snapshot(&player, Some(9. / 16.));
+    eprintln!(
+        "H.264 640x360: vo={:?}, hwdec-current={:?}, aid={:?}, time-pos={:?}",
+        player.string("current-vo"),
+        player.string("hwdec-current"),
+        player.number("aid"),
+        player.number("time-pos")
+    );
+}
+
+#[track_caller]
 fn wait_snapshot(player: &Mpv, aspect: Option<f64>) {
+    wait_snapshot_until(player, aspect, || true);
+}
+
+#[track_caller]
+fn wait_snapshot_until(player: &Mpv, aspect: Option<f64>, applied: impl Fn() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         player.drain_events();
@@ -100,15 +216,33 @@ fn wait_snapshot(player: &Mpv, aspect: Option<f64>) {
             .as_ref()
             .map(|v| v.aspect);
         if match (actual, aspect) {
-            (Some(a), Some(b)) => (a - b).abs() < 0.0001,
+            (Some(a), Some(b)) => {
+                (a - b).abs() < 0.0001
+                    && player.render.as_ref().is_none_or(|r| r.surface().is_some())
+            }
             (None, None) => true,
             _ => false,
-        } {
+        } && applied()
+        {
             return;
         }
         assert!(
             Instant::now() < deadline,
-            "snapshot {actual:?}, expected {aspect:?}"
+            "snapshot {actual:?}, expected {aspect:?}; restart = {}, output [dw, dh, crop-w, crop-h, par, rotate] = {:?}, state [crop, vo, seeking, time, eof, vid, pause] = {:?}, worker error = {:?}",
+            player.video_snapshot.lock().unwrap().playback_restarted,
+            ["dw", "dh", "crop-w", "crop-h", "par", "rotate"]
+                .map(|key| player.number(&format!("video-out-params/{key}"))),
+            [
+                "video-crop",
+                "current-vo",
+                "seeking",
+                "time-pos",
+                "eof-reached",
+                "vid",
+                "pause"
+            ]
+            .map(|key| player.string(key)),
+            player.take_render_failure()
         );
         std::thread::sleep(Duration::from_millis(5));
     }
@@ -188,78 +322,106 @@ fn composition_snapshot_follows_reconfiguration_without_prepaint_core_calls() {
 
     // Exercise the real drain with a valid live VO, including a batch cap whose
     // unseen trailing END_FILE must supersede all earlier reconfig events.
-    let wait = player.wait;
-    player.wait = queued_event;
-    queue_events([8, 17, 7]);
-    player.drain_events();
-    assert!(player.composition_frame(&bounds, true).is_none());
-    queue_events([7, 6, 8, 17]);
-    player.drain_events();
-    assert!(player.composition_frame(&bounds, true).is_some());
-    queue_events([8, 6]);
-    player.drain_events();
-    assert!(player.composition_frame(&bounds, true).is_none());
-    queue_events([17]);
-    player.drain_events();
-    assert!(player.composition_frame(&bounds, true).is_some());
-    player.get_string = forbidden_string;
-    player.get = forbidden_get;
-    player.composition = Some(forbidden_acquire);
-    CALLS.store(0, Ordering::Relaxed);
-    queue_events(std::iter::repeat_n(17, 128).chain([7]));
-    player.drain_events();
-    assert_eq!(
-        CALLS.load(Ordering::Relaxed),
-        0,
-        "partial drain must defer refresh"
-    );
-    player.drain_events();
-    assert!(player.composition_frame(&bounds, true).is_none());
-    assert_eq!(
-        CALLS.load(Ordering::Relaxed),
-        0,
-        "trailing END_FILE cancels stale refresh"
-    );
-    (player.get_string, player.get, player.composition) = original;
-    queue_events([17]);
-    player.drain_events();
-    let before_overflow = player.composition_frame(&bounds, true).unwrap();
-    before_overflow.active.store(true, Ordering::Release);
-    queue_events([24]);
-    player.drain_events();
-    assert!(!before_overflow.active.load(Ordering::Acquire));
-    assert!(
-        player.composition_frame(&bounds, true).is_some(),
-        "overflow repairs current media"
-    );
-    player.composition = Some(forbidden_acquire);
-    queue_events([17]);
-    player.drain_events();
-    assert!(player.composition_frame(&bounds, true).is_none());
-    assert!(player.video_snapshot.lock().unwrap().dirty);
-    player.composition = original.2;
-    player.drain_events();
-    assert!(
-        player.composition_frame(&bounds, true).is_some(),
-        "unavailable VO retries on the existing poll without another event"
-    );
-    player.composition = Some(failed_acquire);
-    queue_events([8]);
-    player.drain_events();
-    assert!(player.composition_frame(&bounds, true).is_none());
-    assert!(player.video_snapshot.lock().unwrap().dirty);
-    player.composition = original.2;
-    player.drain_events();
-    assert!(
-        player.composition_frame(&bounds, true).is_some(),
-        "acquisition error cannot leave stale content or strand a loaded same-aspect source"
-    );
-    player.wait = wait;
+    if let Some(render) = &player.render {
+        let original = player.composition_frame(&bounds, true).unwrap();
+        original.active.store(true, Ordering::Release);
+        render.simulate_device_removal();
+        let deadline = Instant::now() + Duration::from_secs(12);
+        while original.active.load(Ordering::Acquire) {
+            player.drain_events();
+            assert!(
+                Instant::now() < deadline,
+                "removed video device was not detached"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        wait_snapshot(&player, Some(16. / 9.));
+        assert_eq!(player.string("current-vo").as_deref(), Some("libmpv"));
+        assert_eq!(player.string("pause").as_deref(), Some("yes"));
+        let wait = player.wait;
+        player.wait = queued_event;
+        queue_events([24]);
+        player.drain_events();
+        player.wait = wait;
+        wait_snapshot(&player, Some(16. / 9.));
+    } else {
+        let wait = player.wait;
+        player.wait = queued_event;
+        queue_events([8, 17, 7]);
+        player.drain_events();
+        assert!(player.composition_frame(&bounds, true).is_none());
+        queue_events([7, 6, 8, 17]);
+        player.drain_events();
+        assert!(player.composition_frame(&bounds, true).is_some());
+        queue_events([8, 6]);
+        player.drain_events();
+        assert!(player.composition_frame(&bounds, true).is_none());
+        queue_events([17]);
+        player.drain_events();
+        assert!(player.composition_frame(&bounds, true).is_some());
+        player.get_string = forbidden_string;
+        player.get = forbidden_get;
+        player.composition = Some(forbidden_acquire);
+        CALLS.store(0, Ordering::Relaxed);
+        queue_events(std::iter::repeat_n(17, 128).chain([7]));
+        player.drain_events();
+        assert_eq!(
+            CALLS.load(Ordering::Relaxed),
+            0,
+            "partial drain must defer refresh"
+        );
+        player.drain_events();
+        assert!(player.composition_frame(&bounds, true).is_none());
+        assert_eq!(
+            CALLS.load(Ordering::Relaxed),
+            0,
+            "trailing END_FILE cancels stale refresh"
+        );
+        (player.get_string, player.get, player.composition) = original;
+        queue_events([17]);
+        player.drain_events();
+        let before_overflow = player.composition_frame(&bounds, true).unwrap();
+        before_overflow.active.store(true, Ordering::Release);
+        queue_events([24]);
+        player.drain_events();
+        assert!(!before_overflow.active.load(Ordering::Acquire));
+        assert!(
+            player.composition_frame(&bounds, true).is_some(),
+            "overflow repairs current media"
+        );
+        player.composition = Some(forbidden_acquire);
+        queue_events([17]);
+        player.drain_events();
+        assert!(player.composition_frame(&bounds, true).is_none());
+        assert!(player.video_snapshot.lock().unwrap().dirty);
+        player.composition = original.2;
+        player.drain_events();
+        assert!(
+            player.composition_frame(&bounds, true).is_some(),
+            "unavailable VO retries on the existing poll without another event"
+        );
+        player.composition = Some(failed_acquire);
+        queue_events([8]);
+        player.drain_events();
+        assert!(player.composition_frame(&bounds, true).is_none());
+        assert!(player.video_snapshot.lock().unwrap().dirty);
+        player.composition = original.2;
+        player.drain_events();
+        assert!(
+            player.composition_frame(&bounds, true).is_some(),
+            "acquisition error cannot leave stale content or strand a loaded same-aspect source"
+        );
+        player.wait = wait;
+    }
 
     player.set("video-rotate", "90").unwrap();
     wait_snapshot(&player, Some(9. / 16.));
     player.set("video-rotate", "270").unwrap();
-    wait_snapshot(&player, Some(9. / 16.));
+    // 90 and 270 degrees share an aspect. Wait for this orientation to
+    // reach the actual VO before exercising the following reconfiguration.
+    wait_snapshot_until(&player, Some(9. / 16.), || {
+        player.number("video-out-params/rotate") == Some(270.)
+    });
     player.set("video-rotate", "0").unwrap();
     wait_snapshot(&player, Some(16. / 9.));
     player.set("video-aspect-override", "2").unwrap();
@@ -291,7 +453,16 @@ fn composition_snapshot_follows_reconfiguration_without_prepaint_core_calls() {
     assert!(player.composition_frame(&bounds, true).is_none());
     old.surface.validate_reference().unwrap();
     player.set("vo", "null").unwrap();
-    player.set("vo", "gpu-next").unwrap();
+    player
+        .set(
+            "vo",
+            if player.render.is_some() {
+                "libmpv"
+            } else {
+                "gpu-next"
+            },
+        )
+        .unwrap();
     player
         .command(&["loadfile", path.to_str().unwrap()])
         .unwrap();
@@ -372,6 +543,70 @@ fn owned_composition_swapchain_survives_stop_reconfigure_and_player_destruction(
     let library = Arc::new(library);
     let weak_library = Arc::downgrade(&library);
     unsafe {
+        if render::available(&library).unwrap() {
+            let fixture = tempfile::tempdir().unwrap();
+            let source = fixture.path().join("render-lifetime.y4m");
+            let mut bytes = b"YUV4MPEG2 W32 H18 F30:1 Ip A1:1 C420jpeg\nFRAME\n".to_vec();
+            bytes.extend(std::iter::repeat_n(128u8, 32 * 18 * 3 / 2));
+            std::fs::write(&source, bytes).unwrap();
+            let mut player = snapshot_player();
+            let render = player.render.as_ref().unwrap();
+            render.confirm();
+            let deadline = Instant::now() + Duration::from_millis(250);
+            while Instant::now() < deadline {
+                assert!(
+                    render.surface().is_none(),
+                    "an idle context published a blank redraw"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            render.retire();
+            for load in 0..2 {
+                player
+                    .command(&["loadfile", source.to_str().unwrap()])
+                    .unwrap();
+                assert!(player.render.as_ref().unwrap().surface().is_none());
+                if load == 0 {
+                    // Let paused playback reach its real first restart before
+                    // the GUI processes any events or authorizes publication.
+                    let wait = player.wait;
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    let mut events = Vec::new();
+                    loop {
+                        let id = (*wait(player.handle, 0.02)).event_id;
+                        if id != 0 {
+                            events.push(id);
+                        }
+                        if id == 21 {
+                            break;
+                        }
+                        assert!(Instant::now() < deadline, "paused video never restarted");
+                    }
+                    assert!(player.render.as_ref().unwrap().surface().is_none());
+                    queue_events(events);
+                    player.wait = queued_event;
+                    player.drain_events();
+                    player.wait = wait;
+                }
+                wait_snapshot(&player, Some(16. / 9.));
+                let owned = player.render.as_ref().unwrap().surface().unwrap();
+                player.command(&["stop"]).unwrap();
+                assert!(player.render.as_ref().unwrap().surface().is_none());
+                owned.validate_reference().unwrap();
+            }
+            player
+                .command(&["loadfile", source.to_str().unwrap()])
+                .unwrap();
+            wait_snapshot(&player, Some(16. / 9.));
+            let owned = player.render.as_ref().unwrap().surface().unwrap();
+            let lifetime = Arc::downgrade(&player._library);
+            drop(player);
+            owned.validate_reference().unwrap();
+            assert!(lifetime.upgrade().is_some());
+            drop(owned);
+            assert!(lifetime.upgrade().is_none());
+            return;
+        }
         let create: Create = *library.get(b"mpv_create\0").unwrap();
         let initialize: Init = *library.get(b"mpv_initialize\0").unwrap();
         let option: Set = *library.get(b"mpv_set_option_string\0").unwrap();

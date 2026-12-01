@@ -14,7 +14,6 @@ fn advance(harness: &Harness, cx: &mut TestAppContext, millis: u64) {
 
 fn open_study(harness: &Harness, cx: &mut TestAppContext) {
     cx.update_window(harness.window, |_, window, app| {
-        window.activate_accessibility_for_test();
         window.click(("study", 0usize), app);
     })
     .unwrap();
@@ -754,7 +753,6 @@ fn review_intervals_undo_scope_card_audio_and_autoplay_setting(cx: &mut TestAppC
         },
     );
     cx.update_window(harness.window, |_, window, app| {
-        window.activate_accessibility_for_test();
         window.click("card-media", app);
         window.render_frame(app);
         window.press("down", app);
@@ -766,9 +764,7 @@ fn review_intervals_undo_scope_card_audio_and_autoplay_setting(cx: &mut TestAppC
     cx.run_until_parked();
     cx.update_window(harness.window, |_, window, app| {
         window.render_frame(app);
-        let a11y = window.debug_a11y_tree_json().expect("a11y tree");
-        assert!(a11y.contains("bonjour"));
-        assert!(!a11y.contains("at home"));
+        assert!(window.try_find(("edit-card", 1usize)).is_none());
         window.click(("edit-card", 0usize), app);
     })
     .unwrap();
@@ -802,14 +798,18 @@ fn review_intervals_undo_scope_card_audio_and_autoplay_setting(cx: &mut TestAppC
     cx.update_window(harness.window, |_, window, app| {
         window.click("review-reveal", app);
         window.render_frame(app);
-        let a11y = window.debug_a11y_tree_json().expect("a11y tree");
+        assert_eq!(window.find("review-prompt").label(), Some("bonjour"));
         assert!(
-            a11y.contains("bonjour"),
-            "scoped review must start with filtered card"
+            window
+                .find("again")
+                .label()
+                .is_some_and(|label| label.starts_with("1 Again (1m)"))
         );
         assert!(
-            a11y.contains("1 Again (1m)") && a11y.contains("3 Good ("),
-            "rating buttons must expose predicted FSRS interval labels: {a11y}"
+            window
+                .find("good")
+                .label()
+                .is_some_and(|label| label.starts_with("3 Good ("))
         );
         window.click("good", app);
     })

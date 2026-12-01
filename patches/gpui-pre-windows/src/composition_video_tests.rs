@@ -21,6 +21,9 @@ const HEIGHT: u32 = 160;
 const VIDEO_WIDTH: u32 = 160;
 const VIDEO_HEIGHT: u32 = 90;
 
+#[path = "native_host_pixel_test.rs"]
+mod native_host_pixel_test;
+
 struct TestWindow {
     hwnd: HWND,
     previous_dpi: DPI_AWARENESS_CONTEXT,
@@ -137,7 +140,10 @@ fn scene(viewport_width: i32) -> Scene {
         rect((8 + viewport_width / 2 - 2) as f32, 114., 4., 12.),
         hsla(0., 0., 1., 1.).into(),
     );
-    scene.insert_primitive(NativeAperture {
+    scene.insert_primitive(PaintNativeView {
+        id: NativeViewId::for_test(1),
+        hitbox_id: HitboxId::placeholder(),
+        background: Hsla::transparent_black(),
         order: 0,
         bounds: rect(8., 16., viewport_width as f32, VIDEO_HEIGHT as f32),
         content_mask: ContentMask { bounds: full },
@@ -371,7 +377,7 @@ fn shared_transaction_keeps_video_and_ui_markers_together_in_dwm_pixels() {
     };
     let child_log = std::fs::read_to_string(log).unwrap();
     assert!(
-        status.success(),
+        status.success() && child_log.contains("owned DWM samples="),
         "owned compositor pixel test failed: {status}\n{}",
         child_log
     );

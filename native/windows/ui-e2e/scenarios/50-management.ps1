@@ -4,6 +4,11 @@ Click-Ui -Id notebook-cards
 $editCard = Wait-Ui -Id 'edit-card-*' -Enabled
 $editCardId = $editCard.Current.AutomationId
 Click-Ui -Element $editCard
+if ($JapaneseIme) {
+    Invoke-UiStory 'native-japanese-ime' {
+        . (Join-Path $PSScriptRoot '../japanese-ime.ps1')
+    }
+}
 Click-Ui -Id card-form-audio -Enabled
 Click-Ui -Id suspend-card -Name 'Suspend review'
 Click-Ui -Id suspend-card -Name 'Resume review'

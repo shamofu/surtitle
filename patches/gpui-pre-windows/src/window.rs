@@ -685,7 +685,50 @@ impl Drop for WindowsWindow {
     }
 }
 
+/// Returns the GPUI element for this window's DirectComposition video target.
+///
+/// # Safety
+/// The window must belong to this backend or GPUI's stock test platform.
+/// Other platforms can expect a different object in `attach_native_view`.
+pub unsafe fn composition_video_view(window: &mut Window, cx: &mut App) -> Result<NativeView> {
+    #[cfg(feature = "test-support")]
+    let test_owner = window.window_handle();
+    let pointer = match rwh::HasWindowHandle::window_handle(window) {
+        Ok(handle) => {
+            let rwh::RawWindowHandle::Win32(handle) = handle.as_raw() else {
+                anyhow::bail!("video requires a Windows GPUI window");
+            };
+            let hwnd = HWND(handle.hwnd.get() as *mut _);
+            anyhow::ensure!(
+                is_gpui_window(hwnd),
+                "video requires the GPUI Windows renderer"
+            );
+            std::ptr::NonNull::new(hwnd.0).context("missing composition window")?
+        }
+        // GPUI's deterministic TestWindow registers the attachment without
+        // dereferencing its argument. It has a logical owner and no HWND.
+        #[cfg(feature = "test-support")]
+        Err(rwh::HandleError::NotSupported) if cx.is_test() => {
+            std::ptr::NonNull::from(&test_owner).cast()
+        }
+        Err(error) => anyhow::bail!("could not resolve composition window: {error}"),
+    };
+    // SAFETY: The Windows backend recognizes only its own live window handle,
+    // and retains a weak reference to that composition owner. On the stock
+    // test platform the logical handle above is live for the attachment call.
+    unsafe { NativeView::new(pointer, window, cx) }
+}
+
 impl PlatformWindow for WindowsWindow {
+    unsafe fn attach_native_view(
+        &self,
+        _id: NativeViewId,
+        view: std::ptr::NonNull<std::ffi::c_void>,
+    ) -> Option<Box<dyn std::any::Any>> {
+        (view.as_ptr() == self.hwnd.0)
+            .then(|| Box::new(Rc::downgrade(&self.0)) as Box<dyn std::any::Any>)
+    }
+
     fn bounds(&self) -> Bounds<Pixels> {
         self.state.bounds()
     }
@@ -1590,7 +1633,6 @@ unsafe extern "system" fn window_procedure(
             inner.dialog_owner.close();
             inner.dialog_destroyed();
         }
-        inner.dialog_native_event(msg);
         inner.handle_msg(hwnd, msg, wparam, lparam)
     } else {
         unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }

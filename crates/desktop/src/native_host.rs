@@ -22,10 +22,13 @@ use std::{
 };
 
 struct NativeHost {
+    #[cfg(windows)]
+    video_view: gpui_kit::NativeView,
     player: Option<player::Player>,
     state: player::PlayerState,
     clicked: Arc<AtomicBool>,
     error: Option<String>,
+    pixel_fixture_tick: Option<usize>,
 }
 
 impl NativeHost {
@@ -68,6 +71,11 @@ impl NativeHost {
                         }
                         if let Some(player) = &mut this.player {
                             this.state = player.poll();
+                            if this.state.video_width > 0
+                                && let Some(tick) = &mut this.pixel_fixture_tick
+                            {
+                                *tick = tick.wrapping_add(1);
+                            }
                         }
                         cx.notify();
                     })
@@ -79,10 +87,14 @@ impl NativeHost {
         })
         .detach();
         Ok(Self {
+            #[cfg(windows)]
+            // SAFETY: The native host opens its window on the GPUI Windows platform.
+            video_view: unsafe { gpui_windows::composition_video_view(window, cx)? },
             player: Some(player),
             state: player::PlayerState::default(),
             clicked,
             error: None,
+            pixel_fixture_tick: None,
         })
     }
 
@@ -102,9 +114,60 @@ impl NativeHost {
     }
 }
 
-impl Render for NativeHost {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+impl NativeHost {
+    fn viewport(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let view = cx.entity().downgrade();
+        let viewport = div().relative().w_full().flex_1().min_h(px(0.)).child(
+            canvas(
+                move |bounds, window, cx| {
+                    let _ = view.update(cx, |this, _| {
+                        if let Some(player) = &mut this.player {
+                            let rect = player::Bounds {
+                                x: f32::from(bounds.origin.x) as f64,
+                                y: f32::from(bounds.origin.y) as f64,
+                                width: f32::from(bounds.size.width) as f64,
+                                height: f32::from(bounds.size.height) as f64,
+                                scale_factor: window.scale_factor() as f64,
+                                clip: None,
+                                occlusions: vec![],
+                                input_blocked: false,
+                            };
+                            if let Err(error) = player.control(&player::Control {
+                                action: "bounds".into(),
+                                value: None,
+                                start_ms: None,
+                                end_ms: None,
+                                bounds: Some(rect),
+                                track_kind: None,
+                            }) {
+                                this.error = Some(error.to_string());
+                            }
+                        }
+                    });
+                },
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .inset_0(),
+        );
+        #[cfg(windows)]
+        let viewport = viewport.child(self.video_view.clone());
+        viewport.child(
+            div()
+                .id("native-host-video")
+                .absolute()
+                .inset_0()
+                .on_click(cx.listener(|this, _, _, _| this.control("toggle-pause", None))),
+        )
+    }
+}
+
+impl Render for NativeHost {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(tick) = self.pixel_fixture_tick {
+            let viewport = self.viewport(cx);
+            return pixel_fixture(viewport, tick, window.scale_factor()).into_any_element();
+        }
         div()
             .flex()
             .flex_col()
@@ -112,51 +175,7 @@ impl Render for NativeHost {
             .bg(rgb(0x181d26))
             .text_color(rgb(0xedf2f7))
             .child(div().p_3().child("Surtitle · Native video host validation"))
-            .child(
-                div()
-                    .id("native-host-video")
-                    .w_full()
-                    .flex_1()
-                    .min_h(px(0.))
-                    .on_click(cx.listener(|this, _, _, _| this.control("toggle-pause", None)))
-                    .child(
-                        canvas(
-                            move |bounds, window, cx| {
-                                let _ = view.update(cx, |this, _| {
-                                    if let Some(player) = &mut this.player {
-                                        let rect = player::Bounds {
-                                            x: f32::from(bounds.origin.x) as f64,
-                                            y: f32::from(bounds.origin.y) as f64,
-                                            width: f32::from(bounds.size.width) as f64,
-                                            height: f32::from(bounds.size.height) as f64,
-                                            scale_factor: window.scale_factor() as f64,
-                                            clip: None,
-                                            occlusions: vec![],
-                                            input_blocked: false,
-                                        };
-                                        if let Err(error) = player.control(&player::Control {
-                                            action: "bounds".into(),
-                                            value: None,
-                                            start_ms: None,
-                                            end_ms: None,
-                                            bounds: Some(rect),
-                                            track_kind: None,
-                                        }) {
-                                            this.error = Some(error.to_string());
-                                        }
-                                    }
-                                });
-                            },
-                            |bounds, _, window, _| {
-                                #[cfg(windows)]
-                                window.paint_native_aperture(bounds);
-                                #[cfg(not(windows))]
-                                let _ = (bounds, window);
-                            },
-                        )
-                        .size_full(),
-                    ),
-            )
+            .child(self.viewport(cx))
             .child(
                 div()
                     .p_3()
@@ -234,7 +253,40 @@ impl Render for NativeHost {
                         .unwrap_or_default(),
                 ),
             )
+            .into_any_element()
     }
+}
+
+/// The same Player viewport as the interactive host. Geometry is in physical
+/// pixels to match the compositor capture on fractional-DPI displays.
+fn pixel_fixture(viewport: impl IntoElement, tick: usize, scale: f32) -> impl IntoElement {
+    let split = tick < 28;
+    let widths = [280, 200, 264, 184, 248, 216, 288, 192];
+    let width = if split {
+        200
+    } else {
+        widths[(tick - 28) % widths.len()]
+    };
+    // Advance the UI marker to the next pose while video placement still has
+    // its previous width. Normal frames then advance both in one GPUI draw.
+    let marker_width = if (5..28).contains(&tick) { 280 } else { width };
+    let physical = |n: i32| px(n as f32 / scale);
+    let rect = |x, y, w, h| {
+        div()
+            .absolute()
+            .left(physical(x))
+            .top(physical(y))
+            .w(physical(w))
+            .h(physical(h))
+    };
+    div().size_full().child(
+        rect(0, 0, 320, 160)
+            .bg(rgb(0xff00ff))
+            .child(rect(4, 4, 312, 152).bg(rgb(0x000000)))
+            .child(rect(8, 16, width, 90).flex().flex_col().child(viewport))
+            .child(rect(8 + marker_width / 2 - 2, 114, 4, 12).bg(rgb(0xffffff)))
+            .child(rect(8, 5, 8, 8).bg(rgb(if split { 0xff0000 } else { 0x00ffff }))),
+    )
 }
 
 struct HostDialog;
@@ -271,30 +323,56 @@ pub fn run() -> anyhow::Result<()> {
             .ok_or_else(|| anyhow::anyhow!("local media required"))?,
     )
     .canonicalize()?;
+    let fixture = args.next();
+    anyhow::ensure!(
+        fixture
+            .as_deref()
+            .is_none_or(|arg| arg == "--composition-fixture")
+            && args.next().is_none(),
+        "unexpected native host argument"
+    );
+    let fixture = fixture.is_some();
     // Must precede GPUI and its worker threads. This affects only this process.
     unsafe {
         std::env::set_var("GPUI_DISABLE_DIRECT_COMPOSITION", "false");
     }
+    let runtime = tokio::runtime::Runtime::new()?;
+    let _runtime = runtime.enter();
     gpui_kit::application()
         .with_assets(crate::ui::assets::Assets)
         .run(move |cx| {
             gpui_kit::init(cx);
-            let bounds = gpui_kit::Bounds::centered(None, size(px(1280.), px(800.)), cx);
+            let bounds = gpui_kit::Bounds::centered(
+                None,
+                if fixture {
+                    size(px(480.), px(300.))
+                } else {
+                    size(px(1280.), px(800.))
+                },
+                cx,
+            );
             let result = gpui_kit::open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     titlebar: Some(gpui_kit::TitlebarOptions {
-                        title: Some("Surtitle · Native host".into()),
+                        title: Some(if fixture {
+                            format!("Surtitle composition fixture {}", std::process::id()).into()
+                        } else {
+                            "Surtitle · Native host".into()
+                        }),
                         ..Default::default()
                     }),
-                    window_min_size: Some(size(px(800.), px(600.))),
+                    window_min_size: (!fixture).then(|| size(px(800.), px(600.))),
+                    focus: !fixture,
                     ..Default::default()
                 },
                 cx,
                 |window, cx| {
                     cx.new(|cx| {
-                        NativeHost::new(&resources, &media, window, cx)
-                            .expect("native player startup")
+                        let mut host = NativeHost::new(&resources, &media, window, cx)
+                            .expect("native player startup");
+                        host.pixel_fixture_tick = fixture.then_some(0);
+                        host
                     })
                 },
             );

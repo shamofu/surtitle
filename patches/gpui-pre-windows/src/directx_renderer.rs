@@ -480,7 +480,7 @@ impl DirectXRenderer {
 
         // An aperture clears pixels already rendered. When present, draw opaque
         // quads with their ordered batches so a later overlay survives the clear.
-        let use_scene_prepass = scene.native_apertures.is_empty();
+        let use_scene_prepass = scene.native_views.is_empty();
         if use_scene_prepass && !scene.quads.is_empty() {
             let _annotation = annotation.as_ref().map(|annotation| {
                 Annotation::new(
@@ -516,7 +516,6 @@ impl DirectXRenderer {
                     quad_cursor += range.len() as u32;
                     self.draw_quads(range.start, range.len())
                 }
-                PrimitiveBatch::NativeApertures(range) => self.draw_native_apertures(&scene.native_apertures[range]),
                 PrimitiveBatch::Paths(range) => {
                     let tiles_start = path_tile_cursor;
                     path_tile_cursor += scene.paths[range]
@@ -536,8 +535,7 @@ impl DirectXRenderer {
                     self.draw_polychrome_sprites(texture_id, range.start, range.len())
                 }
                 PrimitiveBatch::Surfaces(range) => self.draw_surfaces(&scene.surfaces[range]),
-                // Native views are only composited on macOS.
-                PrimitiveBatch::NativeViews(_) => Ok(()),
+                PrimitiveBatch::NativeViews(range) => self.draw_native_apertures(&scene.native_views[range]),
             }
             .with_context(|| {
                 format!(
@@ -799,11 +797,11 @@ impl DirectXRenderer {
         Ok(())
     }
 
-    fn draw_native_apertures(&mut self, apertures: &[NativeAperture]) -> Result<()> {
-        let rectangles: Vec<_> = apertures
+    fn draw_native_apertures(&mut self, views: &[PaintNativeView]) -> Result<()> {
+        let rectangles: Vec<_> = views
             .iter()
-            .filter_map(|aperture| {
-                let bounds = aperture.bounds.intersect(&aperture.content_mask.bounds);
+            .filter_map(|view| {
+                let bounds = view.bounds.intersect(&view.content_mask.bounds);
                 // Round inward: the transparent opening must never cut a pixel out
                 // of adjacent opaque UI, including at fractional DPI.
                 let rect = RECT {

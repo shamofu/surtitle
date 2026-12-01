@@ -1,5 +1,5 @@
 [CmdletBinding()]
-param([switch]$WithDevModel)
+param([switch]$WithDevModel, [switch]$PublicD3D11)
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 Add-Type -AssemblyName System.IO.Compression.FileSystem
@@ -78,14 +78,27 @@ function Copy-Runtime([string]$source, [string]$target) {
     Copy-Item -LiteralPath $source -Destination $target -Force
 }
 $cache = Resolve-RepoPath 'work/native-cache'
-$runtime = Resolve-RepoPath 'work/resources/native'
+$runtime = if ($PublicD3D11) { Resolve-RepoPath 'work/native-candidate/resources/native' } else { Resolve-RepoPath 'work/resources/native' }
 New-Item -ItemType Directory -Path $cache,$runtime -Force | Out-Null
 foreach ($component in $manifest.components) {
-    Write-Host "Preparing $($component.id) $($component.version) for development."
+    $sourceCandidate = $PublicD3D11 -and $component.id -eq 'libmpv'
+    $version = if ($sourceCandidate) { 'public-d3d11' } else { $component.version }
+    Write-Host "Preparing $($component.id) $version for development."
     $tempStaging = $null
     try {
         if ($component.format -eq 'source-build') {
-            $staging = Resolve-RepoPath $component.localRuntimePath
+            $staging = if ($sourceCandidate) { Resolve-RepoPath 'work/native-candidate/artifact' } else { Resolve-RepoPath $component.localRuntimePath }
+            if ($sourceCandidate) {
+                $sourceArchive = Join-Path $staging ([IO.Path]::GetFileName($component.redistribution.correspondingSource.path))
+                if ((& tar -xOf $sourceArchive native/build/selected-variant) -cne 'public-d3d11') {
+                    throw "Expected a public-d3d11 corresponding-source archive at $sourceArchive"
+                }
+                $builtCatalog = (& tar -xOf $sourceArchive native/build/sources.json) -join "`n"
+                $expectedCatalog = (Get-Content -LiteralPath (Join-Path $repoRoot 'native/build/sources.json') -Encoding utf8) -join "`n"
+                if ($builtCatalog -cne $expectedCatalog) { throw 'Candidate source catalog differs from the workspace pins. Rebuild the candidate.' }
+                $builtCommit = ($builtCatalog | ConvertFrom-Json).variants.'public-d3d11'.mpv.commit
+                if ($builtCommit -cnotmatch '^[0-9a-f]{40}$') { throw 'Missing candidate mpv commit in corresponding source.' }
+            }
         } else {
             if ($component.format -ne 'zip') { throw "Unsupported native archive format: $($component.format)" }
             if ($component.id -notmatch '^[A-Za-z0-9_.-]+$' -or $component.version -notmatch '^[A-Za-z0-9_.-]+$' -or
@@ -115,7 +128,11 @@ foreach ($component in $manifest.components) {
     }
     foreach ($notice in $component.noticeFiles) {
         $source = Resolve-RepoPath $notice.path
-        Copy-Item -LiteralPath $source -Destination (Join-Path $runtime ([IO.Path]::GetFileName($source))) -Force
+        $destination = Join-Path $runtime ([IO.Path]::GetFileName($source))
+        Copy-Item -LiteralPath $source -Destination $destination -Force
+        if ($sourceCandidate) {
+            Add-Content -LiteralPath $destination -Value "`nSurtitle public D3D11 candidate uses mpv development $($builtCommit.Substring(0, 7)) (commit $builtCommit)." -Encoding utf8
+        }
     }
 }
 if ($WithDevModel) {

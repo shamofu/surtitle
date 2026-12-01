@@ -27,21 +27,6 @@ use surtitle_core::StudyCard;
 mod form;
 pub(super) use form::CardForm;
 
-#[derive(Clone)]
-enum ReviewVisual {
-    Card(Box<StudyCard>, bool),
-    Complete {
-        reviewed_empty: bool,
-        filtered_scope: bool,
-    },
-    Wipe {
-        current: Box<ReviewVisual>,
-        outgoing: Box<ReviewVisual>,
-        progress: f32,
-        reverse: bool,
-    },
-}
-
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
 enum CardStatusFilter {
     #[default]
@@ -74,11 +59,7 @@ pub(crate) struct CardsView {
     focus_after_rating: Option<gpui_kit::FocusHandle>,
     review_current: Option<String>,
     review_scroll: gpui_kit::ScrollHandle,
-    review_last: Option<ReviewVisual>,
-    review_outgoing: Option<ReviewVisual>,
-    review_started: Option<std::time::Instant>,
-    review_wipe: f32,
-    review_wipe_reverse: bool,
+
     language: Option<String>,
     media_filter: Option<String>,
     status_filter: CardStatusFilter,
@@ -119,7 +100,6 @@ impl CardsView {
             UiEvent::ClearReviewScope if this.review => {
                 this.language = None;
                 this.media_filter = None;
-                this.review_wipe_reverse = false;
                 cx.notify();
             }
             _ => {}
@@ -154,11 +134,7 @@ impl CardsView {
             focus_after_rating: None,
             review_current: None,
             review_scroll: Default::default(),
-            review_last: None,
-            review_outgoing: None,
-            review_started: None,
-            review_wipe: 1.,
-            review_wipe_reverse: false,
+
             language: None,
             media_filter: None,
             status_filter: CardStatusFilter::All,
@@ -188,18 +164,12 @@ impl CardsView {
     ) {
         self.language = language;
         self.media_filter = media_id;
-        self.review_wipe_reverse = false;
         cx.notify();
     }
     pub fn set_active(&mut self, active: bool) {
         self.review_active = active;
         if !active {
             self.autoplay_card_id = None;
-            self.review_last = None;
-            self.review_outgoing = None;
-            self.review_started = None;
-            self.review_wipe = 1.;
-            self.review_wipe_reverse = false;
         }
     }
     #[cfg(test)]
@@ -223,7 +193,6 @@ impl CardsView {
         card: &StudyCard,
         revealed: bool,
         disabled: bool,
-        active: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> gpui_kit::AnyElement {
@@ -246,11 +215,7 @@ impl CardsView {
             .py(px(if short { 10. } else { 20. }))
             .child(
                 div()
-                    .id(if active {
-                        "review-prompt"
-                    } else {
-                        "review-outgoing-prompt"
-                    })
+                    .id("review-prompt")
                     .test_support()
                     .track_focus(&self.prompt_focus)
                     .role(gpui_kit::accesskit::Role::Heading)
@@ -282,23 +247,17 @@ impl CardsView {
             let audio_label = t("文脈を聴く", "Listen in context");
             prompt = prompt.child(
                 div().child(
-                    button(if active {
-                        "review-audio"
-                    } else {
-                        "review-outgoing-audio"
-                    })
-                    .ghost()
-                    .icon(IconName::AudioLines)
-                    .accessibility_id(if active {
-                        "review-audio"
-                    } else {
-                        "review-outgoing-audio"
-                    })
-                    .accessibility_label(audio_label)
-                    .tooltip(t("文脈を聴く (R)", "Listen in context (R)"))
-                    .child(row().gap_2().child(audio_label).child(keycap_hint("r", cx)))
-                    .disabled(disabled)
-                    .on_click(cx.listener(move |this, _, _, cx| this.audio(audio_id.clone(), cx))),
+                    button("review-audio")
+                        .ghost()
+                        .icon(IconName::AudioLines)
+                        .accessibility_id("review-audio")
+                        .accessibility_label(audio_label)
+                        .tooltip(t("文脈を聴く (R)", "Listen in context (R)"))
+                        .child(row().gap_2().child(audio_label).child(keycap_hint("r", cx)))
+                        .disabled(disabled)
+                        .on_click(
+                            cx.listener(move |this, _, _, cx| this.audio(audio_id.clone(), cx)),
+                        ),
                 ),
             );
         }
@@ -335,11 +294,7 @@ impl CardsView {
             )
             .child(
                 div()
-                    .id(if active {
-                        "review-meaning"
-                    } else {
-                        "review-outgoing-meaning"
-                    })
+                    .id("review-meaning")
                     .test_support()
                     .track_focus(&self.answer_focus)
                     .role(gpui_kit::accesskit::Role::Label)
@@ -357,11 +312,7 @@ impl CardsView {
                         .child(muted(t("例文の訳", "Example translation")))
                         .child(
                             div()
-                                .id(if active {
-                                    "review-translation"
-                                } else {
-                                    "review-outgoing-translation"
-                                })
+                                .id("review-translation")
                                 .role(gpui_kit::accesskit::Role::Label)
                                 .aria_value(text.clone())
                                 .text_size(px(15.))
@@ -382,11 +333,7 @@ impl CardsView {
                         .child(muted(t("解説・メモ", "Explanation and notes")))
                         .child(
                             div()
-                                .id(if active {
-                                    "review-explanation"
-                                } else {
-                                    "review-outgoing-explanation"
-                                })
+                                .id("review-explanation")
                                 .role(gpui_kit::accesskit::Role::Label)
                                 .aria_value(text.clone())
                                 .text_size(px(15.))
@@ -396,13 +343,12 @@ impl CardsView {
                         ),
                 )
             });
-        let answer = column()
-            .relative()
-            .gap_0()
-            .child(super::motion_controls::reveal_vertical(
-                super::motion::interactive(answer_content, revealed),
+        let answer = column().relative().gap_0().when(revealed, |answer| {
+            answer.child(super::motion_controls::reveal_vertical(
+                answer_content,
                 answer_progress,
-            ));
+            ))
+        });
         let study_target = super::session::StudyTarget {
             media_id: media_id.clone(),
             cue_id: (!card.segment_id.is_empty()).then(|| card.segment_id.clone()),
@@ -419,44 +365,32 @@ impl CardsView {
             .border_t_1()
             .border_color(theme.border)
             .child(
-                button(if active {
-                    "review-source"
-                } else {
-                    "review-outgoing-source"
-                })
-                .ghost()
-                .icon(IconName::BookOpen)
-                .accessibility_id(if active {
-                    "review-source"
-                } else {
-                    "review-outgoing-source"
-                })
-                .flex_1()
-                .min_w_0()
-                .h_auto()
-                .min_h(px(36.))
-                .py_2()
-                .accessibility_label(source_title.clone())
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .whitespace_normal()
-                        .child(source_title),
-                )
-                .disabled(disabled || !source_available)
-                .on_click(move |_, _, cx| {
-                    let target = study_target.clone();
-                    source.update(cx, |s, cx| s.open_study_at(target, cx))
-                }),
+                button("review-source")
+                    .ghost()
+                    .icon(IconName::BookOpen)
+                    .accessibility_id("review-source")
+                    .flex_1()
+                    .min_w_0()
+                    .h_auto()
+                    .min_h(px(36.))
+                    .py_2()
+                    .accessibility_label(source_title.clone())
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .whitespace_normal()
+                            .child(source_title),
+                    )
+                    .disabled(disabled || !source_available)
+                    .on_click(move |_, _, cx| {
+                        let target = study_target.clone();
+                        source.update(cx, |s, cx| s.open_study_at(target, cx))
+                    }),
             )
             .child({
                 let edit_id = card.id.clone();
-                let edit_control_id = if active {
-                    "review-edit"
-                } else {
-                    "review-outgoing-edit"
-                };
+                let edit_control_id = "review-edit";
                 let edit_label = t("編集", "Edit");
                 button(edit_control_id)
                     .ghost()
@@ -511,11 +445,7 @@ impl CardsView {
             .child(
                 answer
                     .flex_1()
-                    .id(if active {
-                        "review-answer-scroll"
-                    } else {
-                        "review-outgoing-answer-scroll"
-                    })
+                    .id("review-answer-scroll")
                     .min_h(px(64.))
                     .overflow_y_scroll()
                     .test_support(),
@@ -551,7 +481,6 @@ impl CardsView {
         reviewed_empty: bool,
         filtered_scope: bool,
         disabled: bool,
-        active: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> gpui_kit::AnyElement {
@@ -571,28 +500,20 @@ impl CardsView {
             t("今回の復習が終わりました", "Review complete")
         };
         let title = div()
-            .id(if active {
-                "review-complete"
-            } else {
-                "review-outgoing-complete"
-            })
+            .id("review-complete")
             .role(gpui_kit::accesskit::Role::Heading)
             .aria_level(2)
             .aria_label(heading)
             .text_size(px(24.))
             .font_weight(gpui_kit::FontWeight::MEDIUM)
             .child(heading);
-        let title = if active {
-            title
-                .test_support()
-                .track_focus(&self.prompt_focus)
-                .when(!self.prompt_focus.is_focused(window), |heading| {
-                    heading.aria_active_descendant()
-                })
-                .into_any_element()
-        } else {
-            title.into_any_element()
-        };
+        let title = title
+            .test_support()
+            .track_focus(&self.prompt_focus)
+            .when(!self.prompt_focus.is_focused(window), |heading| {
+                heading.aria_active_descendant()
+            })
+            .into_any_element();
         Empty::new()
             .min_h(px(360.))
             .py_9()
@@ -619,93 +540,48 @@ impl CardsView {
                         .gap_2()
                         .when(filtered_scope, |actions| {
                             actions.child(
-                                button(if active {
-                                    "review-clear-scope"
-                                } else {
-                                    "review-outgoing-clear-scope"
-                                })
-                                .label(t("すべての表現を復習", "Review all phrases"))
-                                .disabled(disabled)
-                                .on_click(cx.listener(
-                                    |this, _, _, cx| {
+                                button("review-clear-scope")
+                                    .label(t("すべての表現を復習", "Review all phrases"))
+                                    .disabled(disabled)
+                                    .on_click(cx.listener(|this, _, _, cx| {
                                         this.set_scope(None, None, cx);
-                                    },
-                                )),
+                                    })),
                             )
                         })
                         .child(
-                            button(if active {
-                                "review-library"
-                            } else {
-                                "review-outgoing-library"
-                            })
-                            .accessibility_id(if active {
-                                "review-return"
-                            } else {
-                                "review-outgoing-return"
-                            })
-                            .primary()
-                            .tooltip(format!("{return_label} (Enter)"))
-                            .w_full()
-                            .min_w_0()
-                            .h_auto()
-                            .min_h(px(38.))
-                            .py_2()
-                            .accessibility_label(return_label.clone())
-                            .child(
-                                div()
-                                    .w_full()
-                                    .min_w_0()
-                                    .whitespace_normal()
-                                    .child(return_label),
-                            )
-                            .disabled(disabled)
-                            .on_click(move |_, _, cx| {
-                                library.update(cx, |s, cx| s.navigate(return_route.clone(), cx))
-                            }),
+                            button("review-library")
+                                .accessibility_id("review-return")
+                                .primary()
+                                .tooltip(format!("{return_label} (Enter)"))
+                                .w_full()
+                                .min_w_0()
+                                .h_auto()
+                                .min_h(px(38.))
+                                .py_2()
+                                .accessibility_label(return_label.clone())
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .min_w_0()
+                                        .whitespace_normal()
+                                        .child(return_label),
+                                )
+                                .disabled(disabled)
+                                .on_click(move |_, _, cx| {
+                                    library.update(cx, |s, cx| s.navigate(return_route.clone(), cx))
+                                }),
                         )
                         .child(
-                            button(if active {
-                                "review-phrases"
-                            } else {
-                                "review-outgoing-phrases"
-                            })
-                            .label(t("学習ノートを開く", "Open notebook"))
-                            .disabled(disabled)
-                            .on_click(move |_, _, cx| {
-                                phrases.update(cx, |s, cx| s.navigate(Route::Cards, cx))
-                            }),
+                            button("review-phrases")
+                                .label(t("学習ノートを開く", "Open notebook"))
+                                .disabled(disabled)
+                                .on_click(move |_, _, cx| {
+                                    phrases.update(cx, |s, cx| s.navigate(Route::Cards, cx))
+                                }),
                         ),
                 ),
             )
             .into_any_element()
-    }
-    fn review_visual(
-        &self,
-        visual: &ReviewVisual,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> gpui_kit::AnyElement {
-        match visual {
-            ReviewVisual::Card(card, revealed) => {
-                self.review_card(card, *revealed, true, false, window, cx)
-            }
-            ReviewVisual::Complete {
-                reviewed_empty,
-                filtered_scope,
-            } => self.review_complete(*reviewed_empty, *filtered_scope, true, false, window, cx),
-            ReviewVisual::Wipe {
-                current,
-                outgoing,
-                progress,
-                reverse,
-            } => {
-                let current = self.review_visual(current, window, cx);
-                let outgoing = self.review_visual(outgoing, window, cx);
-                super::motion_controls::wipe_direction(current, Some(outgoing), *progress, *reverse)
-                    .into_any_element()
-            }
-        }
     }
     fn reveal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if window.viewport_size().height < px(600.) {
@@ -931,7 +807,6 @@ impl CardsView {
                         this.reviewed.insert(reviewed_id, previous_due);
                         this.last_undo = Some(receipt);
                         this.revealed = false;
-                        this.review_wipe_reverse = false;
                         this.focus_after_rating = return_focus;
                         this.session.update(cx, |session, cx| session.refresh(cx));
                     }
@@ -968,7 +843,6 @@ impl CardsView {
                         this.last_undo = None;
                         this.reviewed.remove(&card_id);
                         this.revealed = false;
-                        this.review_wipe_reverse = true;
                         this.autoplay_card_id = Some(card_id);
                         this.focus_after_rating = return_focus;
                         this.session.update(cx, |session, cx| session.refresh(cx));
@@ -1016,7 +890,6 @@ impl CardsView {
                         .on_click(move |_, _, cx| {
                             let _ = view.update(cx, |this, cx| {
                                 this.language = None;
-                                this.review_wipe_reverse = false;
                                 cx.notify();
                             });
                         }),
@@ -1030,7 +903,6 @@ impl CardsView {
                             .on_click(move |_, _, cx| {
                                 let _ = view.update(cx, |this, cx| {
                                     this.language = Some(code.clone());
-                                    this.review_wipe_reverse = false;
                                     cx.notify();
                                 });
                             }),
@@ -1121,7 +993,6 @@ impl CardsView {
                         .on_click(move |_, _, cx| {
                             let _ = view.update(cx, |this, cx| {
                                 this.media_filter = None;
-                                this.review_wipe_reverse = false;
                                 cx.notify();
                             });
                         }),
@@ -1135,7 +1006,6 @@ impl CardsView {
                             .on_click(move |_, _, cx| {
                                 let _ = view.update(cx, |this, cx| {
                                     this.media_filter = Some(target.clone());
-                                    this.review_wipe_reverse = false;
                                     cx.notify();
                                 });
                             }),
@@ -1176,11 +1046,6 @@ impl Render for CardsView {
             self.reviewed.clear();
             self.autoplay_card_id = None;
             self.review_current = None;
-            self.review_last = None;
-            self.review_outgoing = None;
-            self.review_started = None;
-            self.review_wipe = 1.;
-            self.review_wipe_reverse = false;
         }
         let snapshot = self.session.read(cx).snapshot.clone();
         let query = self.search.read(cx).value().trim().to_lowercase();
@@ -1294,52 +1159,13 @@ impl Render for CardsView {
                 }
             }
             let next_id = current.as_ref().map(|card| card.id.clone());
-            let had_visual = self.review_last.is_some();
             if self.review_current != next_id {
                 self.review_scroll.set_offset(Default::default());
                 self.revealed = false;
             }
-            if self.review_current != next_id && had_visual {
-                self.review_outgoing = self.review_last.take();
-                self.review_started = Some(cx.background_executor().now());
-            }
             self.review_current = next_id;
-            self.review_wipe = self.review_started.map_or(1., |started| {
-                let progress = (cx
-                    .background_executor()
-                    .now()
-                    .saturating_duration_since(started)
-                    .as_secs_f32()
-                    / super::motion::REVIEW.as_secs_f32())
-                .clamp(0., 1.);
-                super::motion::entering_easing().sample(progress)
-            });
-            if cx.reduce_motion() || !window.is_visible() || self.review_wipe >= 1. {
-                self.review_wipe = 1.;
-                self.review_outgoing = None;
-                self.review_started = None;
-            } else {
-                window.request_animation_frame();
-            }
-
             let reviewed_empty = self.reviewed.is_empty();
             let filtered_scope = self.language.is_some() || self.media_filter.is_some();
-            let current_visual = match current.as_ref() {
-                Some(card) => ReviewVisual::Card(Box::new(card.clone()), self.revealed),
-                None => ReviewVisual::Complete {
-                    reviewed_empty,
-                    filtered_scope,
-                },
-            };
-            self.review_last = Some(match self.review_outgoing.clone() {
-                Some(outgoing) => ReviewVisual::Wipe {
-                    current: Box::new(current_visual),
-                    outgoing: Box::new(outgoing),
-                    progress: self.review_wipe,
-                    reverse: self.review_wipe_reverse,
-                },
-                None => current_visual,
-            });
             let total = self.reviewed.len() + cards.len();
             let back = self.session.clone();
             let (return_route, back_label) = match self
@@ -1586,17 +1412,8 @@ impl Render for CardsView {
                         .map(|i| format_days(i.easy_days))
                         .unwrap_or_default(),
                 ];
-                let body = self.review_card(&card, self.revealed, disabled, true, window, cx);
-                let outgoing = self
-                    .review_outgoing
-                    .as_ref()
-                    .map(|visual| self.review_visual(visual, window, cx));
-                inner = inner.child(super::motion_controls::wipe_direction(
-                    body,
-                    outgoing,
-                    self.review_wipe,
-                    self.review_wipe_reverse,
-                ));
+                let body = self.review_card(&card, self.revealed, disabled, window, cx);
+                inner = inner.child(body);
                 let ratings_progress = super::motion::reveal(
                     (format!("review-ratings-{}", card.id), "reveal"),
                     self.revealed,
@@ -1787,24 +1604,9 @@ impl Render for CardsView {
                     inner = inner.child(actions);
                 }
             } else {
-                let complete = self.review_complete(
-                    reviewed_empty,
-                    filtered_scope,
-                    disabled,
-                    true,
-                    window,
-                    cx,
-                );
-                let outgoing = self
-                    .review_outgoing
-                    .as_ref()
-                    .map(|visual| self.review_visual(visual, window, cx));
-                inner = inner.child(super::motion_controls::wipe_direction(
-                    complete,
-                    outgoing,
-                    self.review_wipe,
-                    self.review_wipe_reverse,
-                ));
+                let complete =
+                    self.review_complete(reviewed_empty, filtered_scope, disabled, window, cx);
+                inner = inner.child(complete);
             }
             let page = column()
                 .track_focus(&self.focus)

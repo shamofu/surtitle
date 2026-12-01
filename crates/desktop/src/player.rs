@@ -591,6 +591,9 @@ impl Player {
         #[cfg(windows)]
         {
             let (loaded, load_error, seek_events) = self.native.drain_events();
+            if let Some(error) = self.native.take_render_failure() {
+                self.state.error = Some(error);
+            }
             if !seek_events.is_empty()
                 && let Some(diagnostics) = &mut self.diagnostics
             {

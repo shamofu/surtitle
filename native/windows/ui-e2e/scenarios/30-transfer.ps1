@@ -14,6 +14,7 @@ foreach ($format in 'srt', 'vtt', 'csv', 'tsv', 'json', 'zip') {
     $null = Wait-Ui -Id export-data -Enabled
     $null = Wait-UiState { Test-Path -LiteralPath $destination -PathType Leaf } "the $format export"
     $null = Wait-Ui -Id reveal-export-0
+    $null = Wait-Ui -Id export-path-0 -Name $destination
     switch ($format) {
         { $_ -in 'srt','vtt' } {
             $contents = [IO.File]::ReadAllText($destination)

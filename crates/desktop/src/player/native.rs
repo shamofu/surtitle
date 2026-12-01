@@ -18,6 +18,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 mod composition_tests;
 mod input;
 mod regions;
+mod render;
 type Handle = *mut c_void;
 type Create = unsafe extern "C" fn() -> Handle;
 type Init = unsafe extern "C" fn(Handle) -> i32;
@@ -75,12 +76,18 @@ struct VideoSnapshotState {
     value: Option<VideoSnapshot>,
     dirty: bool,
     refresh_failed: bool,
+    playback_restarted: bool,
+    recover_paused_frame: bool,
+    paused_crop_before_change: Option<([i64; 4], Instant)>,
 }
 impl VideoSnapshotState {
     fn clear(&mut self, repair: bool) {
         self.value = None;
         self.dirty = repair;
         self.refresh_failed = false;
+        self.playback_restarted = false;
+        self.recover_paused_frame = repair;
+        self.paused_crop_before_change = None;
     }
 }
 pub struct Mpv {
@@ -89,6 +96,7 @@ pub struct Mpv {
     child: windows_sys::Win32::Foundation::HWND,
     placement: Arc<Mutex<SurfacePlacement>>,
     composition: Option<AcquireSwapChain>,
+    render: Option<render::Host>,
     composition_size: [u32; 2],
     video_snapshot: Mutex<VideoSnapshotState>,
     set: Set,
@@ -159,9 +167,11 @@ impl Mpv {
             let get: Get = *lib.get(b"mpv_get_property\0")?;
             let free_node: FreeNode = *lib.get(b"mpv_free_node_contents\0")?;
             let wait: Wait = *lib.get(b"mpv_wait_event\0")?;
-            let composition = gpui_windows::window_frame_update(parent)
-                .filter(|owner| owner.supports_composition_video())
-                .map(|_| {
+            let compose = gpui_windows::window_frame_update(parent)
+                .is_some_and(|owner| owner.supports_composition_video());
+            let public_render = compose && render::available(&lib)?;
+            let composition = (compose && !public_render)
+                .then(|| {
                     lib.get::<AcquireSwapChain>(b"mpv_surtitle_acquire_d3d11_swapchain\0")
                         .map(|symbol| *symbol)
                         .context(
@@ -212,7 +222,7 @@ impl Mpv {
                 ("idle", "yes".into()),
             ];
             let mut composition_size = [0, 0];
-            if composition.is_some() {
+            if compose {
                 // Keep this backing stable through companion-panel movement.
                 // The compositor uniformly fits its letterboxed video content.
                 use windows_sys::Win32::Graphics::Gdi::*;
@@ -231,14 +241,20 @@ impl Mpv {
                 };
                 composition_size = [width.max(1) as u32, height.max(1) as u32];
                 settings.retain(|(key, _)| *key != "wid");
-                settings.extend([
-                    ("gpu-context", "d3d11".into()),
-                    ("d3d11-output-mode", "composition".into()),
-                    (
-                        "d3d11-composition-size",
-                        format!("{}x{}", composition_size[0], composition_size[1]),
-                    ),
-                ]);
+                if public_render {
+                    settings.retain(|(key, _)| !matches!(*key, "vo" | "gpu-api" | "force-window"));
+                    settings.push(("vo", "libmpv".into()));
+                    settings.push(("force-window", "no".into()));
+                } else {
+                    settings.extend([
+                        ("gpu-context", "d3d11".into()),
+                        ("d3d11-output-mode", "composition".into()),
+                        (
+                            "d3d11-composition-size",
+                            format!("{}x{}", composition_size[0], composition_size[1]),
+                        ),
+                    ]);
+                }
             }
             for (key, value) in settings {
                 let (k, v) = (CString::new(key)?, CString::new(value.as_str())?);
@@ -283,12 +299,26 @@ impl Mpv {
                     describe_error(error_string, result)
                 );
             }
+            let lib = Arc::new(lib);
+            let render = if public_render {
+                match render::Host::start(handle, lib.clone(), composition_size) {
+                    Ok(host) => Some(host),
+                    Err(error) => {
+                        destroy(handle);
+                        DestroyWindow(child);
+                        return Err(error);
+                    }
+                }
+            } else {
+                None
+            };
             Ok(Self {
-                _library: Arc::new(lib),
+                _library: lib,
                 handle,
                 child,
                 placement: Arc::default(),
                 composition,
+                render,
                 composition_size,
                 video_snapshot: Mutex::default(),
                 set,
@@ -304,6 +334,16 @@ impl Mpv {
         }
     }
     pub fn set(&self, key: &str, value: &str) -> Result<()> {
+        let paused_crop = if key == "video-crop"
+            && self.render.is_some()
+            && self.string("pause").as_deref() == Some("yes")
+            && self.string("video-crop").as_deref() != Some(value)
+        {
+            self.output_crop()
+                .map(|crop| (crop, Instant::now() + std::time::Duration::from_millis(150)))
+        } else {
+            None
+        };
         let (k, v) = (CString::new(key)?, CString::new(value)?);
         let result = unsafe { (self.set)(self.handle, k.as_ptr(), v.as_ptr()) };
         ensure!(
@@ -311,12 +351,35 @@ impl Mpv {
             "mpv property {key} rejected: {}",
             describe_error(self.error_string, result)
         );
+        if key == "video-crop" || key == "vid" || (key == "pause" && value == "no") {
+            self.video_snapshot
+                .lock()
+                .unwrap()
+                .paused_crop_before_change = paused_crop;
+        }
         Ok(())
     }
+    fn output_crop(&self) -> Option<[i64; 4]> {
+        Some([
+            self.number("video-out-params/crop-x")? as i64,
+            self.number("video-out-params/crop-y")? as i64,
+            self.number("video-out-params/crop-w")? as i64,
+            self.number("video-out-params/crop-h")? as i64,
+        ])
+    }
     pub fn command(&self, args: &[&str]) -> Result<()> {
+        if args.first() == Some(&"seek") {
+            self.video_snapshot
+                .lock()
+                .unwrap()
+                .paused_crop_before_change = None;
+        }
         if matches!(args.first(), Some(&"stop" | &"loadfile")) {
             self.video_snapshot.lock().unwrap().clear(false);
-            if self.composition.is_some() {
+            if let Some(render) = &self.render {
+                render.retire();
+            }
+            if self.uses_composition() {
                 self.hide();
             }
         }
@@ -423,7 +486,7 @@ impl Mpv {
             unsafe { gpui_windows::window_frame_update(GetParent(self.child) as isize) };
         if let Some(frame_update) = frame_update {
             let shared_placement = self.placement.clone();
-            if self.composition.is_some() {
+            if self.uses_composition() {
                 let frame = self.composition_frame(b, media_ready);
                 self.placement
                     .lock()
@@ -475,7 +538,11 @@ impl Mpv {
             regions::physical_bounds(&clipped)
         });
         Some(gpui_windows::CompositionVideoFrame {
-            surface: snapshot.surface?,
+            surface: if let Some(render) = &self.render {
+                render.surface()?
+            } else {
+                snapshot.surface?
+            },
             viewport,
             content_aspect: snapshot.aspect,
             clip,
@@ -486,7 +553,8 @@ impl Mpv {
         // The pinned mpv emits VIDEO_RECONFIG for output dimensions, crop, PAR,
         // rotation and filter changes. FILE_LOADED also refreshes same-aspect VOs.
         // A force-window audio placeholder is not a selected video track.
-        let aspect = self.number("vid").filter(|id| *id > 0.).and_then(|_| {
+        let vid = self.number("vid").filter(|id| *id > 0.);
+        let aspect = vid.and_then(|_| {
             let mut node = Node {
                 u: Value { int64: 0 },
                 format: 0,
@@ -536,6 +604,15 @@ impl Mpv {
             None
         };
         let mut cache = self.video_snapshot.lock().unwrap();
+        if let Some(render) = &self.render {
+            if snapshot.is_some() && cache.playback_restarted {
+                render.confirm();
+            } else if snapshot.is_none() && cache.value.is_some() {
+                // Reselecting video in the same paused file need not produce a
+                // playback restart. Its retired surface still needs a new frame.
+                render.retire();
+            }
+        }
         cache.value = snapshot;
         cache.dirty = false;
         cache.refresh_failed = false;
@@ -593,7 +670,7 @@ impl Mpv {
         let was_active = self.placement.lock().unwrap().invalidate(false);
         // An unready Study canvas can call this on every prepaint. Repeated
         // already-hidden calls must not create a perpetual frame request.
-        if self.composition.is_some()
+        if self.uses_composition()
             && was_active
             && let Some(owner) =
                 unsafe { gpui_windows::window_frame_update(GetParent(self.child) as isize) }
@@ -607,7 +684,7 @@ impl Mpv {
         }
     }
     pub fn visible(&self) -> bool {
-        if self.composition.is_some() {
+        if self.uses_composition() {
             return self
                 .placement
                 .lock()
@@ -617,7 +694,14 @@ impl Mpv {
         }
         unsafe { IsWindowVisible(self.child) != 0 }
     }
+    fn uses_composition(&self) -> bool {
+        self.composition.is_some() || self.render.is_some()
+    }
+    pub(super) fn take_render_failure(&self) -> Option<String> {
+        self.render.as_ref().and_then(render::Host::take_failure)
+    }
     pub(super) fn drain_events(&self) -> (bool, Option<i32>, Vec<SeekEvent>) {
+        self.recover_render_device();
         let mut loaded = false;
         let mut error = None;
         let mut seeks = Vec::new();
@@ -640,11 +724,32 @@ impl Mpv {
                             .lock()
                             .unwrap()
                             .clear((*event).event_id == 24);
+                        if let Some(render) = &self.render {
+                            // The next drained snapshot repairs an overflow
+                            // from the current, selected native track.
+                            if (*event).event_id == 24 {
+                                render.retire();
+                                self.video_snapshot.lock().unwrap().playback_restarted = true;
+                            } else {
+                                render.media_boundary();
+                            }
+                        }
                         self.hide();
                     }
                     8 | 17 => self.video_snapshot.lock().unwrap().dirty = true,
                     20 => seeks.push(SeekEvent::Started), // MPV_EVENT_SEEK
-                    21 => seeks.push(SeekEvent::Restarted), // MPV_EVENT_PLAYBACK_RESTART
+                    21 => {
+                        seeks.push(SeekEvent::Restarted);
+                        if let Some(render) = &self.render
+                            && render.recovery() == render::Recovery::Healthy
+                        {
+                            let mut state = self.video_snapshot.lock().unwrap();
+                            if !state.playback_restarted {
+                                state.playback_restarted = true;
+                                state.dirty = true;
+                            }
+                        }
+                    }
                     _ => {}
                 }
                 if (*event).event_id == 7 && !(*event).data.is_null() {
@@ -657,6 +762,22 @@ impl Mpv {
         }
         // Never refresh from a partial event batch: a later start/end can retire
         // those notifications. Coalesce actual changes; loop seeks do not query.
+        if drained {
+            self.refresh_paused_crop();
+            let repair =
+                std::mem::take(&mut self.video_snapshot.lock().unwrap().recover_paused_frame);
+            if repair
+                && self.render.is_some()
+                && self.string("pause").as_deref() == Some("yes")
+                && self.number("vid").is_some_and(|vid| vid > 0.)
+                && self.string("seeking").as_deref() == Some("no")
+                && let Err(error) = self.command(&["seek", "0", "relative+exact"])
+            {
+                eprintln!(
+                    "Could not refresh the paused frame after mpv event queue overflow: {error:#}"
+                );
+            }
+        }
         if drained && self.video_snapshot.lock().unwrap().dirty {
             if let Err(error) = self.refresh_video_snapshot() {
                 let mut cache = self.video_snapshot.lock().unwrap();
@@ -673,6 +794,61 @@ impl Mpv {
             }
         }
         (loaded, error, seeks)
+    }
+    fn refresh_paused_crop(&self) {
+        let pending = self
+            .video_snapshot
+            .lock()
+            .unwrap()
+            .paused_crop_before_change;
+        let Some((before, deadline)) = pending else {
+            return;
+        };
+        if Instant::now() < deadline || self.string("seeking").as_deref() == Some("yes") {
+            return;
+        }
+        self.video_snapshot
+            .lock()
+            .unwrap()
+            .paused_crop_before_change = None;
+        // mpv can coalesce its paused refresh with a preceding reconfiguration
+        // before the VO receives the crop. If the actual frame still has its
+        // old rectangle after that refresh settles, decode the current time once.
+        if self.output_crop() == Some(before)
+            && self.string("pause").as_deref() == Some("yes")
+            && let Err(error) = self.command(&["seek", "0", "relative+exact"])
+        {
+            eprintln!("Could not refresh the paused video crop: {error:#}");
+        }
+    }
+    fn recover_render_device(&self) {
+        use render::Recovery;
+        let Some(render) = &self.render else { return };
+        let result = match render.recovery() {
+            Recovery::Detach => {
+                // A live render context's destructor forcibly disables its
+                // video track. Switching VO first keeps tracks, time and pause
+                // owned by mpv, including when another source is being loaded.
+                self.hide();
+                self.set("vo", "null").map(|()| Recovery::WaitingForDetach)
+            }
+            Recovery::WaitingForDetach
+                if self.string("current-vo").as_deref() != Some("libmpv") =>
+            {
+                Ok(Recovery::Recreate)
+            }
+            Recovery::Attach => {
+                // Ignore the temporary null VO's completed playback restart.
+                // The replacement VO must confirm its own selected frame.
+                self.video_snapshot.lock().unwrap().clear(false);
+                self.set("vo", "libmpv").map(|()| Recovery::Healthy)
+            }
+            _ => return,
+        };
+        match result {
+            Ok(next) => render.advance(next),
+            Err(error) => render.fail(format!("Could not recover the video output: {error:#}")),
+        }
     }
     pub fn tracks(&self) -> Vec<Track> {
         unsafe {
@@ -1015,6 +1191,8 @@ impl Drop for Mpv {
         self.hide();
         // A queued closure must never touch a recycled child HWND.
         self.placement.lock().unwrap().invalidate(true);
+        // Join teardown of the render context before destroying the playback core.
+        drop(self.render.take());
         unsafe {
             (self.destroy)(self.handle);
             DestroyWindow(self.child);

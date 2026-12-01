@@ -1,6 +1,23 @@
 {
   "schemaVersion": 1,
   "scope": "Pinned upstream source inputs for the app-bundled libmpv candidate; compiler runtime review is separate; not downloadable CLI tools",
+  "variants": {
+    "public-d3d11": {
+      "mpv": {
+        "commit": "6a981983120a7008d206bfd754837749ab8ea128",
+        "sha256": "2be7bdff35903dd20e050b4ece4a31eb301f746c543238ef8fb5219bd2d70142"
+      },
+      "libplacebo": {
+        "ref": "v7.387.0",
+        "commit": "275f7dea27924cdd34ab2e6c20e448b6bc4fab65",
+        "sha256": "adbca47395410ada01414bc527e0103c716b9b758be857464c40e5ff0ec695be"
+      },
+      "libplacebo-Vulkan-Headers": {
+        "commit": "74d8a6cb930c68ef617b202c3ff3c59d919e086b",
+        "sha256": "75967a8288ff16044a86d1af462b96d2e75c435937efb75f2bb4102ab0382f29"
+      }
+    }
+  },
   "sources": [
     {
       "ref": "v0.41.0",

@@ -211,11 +211,9 @@ impl WindowsWindowInner {
                 )?);
             }
         }
-        // Motion runs inside GPUI's current App borrow. Native state above is
-        // current, but reentering its moved callback would lose the notification.
-        // The initial placement explicitly synchronizes bounds in the host;
-        // subsequent NOSIZE motion needs no client-layout invalidation.
-        if !self.state.dialog_surface.moving()
+        // Hidden placement updates native state synchronously. The host
+        // synchronizes GPUI bounds when the App borrow is available.
+        if !self.state.dialog_surface.applying_placement()
             && let Some(mut callback) = self.state.callbacks.moved.take()
         {
             callback();
@@ -292,7 +290,7 @@ impl WindowsWindowInner {
                 .invalidate_devices
                 .store(true, std::sync::atomic::Ordering::Release);
         }
-        if !self.state.dialog_surface.moving()
+        if !self.state.dialog_surface.applying_placement()
             && let Some(mut callback) = self.state.callbacks.resize.take()
         {
             callback(new_logical_size, scale_factor);

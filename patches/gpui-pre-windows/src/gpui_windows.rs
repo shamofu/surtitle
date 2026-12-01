@@ -40,9 +40,10 @@ pub(crate) use vsync::*;
 pub(crate) use window::*;
 pub(crate) use wrapper::*;
 
-pub use dialog_surface::{DialogGeometry, DialogSurface, prepare_hidden_dialog};
+pub use dialog_surface::{DialogSurface, prepare_hidden_dialog};
 pub use directx_renderer::{CompositionSwapChain, CompositionVideoFrame};
 pub use frame_update::{FrameUpdateRollback, WindowFrameUpdate, window_frame_update};
 pub use platform::WindowsPlatform;
+pub use window::composition_video_view;
 
 pub(crate) use windows::Win32::Foundation::HWND;

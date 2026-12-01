@@ -1,6 +1,8 @@
 [CmdletBinding()]
 param(
-    [string]$Scenario = '*'
+    [string]$Scenario = '*',
+    [string]$ResourceDir,
+    [switch]$JapaneseIme
 )
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
@@ -33,6 +35,7 @@ function Start-UiApp {
     $null = [IO.Directory]::CreateDirectory($localData)
     $info.Environment['LOCALAPPDATA'] = $localData
     $info.Environment['SURTITLE_E2E_DATA_DIR'] = $script:ProfileDir
+    $info.Environment['SURTITLE_E2E_RESOURCE_DIR'] = $ResourceDir
     $info.Environment['SURTITLE_E2E_AI_SCENARIO'] = $AiScenario
     $info.Environment['SURTITLE_TEST_FFMPEG'] = $script:TestFfmpeg
     foreach ($name in 'SURTITLE_E2E_AI_RECOVERY', 'SURTITLE_E2E_TRANSCRIPT_REVIEW', 'SURTITLE_E2E_REAL_RENDERER') {
@@ -139,8 +142,10 @@ try {
     } else {
         (Get-Command ffmpeg.exe -ErrorAction Stop).Source
     }
+    if (!$ResourceDir) { $ResourceDir = Join-Path $repo 'work/resources' }
+    $ResourceDir = (Resolve-Path -LiteralPath $ResourceDir).Path
     foreach ($dll in 'mpv-2.dll', 'onnxruntime.dll') {
-        if (!(Test-Path -LiteralPath (Join-Path $repo "work/resources/native/$dll"))) { throw "Missing native dependency $dll. Run native-prepare.ps1 -WithDevModel." }
+        if (!(Test-Path -LiteralPath (Join-Path $ResourceDir "native/$dll"))) { throw "Missing native dependency $dll. Run native-prepare.ps1 -WithDevModel." }
     }
     & cargo build --locked -p surtitle --features e2e-test
     $script:UiExe = Join-Path $runDirectory 'surtitle-ui-test.exe'

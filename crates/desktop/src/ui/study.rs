@@ -38,7 +38,7 @@ use surtitle_core::SubtitleSegment;
 mod controls;
 mod panels;
 use controls::{PendingControl, WheelSteps};
-use panels::{BoundCandidate, CompanionMotion, CompanionTab};
+use panels::{BoundCandidate, CompanionTab};
 
 const RAIL_OUTER_WIDTH: f32 = 100.;
 const COMPANION_MIN_WIDTH: f32 = 280.;
@@ -104,6 +104,8 @@ fn reveal_focused_controls<
 }
 
 pub(crate) struct StudyView {
+    #[cfg(windows)]
+    video_view: Option<gpui_kit::NativeView>,
     pub media_id: String,
     session: Entity<Session>,
     sources: Entity<SourceEditors>,
@@ -163,7 +165,6 @@ pub(crate) struct StudyView {
     companion_open: bool,
     activity_visible: bool,
     companion_tab: CompanionTab,
-    companion_motion: CompanionMotion,
     viewport_size: Option<gpui_kit::Size<gpui_kit::Pixels>>,
     candidates: Vec<BoundCandidate>,
     candidates_loading: bool,
@@ -362,7 +363,16 @@ impl StudyView {
             let _ = services.hide_player_surface();
         })
         .detach();
+        #[cfg(windows)]
+        // SAFETY: Study runs on the GPUI Windows backend or GPUI's stock test window.
+        let (video_view, video_error) =
+            match unsafe { gpui_windows::composition_video_view(window, cx) } {
+                Ok(view) => (Some(view), None),
+                Err(error) => (None, Some(error.to_string())),
+            };
         let mut this = Self {
+            #[cfg(windows)]
+            video_view,
             media_id,
             session,
             sources,
@@ -375,6 +385,9 @@ impl StudyView {
             show_translation: memo.as_ref().is_some_and(|memo| memo.show_translation),
             loading: false,
             reload: false,
+            #[cfg(windows)]
+            error: video_error,
+            #[cfg(not(windows))]
             error: None,
             seek,
             seek_target: None,
@@ -429,7 +442,6 @@ impl StudyView {
             narrow_reading: false,
             watch_scroll: Default::default(),
             companion_tab: CompanionTab::Transcript,
-            companion_motion: CompanionMotion::new(CompanionTab::Transcript),
             viewport_size: None,
             candidates: vec![],
             candidates_loading: false,
@@ -1342,7 +1354,7 @@ impl Render for StudyView {
         );
         if self.companion_visible && !subtitle_panel {
             // Fullscreen can hide the panel independently of its toggle. Retire
-            // its copy selection and focus before the old tree becomes inert.
+            // its copy selection and focus before removing its controls.
             self.retained_selection = None;
             self.clear_retained_after_up = false;
             gpui_kit::base::TextSelection::clear(window, cx);
@@ -1398,16 +1410,10 @@ impl Render for StudyView {
         let settings_footprint = self.settings_footprint.clone();
         let show_surface = self.playback_ready(cx);
         let video = div()
-            .id("player-viewport")
-            .test_support()
-            .role(gpui_kit::accesskit::Role::Group)
-            .accessibility_id("player-viewport")
-            .aria_label(t("映像", "Video"))
+            .relative()
             .w_full()
             .when(scroll_watch, |v| v.flex_none().h(px(88.)))
             .when(!scroll_watch, |v| v.flex_1().min_h(px(100.)))
-            .on_click(cx.listener(|this, _, window, cx| this.surface_click(window, cx)))
-            .on_scroll(cx.listener(|this, event, _, cx| this.scroll_video(event, cx)))
             .child(
                 canvas(
                     move |rect, window, _| {
@@ -1450,17 +1456,29 @@ impl Render for StudyView {
                             input_blocked: false,
                         });
                     },
-                    move |bounds, _, window, _| {
-                        #[cfg(windows)]
-                        if show_surface {
-                            window.paint_native_aperture(bounds);
-                        }
-                        #[cfg(not(windows))]
-                        let _ = (bounds, window);
-                    },
+                    |_, _, _, _| {},
                 )
-                .size_full(),
+                .absolute()
+                .inset_0(),
             );
+        #[cfg(windows)]
+        let video = video.when(show_surface, |video| {
+            video.children(self.video_view.clone())
+        });
+        // A native view blocks earlier hitboxes. Keep Study's input surface
+        // above the video and below any later popup or drawer.
+        let video = video.child(
+            div()
+                .id("player-viewport")
+                .test_support()
+                .role(gpui_kit::accesskit::Role::Group)
+                .accessibility_id("player-viewport")
+                .aria_label(t("映像", "Video"))
+                .absolute()
+                .inset_0()
+                .on_click(cx.listener(|this, _, window, cx| this.surface_click(window, cx)))
+                .on_scroll(cx.listener(|this, event, _, cx| this.scroll_video(event, cx))),
+        );
         let has_timed_cues = self.segments.iter().any(|cue| {
             cue.timing_precision == "cue"
                 && surtitle_core::model::is_usable_subtitle_status(&cue.status)
@@ -2301,34 +2319,10 @@ impl Render for StudyView {
                 .unwrap_or(default_companion_width)
                 .min(max_companion_width)
         };
-        // Rail siblings use a short vertical micro-shift + fade aligned with the
-        // vertical Activity Rail, while Transcript <-> Meaning uses horizontal
-        // push/pop. All displayed layers share one clock across retargets.
-        let page_frame = self.companion_motion.frame(
-            self.companion_tab,
-            cx.background_executor().now(),
-            cx.reduce_motion()
-                || resized
-                || window.is_fullscreen()
-                || !window.is_visible()
-                || companion_progress <= 0.,
-        );
-        if page_frame.running {
-            window.request_animation_frame();
-        }
-        let mut transcript = Some(transcript.into_any_element());
-        let mut pages = Vec::new();
-        for layer in page_frame.layers {
-            if companion_progress <= 0. {
-                break;
-            }
-            let tab = layer.tab;
-            let index = tab.order();
-            // Match the travel distance to the content viewport inside the
-            // fixed one-pixel border, rather than its outer width.
-            let x = layer.x_fraction * (companion_width - 2.);
+        let page = subtitle_panel.then(|| {
+            let tab = self.companion_tab;
             let panel = match tab {
-                CompanionTab::Transcript => transcript.take().unwrap(),
+                CompanionTab::Transcript => transcript.into_any_element(),
                 CompanionTab::Transcription => {
                     if let Some(ai) = self.embedded_ai.as_ref().filter(|ai| {
                         ai.read(cx).panel_media(cx).as_deref() == Some(self.media_id.as_str())
@@ -2342,32 +2336,21 @@ impl Render for StudyView {
                 CompanionTab::Meaning => self.meaning_panel(cx).into_any_element(),
                 CompanionTab::Tools => self.tools_panel(cx).into_any_element(),
             };
-            let active = subtitle_panel && tab == self.companion_tab;
             let content = column()
-                .track_focus(&self.companion_focus[index])
+                .track_focus(&self.companion_focus[tab.order()])
                 .tab_group()
                 .size_full()
                 .min_h(px(0.))
                 .gap_0()
                 .child(panel);
-            let page = div()
+            div()
                 .id(format!("study-page-{}", tab.key()))
                 .test_support()
-                .absolute()
-                .top(px(layer.y_px))
-                .left(px(x))
-                .w(px(companion_width - 2.))
-                .h_full()
+                .size_full()
                 .bg(cx.theme().popover)
                 .occlude()
-                .child(motion::interactive(content, active));
-            pages.push(if layer.reveal < 1. {
-                super::motion_controls::reveal_vertical_edge(page, layer.reveal, layer.from_bottom)
-                    .into_any_element()
-            } else {
-                page.into_any_element()
-            });
-        }
+                .child(content)
+        });
         let companion = div()
             .id("study-companion-reveal")
             .w(px(
@@ -2394,13 +2377,8 @@ impl Render for StudyView {
                     .bg(cx.theme().popover)
                     .overflow_hidden()
                     .when(
-                        !short || self.companion_tab == CompanionTab::Meaning,
-                        |panel| {
-                            panel.child(motion::interactive(
-                                self.companion_header(cx),
-                                subtitle_panel,
-                            ))
-                        },
+                        subtitle_panel && (!short || self.companion_tab == CompanionTab::Meaning),
+                        |panel| panel.child(self.companion_header(cx)),
                     )
                     .child(
                         div()
@@ -2410,7 +2388,7 @@ impl Render for StudyView {
                             .min_h(px(0.))
                             .w_full()
                             .overflow_hidden()
-                            .children(pages),
+                            .children(page),
                     )
                     .when(subtitle_panel && !narrow, |panel| {
                         panel.child(
@@ -2521,33 +2499,28 @@ impl Render for StudyView {
                                             ),
                                     )
                                     .when(translation_progress > 0., |body| {
-                                        body.child(
-                                            div()
-                                                .flex_shrink_0()
-                                                .child(motion::interactive(
-                                                    div()
-                                                        .id("caption-translation-text")
-                                                        .test_support()
-                                                        .role(gpui_kit::accesskit::Role::Label)
-                                                        .accessibility_id(
-                                                            "caption-translation-text",
-                                                        )
-                                                        .aria_value(translation.clone())
-                                                        .min_h((caption_area_height - px(8. * translation_progress)) * (0.5 * translation_progress))
-                                                        .px_1()
-                                                        .pt(px(8. * translation_progress))
-                                                        .border_t_1()
-                                                        .border_color(
-                                                            cx.theme()
-                                                                .border
-                                                                .opacity(translation_progress),
-                                                        )
-                                                        .text_size(px(15.))
-                                                        .line_height(gpui_kit::relative(1.7))
-                                                        .child(translation),
-                                                    self.show_translation,
-                                                )),
-                                        )
+                                        let row = div()
+                                            .min_h((caption_area_height - px(8. * translation_progress)) * (0.5 * translation_progress))
+                                            .px_1()
+                                            .pt(px(8. * translation_progress))
+                                            .border_t_1()
+                                            .border_color(cx.theme().border.opacity(translation_progress))
+                                            .text_size(px(15.))
+                                            .line_height(gpui_kit::relative(1.7))
+                                            .child(translation.clone());
+                                        let row = if self.show_translation {
+                                            row.id("caption-translation-text")
+                                                .test_support()
+                                                .role(gpui_kit::accesskit::Role::Label)
+                                                .accessibility_id("caption-translation-text")
+                                                .aria_value(translation)
+                                                .into_any_element()
+                                        } else {
+                                            // Keep wrapped text's intrinsic height while the
+                                            // caption area closes; its semantic label is unmounted.
+                                            row.invisible().into_any_element()
+                                        };
+                                        body.child(div().flex_shrink_0().child(row))
                                     }),
                             )
                             .child(

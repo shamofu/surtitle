@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Lifecycle host. A single close callback owns both caller guards and motion.
-use super::motion::{Motion, Phase};
+//! Guarded dialog close and native-destruction handoff.
 use gpui_kit::{App, Global, Subscription, Window, WindowId};
-use std::{cell::RefCell, collections::HashMap, rc::Rc, time::Instant};
+use std::{cell::RefCell, collections::HashMap, rc::Rc};
 
 type Guard = Box<dyn FnMut(&mut Window, &mut App) -> bool>;
 type AfterClose = Box<dyn FnOnce(&mut App)>;
@@ -10,19 +9,16 @@ type AfterClose = Box<dyn FnOnce(&mut App)>;
 struct Hosts(HashMap<WindowId, Rc<RefCell<Host>>>);
 impl Global for Hosts {}
 struct Host {
-    clock: Instant,
-    motion: Motion,
+    presented: bool,
+    closing: bool,
     guard: Option<Guard>,
     after_close: Option<AfterClose>,
     closed_callbacks: Vec<AfterClose>,
-    scheduled: bool,
     pending_close: bool,
     request_serial: u64,
     closed_subscription: Option<Subscription>,
     #[cfg(windows)]
     surface: Option<gpui_windows::DialogSurface>,
-    #[cfg(windows)]
-    geometry: Option<gpui_windows::DialogGeometry>,
 }
 fn host(window: &Window, cx: &App) -> Option<Rc<RefCell<Host>>> {
     cx.try_global::<Hosts>()?
@@ -30,12 +26,6 @@ fn host(window: &Window, cx: &App) -> Option<Rc<RefCell<Host>>> {
         .get(&window.window_handle().window_id())
         .cloned()
 }
-pub(super) fn interactive(window: &Window, cx: &App) -> bool {
-    host(window, cx).is_none_or(|shared| {
-        !matches!(shared.borrow().motion.phase, Phase::Exiting | Phase::Closed)
-    })
-}
-
 pub(crate) fn set_close_guard(
     window: &Window,
     cx: &App,
@@ -87,50 +77,20 @@ pub(crate) fn install_with_error(
         }
     };
     #[cfg(windows)]
-    let geometry = surface
-        .as_ref()
-        .map(|surface| -> anyhow::Result<_> {
-            let geometry = surface.geometry()?;
-            let (x, y, displaced) = super::motion::fit_path(
-                (geometry.x, geometry.y),
-                (geometry.width, geometry.height),
-                (
-                    geometry.work_left,
-                    geometry.work_top,
-                    geometry.work_right,
-                    geometry.work_bottom,
-                ),
-                geometry.dpi,
-                cx.reduce_motion(),
-            );
-            surface.move_to(x, displaced)?;
-            Ok((surface.geometry()?, y, displaced))
-        })
-        .transpose()?;
-    #[cfg(windows)]
     if surface.is_some() {
         window.bounds_changed(cx);
     }
-    #[cfg(windows)]
-    let (rest, displaced) = geometry
-        .map(|(_, y, displaced)| (y as f64, displaced as f64))
-        .unwrap_or((0., crate::ui::motion::DIALOG_OFFSET));
-    #[cfg(not(windows))]
-    let (rest, displaced) = (0., crate::ui::motion::DIALOG_OFFSET);
     let shared = Rc::new(RefCell::new(Host {
-        clock: cx.background_executor().now(),
-        motion: Motion::new(rest, displaced),
+        presented: false,
+        closing: false,
         guard: Some(Box::new(guard)),
         after_close: None,
         closed_callbacks: Vec::new(),
-        scheduled: false,
         pending_close: false,
         request_serial: 0,
         closed_subscription: None,
         #[cfg(windows)]
         surface: surface.clone(),
-        #[cfg(windows)]
-        geometry: geometry.map(|(geometry, _, _)| geometry),
     }));
     let id = window.window_handle().window_id();
     if cx.try_global::<Hosts>().is_none() {
@@ -162,19 +122,7 @@ pub(crate) fn install_with_error(
         cx.spawn(async move |cx| {
             if let Ok(result) = recv.await {
                 let _ = handle.update(cx, |_, window, cx| match result {
-                    Ok(revealed) => {
-                        let mut state = shared.borrow_mut();
-                        let now = revealed.duration_since(state.clock).as_secs_f64();
-                        state.motion.reveal(now);
-                        // Showing can synchronously issue WM_SIZE/WM_MOVE. The
-                        // first post-reveal geometry is the trajectory baseline.
-                        state.geometry = state
-                            .surface
-                            .as_ref()
-                            .and_then(|surface| surface.geometry().ok());
-                        drop(state);
-                        frame(shared, window, cx);
-                    }
+                    Ok(()) => shared.borrow_mut().presented = true,
                     Err(error) => {
                         on_error(error, cx);
                         window.remove_window();
@@ -194,17 +142,7 @@ pub(crate) fn install_with_error(
             destroyed(id, &shared, cx);
         }
     }));
-    window.defer(cx, move |window, cx| {
-        let mut state = shared.borrow_mut();
-        let now = cx
-            .background_executor()
-            .now()
-            .duration_since(state.clock)
-            .as_secs_f64();
-        state.motion.reveal(now);
-        drop(state);
-        frame(shared, window, cx);
-    });
+    shared.borrow_mut().presented = true;
     Ok(())
 }
 
@@ -226,7 +164,7 @@ fn queue_close(window: &mut Window, cx: &mut App, after: Option<AfterClose>) -> 
         return false;
     };
     let mut state = shared.borrow_mut();
-    if state.pending_close || matches!(state.motion.phase, Phase::Exiting | Phase::Closed) {
+    if state.pending_close || state.closing {
         return false;
     }
     state.pending_close = true;
@@ -249,7 +187,7 @@ fn close(window: &mut Window, cx: &mut App, after: Option<AfterClose>) -> bool {
         return false;
     };
     let mut state = shared.borrow_mut();
-    if matches!(state.motion.phase, Phase::Exiting | Phase::Closed) {
+    if state.closing {
         return false;
     }
     let Some(mut guard) = state.guard.take() else {
@@ -262,159 +200,32 @@ fn close(window: &mut Window, cx: &mut App, after: Option<AfterClose>) -> bool {
     if !accepted {
         return false;
     }
-    if state.motion.phase == Phase::Preparing {
-        // Never animate or expose a window closed before its first submission.
-        state.motion.phase = Phase::Closed;
-        state.after_close = after;
-        #[cfg(windows)]
-        if let Some(surface) = &state.surface {
-            surface.cancel_reveal();
-        }
-        drop(state);
-        window.remove_window();
-        return true;
-    }
-    let now = cx
-        .background_executor()
-        .now()
-        .duration_since(state.clock)
-        .as_secs_f64();
-    #[cfg(windows)]
-    if state.motion.phase == Phase::Open
-        && let Some(surface) = &state.surface
-        && let Ok(current) = surface.geometry()
-    {
-        // New exits follow the user's idle move/resize, not an old origin.
-        let (_, _, displaced) = super::motion::fit_path(
-            (current.x, current.y),
-            (current.width, current.height),
-            (
-                current.work_left,
-                current.work_top,
-                current.work_right,
-                current.work_bottom,
-            ),
-            current.dpi,
-            cx.reduce_motion() || current.suspended,
-        );
-        state.motion.rest = current.y as f64;
-        state.motion.displaced = displaced as f64;
-        state.geometry = Some(current);
-    }
-    let actual = actual_y(&state, now);
-    state.motion.close(now, actual);
+    state.closing = true;
     state.after_close = after;
-    window.refresh();
     #[cfg(windows)]
     if let Some(surface) = &state.surface {
         surface.cancel_reveal();
-        surface.set_interactive(false);
     }
     drop(state);
-    frame(shared, window, cx);
+    window.remove_window();
     true
 }
-/// Reopens an exit from its actual outer-window position and cancels handoff.
+/// Cancel a queued close before its guard accepts it. A hidden window is
+/// shown only after the renderer submits its first frame.
 pub(crate) fn activate(window: &mut Window, cx: &mut App) {
     if let Some(shared) = host(window, cx) {
         let mut state = shared.borrow_mut();
         state.pending_close = false;
         state.request_serial = state.request_serial.wrapping_add(1);
-        // Activation must never bypass the pending first-present barrier.
-        if matches!(state.motion.phase, Phase::Preparing | Phase::Closed) {
+        if !state.presented || state.closing {
             return;
         }
-        let now = cx
-            .background_executor()
-            .now()
-            .duration_since(state.clock)
-            .as_secs_f64();
-        let actual = actual_y(&state, now);
-        #[cfg(windows)]
-        let reversing_exit = state.motion.phase == Phase::Exiting;
-        state.motion.activate(now, actual);
-        state.after_close.take();
-        #[cfg(windows)]
-        if reversing_exit && let Some(surface) = &state.surface {
-            surface.set_interactive(true);
-        }
-        window.refresh();
-        drop(state);
-        frame(shared, window, cx);
     }
     window.activate_window();
 }
-fn actual_y(state: &Host, _now: f64) -> f64 {
-    #[cfg(windows)]
-    if let Some(surface) = &state.surface
-        && let Ok(geometry) = surface.geometry()
-    {
-        return geometry.y as f64;
-    }
-    // For fake platforms the last presented sample is tracked by the motion.
-    state.motion.position()
-}
-fn frame(shared: Rc<RefCell<Host>>, window: &mut Window, cx: &mut App) {
-    let mut state = shared.borrow_mut();
-    #[cfg(windows)]
-    if let Some(surface) = state.surface.clone()
-        && let (Some(before), Ok(current)) = (state.geometry, surface.geometry())
-    {
-        if current.epoch != before.epoch
-            || current.suspended
-            || current.dpi != before.dpi
-            || current.monitor != before.monitor
-            || (
-                current.width,
-                current.height,
-                current.work_left,
-                current.work_top,
-                current.work_right,
-                current.work_bottom,
-            ) != (
-                before.width,
-                before.height,
-                before.work_left,
-                before.work_top,
-                before.work_right,
-                before.work_bottom,
-            )
-        {
-            state.motion.retire(current.y as f64);
-        }
-        state.geometry = Some(current);
-    }
-    let now = cx
-        .background_executor()
-        .now()
-        .duration_since(state.clock)
-        .as_secs_f64();
-    let y = state.motion.sample(now, cx.reduce_motion());
-    #[cfg(not(windows))]
-    let _ = y;
-    #[cfg(windows)]
-    if let (Some(surface), Some(geometry)) = (&state.surface, state.geometry)
-        && let Err(error) = surface.move_to(geometry.x, y.round() as i32)
-    {
-        eprintln!("dialog movement failed: {error:#}");
-        state.motion.retire(y);
-    }
-    let phase = state.motion.phase;
-    if phase == Phase::Closed {
-        drop(state);
-        window.remove_window();
-    } else if matches!(phase, Phase::Entering | Phase::Exiting) && !state.scheduled {
-        state.scheduled = true;
-        drop(state);
-        window.on_next_frame(move |window, cx| {
-            shared.borrow_mut().scheduled = false;
-            frame(shared, window, cx);
-        });
-    }
-}
 fn destroyed(id: WindowId, shared: &Rc<RefCell<Host>>, cx: &mut App) {
     let mut state = shared.borrow_mut();
-    state.motion.phase = Phase::Closed;
+    state.closing = true;
     let after = state.after_close.take();
     let callbacks = std::mem::take(&mut state.closed_callbacks);
     drop(state);
@@ -498,7 +309,7 @@ mod tests {
         cx.update(|cx| assert!(cx.global::<Hosts>().0.is_empty()));
     }
     #[gpui_kit::test]
-    fn reactivation_cancels_pending_handoff_and_stale_frame(cx: &mut TestAppContext) {
+    fn reactivation_cancels_pending_handoff(cx: &mut TestAppContext) {
         let window = cx.add_window(|window, cx| {
             install(window, cx, |_, _| true).unwrap();
             Empty
@@ -509,9 +320,6 @@ mod tests {
                 let calls = calls.clone();
                 assert!(close_then(native, cx, move |_| calls.set(1)));
                 activate(native, cx);
-                cx.set_reduce_motion(true);
-                let shared = host(native, cx).unwrap();
-                frame(shared, native, cx);
             })
             .unwrap();
         cx.run_until_parked();
@@ -524,74 +332,5 @@ mod tests {
             .unwrap();
         cx.run_until_parked();
         assert_eq!(calls.get(), 0);
-    }
-
-    struct ClickTarget(Rc<Cell<usize>>);
-    impl Render for ClickTarget {
-        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-            use gpui_kit::prelude::*;
-            let calls = self.0.clone();
-            div()
-                .id("dialog-action")
-                .w(gpui_kit::px(100.))
-                .h(gpui_kit::px(40.))
-                .on_mouse_down(gpui_kit::MouseButton::Left, move |_, _, _| {
-                    calls.set(calls.get() + 1)
-                })
-        }
-    }
-    #[gpui_kit::test]
-    fn exit_content_is_inert_and_reactivation_restores_input(cx: &mut TestAppContext) {
-        use gpui_kit::{
-            AppContext,
-            test::{TestEventExt, TestWindowExt},
-        };
-        cx.update(gpui_kit::init);
-        let calls = Rc::new(Cell::new(0));
-        let window = cx.update(|cx| {
-            super::super::open_window(gpui_kit::WindowOptions::default(), cx, |_, cx| {
-                cx.new(|_| ClickTarget(calls.clone()))
-            })
-            .unwrap()
-            .0
-        });
-        cx.executor().advance_clock(crate::ui::motion::ENTER);
-        window
-            .update(cx, |_, window, cx| {
-                frame(host(window, cx).unwrap(), window, cx);
-                window.render_frame(cx);
-                window.pointer_down(
-                    gpui_kit::point(gpui_kit::px(10.), gpui_kit::px(10.)),
-                    gpui_kit::MouseButton::Left,
-                    cx,
-                );
-                assert!(request_close(window, cx));
-            })
-            .unwrap();
-        assert_eq!(calls.get(), 1);
-        window
-            .update(cx, |_, window, cx| {
-                assert!(!interactive(window, cx));
-                window.render_frame(cx);
-                window.pointer_down(
-                    gpui_kit::point(gpui_kit::px(10.), gpui_kit::px(10.)),
-                    gpui_kit::MouseButton::Left,
-                    cx,
-                );
-                assert_eq!(
-                    calls.get(),
-                    1,
-                    "exiting content cannot accept another action"
-                );
-                activate(window, cx);
-                window.render_frame(cx);
-                window.pointer_down(
-                    gpui_kit::point(gpui_kit::px(10.), gpui_kit::px(10.)),
-                    gpui_kit::MouseButton::Left,
-                    cx,
-                );
-            })
-            .unwrap();
-        assert_eq!(calls.get(), 2);
     }
 }

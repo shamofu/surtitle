@@ -17,6 +17,8 @@ Source-download pins identify acquired inputs. Rebuilt runtime DLLs are not hash
 
 The pinned mpv source receives a [private composition bridge](../native/build/patches/mpv-owned-composition-swapchain.patch). It transfers one owned `IDXGISwapChain1` reference under mpv's playback core lock, without waiting for the video render thread. The pin publishes the swapchain before its initialization barrier and releases it only during core-protected teardown; recheck these invariants when updating mpv. The public borrowed `display-swapchain` property is unsafe for this handoff. The installed upstream client API stays unchanged. Rebuild and prepare the native runtime when this patch changes; the build recipe and libmpv corresponding-source archive both retain it.
 
+The `public-d3d11` variant in the same source catalog overrides mpv, libplacebo and its Vulkan-Headers child. It builds upstream's D3D11 Render API and gpu-next renderer selection without applying the shipping bridge. Its corresponding-source archive records the selection in `native/build/selected-variant`, and preparation records the mpv commit in the distributed libmpv notice. Before promoting this development build, verify the real Player, interactive compositor including mixed-DPI transitions, packaged playback, notices and corresponding source. When a formal tag includes both API features, use the validated development build as the comparison baseline and repeat those checks against the stable pin. See the [upstream API history](https://github.com/mpv-player/mpv/blob/6a981983120a7008d206bfd754837749ab8ea128/DOCS/client-api-changes.rst) and [acceptance tests](testing.md).
+
 ## Build and prepare native inputs
 
 Run from the repository root with a fresh `work/native-ci-artifact/` output directory and regular, non-symlink ancestors. Select the backend locally. With wslc, export a tar file and extract it; this avoids redirecting the build client's binary output through a terminal or PowerShell pipeline:
@@ -36,6 +38,29 @@ docker buildx build --file native/build/Dockerfile --target export --provenance=
 ```
 
 The export contains `mpv-2.dll` and `libmpv-source.tar.gz`. CI downloads that output to the same directory. Preparation and packaging consume these paths directly; no copy/import command or manifest rewrite is needed. Both backends cache stages by native sources and recipes; `--no-cache` forces rebuilding.
+
+For the public-API candidate, run the same recipe from the repository root with a fresh `work/native-candidate/artifact` directory. Preparation reuses the standard ORT cache. Pair the resulting installer under `work/native-candidate/installer` with its corresponding source at `work/native-candidate/artifact/libmpv-source.tar.gz`.
+
+```powershell
+$ErrorActionPreference = 'Stop'
+$PSNativeCommandUseErrorActionPreference = $true
+New-Item -ItemType Directory -Path work/native-candidate/artifact -Force | Out-Null
+wslc build --progress plain --file native/build/Dockerfile --target export --build-arg MPV_VARIANT=public-d3d11 --output type=tar,dest=work/native-candidate/runtime.tar .
+tar -xf work/native-candidate/runtime.tar -C work/native-candidate/artifact
+pwsh -File native/windows/native-prepare.ps1 -PublicD3D11 -WithDevModel
+pwsh -File native/windows/native-smoke.ps1 -PublicD3D11
+pwsh -STA -File native/windows/ui-e2e.ps1 -ResourceDir work/native-candidate/resources
+pwsh -File native/windows/package.ps1 -PublicD3D11
+```
+
+To reproduce an exported DLL offline, first build the `toolchain` image while its Ubuntu prerequisites are available. The archive contains the source cache and the recipe for the selected variant. With the candidate artifact directory from above, use a fresh output directory:
+
+```powershell
+wslc build --file native/build/Dockerfile --target toolchain --tag surtitle-libmpv-toolchain .
+$inputs = (Resolve-Path work/native-candidate/artifact).Path
+$outputs = (New-Item -ItemType Directory -Path work/native-candidate/offline-output).FullName
+wslc run --rm --network none --env PYTHONDONTWRITEBYTECODE=1 --mount "type=bind,source=$inputs,target=/inputs,readonly" --mount "type=bind,source=$outputs,target=/out" surtitle-libmpv-toolchain bash -ec 'mkdir -p /build /workspace && tar -xzf /inputs/libmpv-source.tar.gz -C /workspace native/build && tar -xzf /inputs/libmpv-source.tar.gz -C /build source-cache && bash /workspace/native/build/native-build.sh /workspace /build'
+```
 
 libmpv builds with FFmpeg libraries, dav1d and rendering/subtitle dependencies. FFmpeg programs/network protocols, Vulkan and OpenGL are disabled; D3D11/WASAPI, CPU AV1 decoding and explicitly selected hardware decoders remain enabled.
 
