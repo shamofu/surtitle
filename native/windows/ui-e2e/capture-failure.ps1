@@ -2,7 +2,8 @@
 param(
     [Parameter(Mandatory)][int]$AppProcessId,
     [Parameter(Mandatory)][string]$FixtureExe,
-    [Parameter(Mandatory)][string]$EvidenceDir
+    [Parameter(Mandatory)][string]$EvidenceDir,
+    [switch]$CandidateBeforeSave
 )
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'driver.ps1')
@@ -62,8 +63,12 @@ function Save-UiWindowSnapshot($Window, [string]$Stem) {
             }
         }
     } | Set-Content -LiteralPath (Join-Path $script:EvidenceDir "$Stem.txt")
+    $null = Save-UiWindowImage $Window $Stem
+}
+
+function Save-UiWindowImage($Window, [string]$Stem) {
     $size = $window.Current.BoundingRectangle
-    if ($size.Width -le 0 -or $size.Height -le 0 -or $size.Width -gt 8192 -or $size.Height -gt 8192) { return }
+    if ($size.Width -le 0 -or $size.Height -le 0 -or $size.Width -gt 8192 -or $size.Height -gt 8192) { return $false }
     $bitmap = [Drawing.Bitmap]::new([int]$size.Width, [int]$size.Height)
     $graphics = [Drawing.Graphics]::FromImage($bitmap)
     $dc = $graphics.GetHdc()
@@ -72,7 +77,9 @@ function Save-UiWindowSnapshot($Window, [string]$Stem) {
             $graphics.ReleaseHdc($dc)
             $dc = [IntPtr]::Zero
             $bitmap.Save((Join-Path $script:EvidenceDir "$Stem.png"), [Drawing.Imaging.ImageFormat]::Png)
+            return $true
         }
+        return $false
     } finally {
         if ($dc -ne [IntPtr]::Zero) { $graphics.ReleaseHdc($dc) }
         $graphics.Dispose()
@@ -80,4 +87,13 @@ function Save-UiWindowSnapshot($Window, [string]$Stem) {
     }
 }
 
-Save-UiFailureEvidence
+if ($CandidateBeforeSave) {
+    $window = Get-AppWindow
+    if (!$window -or $window.Current.ProcessId -ne $AppProcessId -or
+        ![SurtitleUiDesktop]::IsWindowVisible([IntPtr]$window.Current.NativeWindowHandle)) {
+        throw 'The fixture main window is unavailable for candidate capture.'
+    }
+    if (!(Save-UiWindowImage $window 'candidate-before-save')) { throw 'Could not capture the candidate window image.' }
+} else {
+    Save-UiFailureEvidence
+}

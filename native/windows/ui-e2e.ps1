@@ -76,8 +76,12 @@ function Restart-UiApp {
     Start-UiApp -AiScenario $AiScenario
 }
 
-function Save-UiFailureEvidence {
-    if (!$script:UiApp -or $script:UiApp.HasExited) { return }
+function Invoke-UiWindowCapture {
+    param([switch]$CandidateBeforeSave)
+    if (!$script:UiApp -or $script:UiApp.HasExited) {
+        if ($CandidateBeforeSave) { Write-Warning 'Cannot capture the candidate because the fixture has exited.' }
+        return
+    }
     # A stalled UIA provider or PrintWindow can block a thread indefinitely.
     $info = [Diagnostics.ProcessStartInfo]::new((Join-Path $PSHOME 'pwsh.exe'))
     $info.UseShellExecute = $false
@@ -87,6 +91,7 @@ function Save-UiFailureEvidence {
         $script:UiApp.Id, $script:UiExe, $script:EvidenceDir)) {
         $info.ArgumentList.Add([string]$arg)
     }
+    if ($CandidateBeforeSave) { $info.ArgumentList.Add('-CandidateBeforeSave') }
     $capture = [Diagnostics.Process]::Start($info)
     try {
         if (!$capture.WaitForExit(10000)) {
@@ -98,6 +103,11 @@ function Save-UiFailureEvidence {
     } finally {
         $capture.Dispose()
     }
+}
+
+function Save-UiCandidateImage {
+    try { Invoke-UiWindowCapture -CandidateBeforeSave }
+    catch { Write-Warning "Could not capture the candidate before saving: $_" }
 }
 
 function Save-UiScenarioResults {
@@ -118,6 +128,36 @@ function Invoke-UiStory([string]$Name, [scriptblock]$Run) {
     } finally {
         $script:Results.Add([pscustomobject]@{ scenario = $Name; status = $status; seconds = $timer.Elapsed.TotalSeconds })
     }
+}
+
+function Save-CandidateStoreEvidence {
+    $probe = @'
+import json, os, pathlib, sqlite3, stat, sys
+
+profile = pathlib.Path(sys.argv[1])
+uri = (profile / "data-v1" / "learning.sqlite").as_uri() + "?mode=ro"
+with sqlite3.connect(uri, uri=True, timeout=1) as db:
+    db.execute("BEGIN")
+    candidates = db.execute(
+        "SELECT count(*) FROM editor_drafts WHERE kind='phrase' AND source_key LIKE 'capture:%'"
+    ).fetchone()[0]
+    cards = db.execute("SELECT json_extract(data, '$.audioPath') FROM cards").fetchall()
+
+# Enumerate only files in the fixture's clip directory. A stored path is comparison data.
+directory = profile / "card-audio"
+clips = set()
+if os.path.lexists(directory) and not (directory.lstat().st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+    with os.scandir(directory) as entries:
+        clips = {pathlib.Path(entry.path) for entry in entries
+                 if entry.name.lower().endswith(".wav") and entry.is_file(follow_symlinks=False)}
+print(json.dumps({"candidateCount": candidates, "cardCount": len(cards),
+                  "cardsWithClip": sum(bool(path) and pathlib.Path(path) in clips for (path,) in cards)}))
+'@
+    $result = & python -c $probe $script:ProfileDir
+    if ($LASTEXITCODE -ne 0) { throw 'Could not read the candidate store.' }
+    $path = Join-Path $script:EvidenceDir 'candidate-save-state.json'
+    $result | Set-Content -LiteralPath $path -Encoding utf8
+    Write-Host "Candidate store after save failure: $result"
 }
 
 function Assert-UiSendCount([int]$Approved, [int]$Sends) {
@@ -211,7 +251,7 @@ try {
     } catch {
         Write-Warning "Could not write failure details: $_"
     }
-    try { Save-UiFailureEvidence } catch { Write-Warning "Could not capture window: $_" }
+    try { Invoke-UiWindowCapture } catch { Write-Warning "Could not capture window: $_" }
     throw
 } finally {
     try {
