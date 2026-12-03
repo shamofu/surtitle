@@ -16,13 +16,47 @@ function Set-CandidateField([string]$Id, [string]$Text) {
     } "the entered text in $Id"
 }
 
-function Invoke-CandidateSave {
-    $main = Get-AppWindow
-    Set-UiForeground $main
-    Save-UiCandidateImage
+function Write-CandidateEvidence($State) {
+    $State | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $script:EvidenceDir 'candidate-before-save.json')
+}
+
+function Invoke-CandidateSave($Main, [IntPtr]$Handle, $State) {
+    $origin = [SurtitleUiDesktop+Point]::new()
+    if (![SurtitleUiDesktop]::ClientToScreen($Handle, [ref]$origin)) { throw 'Cannot locate the fixture client area.' }
+    $client = [SurtitleUiDesktop+Rect]::new()
+    if (![SurtitleUiDesktop]::GetClientRect($Handle, [ref]$client)) { throw 'Cannot measure the fixture client area.' }
+    $State.clientOrigin = @($origin.X, $origin.Y)
+    $State.clientSize = @($client.Right, $client.Bottom)
+    $State.workArea = [Windows.Forms.Screen]::FromHandle($Handle).WorkingArea.ToString()
+    $State.dpi = [SurtitleUiDesktop]::GetDpiForWindow($Handle)
+    $State.responsiveBeforeCapture = [SurtitleUiDesktop]::RespondsToMessages($Handle)
+    Write-CandidateEvidence $State
+    try {
+        $State.captureMethod = Save-UiCandidateImage $Handle $client.Right $client.Bottom
+    } catch {
+        $State.captureError = $_.Exception.Message
+        Write-Warning "Candidate capture failed: $($State.captureError)"
+    }
+    $State.stage = 'locating-button'
+    Write-CandidateEvidence $State
     # The save button is pinned outside the form's scroll area. UIA Invoke
     # clicks its center in GPUI. Record that point immediately before dispatch.
-    $save = Wait-Ui -Id save-source -Type Button -Enabled
+    $save = Wait-UiState {
+        $element = Find-Ui -Root $Main -Id save-source
+        $State.buttonFound = $null -ne $element
+        $State.buttonType = $null
+        $State.enabled = $null
+        $State.button = $null
+        if ($element) {
+            $State.buttonType = $element.Current.ControlType.ProgrammaticName
+            $State.enabled = $element.Current.IsEnabled
+            $State.button = $element.Current.BoundingRectangle.ToString([cultureinfo]::InvariantCulture)
+            if ($State.buttonType -eq 'ControlType.Button' -and $State.enabled) { return $element }
+        }
+    } 'an enabled save-source button'
+    $State.stage = 'hit-test'
+    Write-CandidateEvidence $State
+    Set-UiForeground $Main
     $bounds = $save.Current.BoundingRectangle
     $center = $null
     $hit = $null
@@ -31,17 +65,18 @@ function Invoke-CandidateSave {
         $hit = [Windows.Automation.AutomationElement]::FromPoint($center)
     }
     $ownedHit = $hit -and $hit.Current.ProcessId -eq $script:UiApp.Id
-    [ordered]@{
-        dpi = [SurtitleUiDesktop]::GetDpiForWindow([IntPtr]$main.Current.NativeWindowHandle)
-        window = $main.Current.BoundingRectangle.ToString([cultureinfo]::InvariantCulture)
-        button = $bounds.ToString([cultureinfo]::InvariantCulture)
-        center = if ($null -ne $center) { $center.ToString([cultureinfo]::InvariantCulture) }
-        hitInFixture = $ownedHit
-        hitId = if ($ownedHit) { $hit.Current.AutomationId }
-    } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $script:EvidenceDir 'candidate-before-save.json')
+    $State.window = $Main.Current.BoundingRectangle.ToString([cultureinfo]::InvariantCulture)
+    $State.center = if ($null -ne $center) { $center.ToString([cultureinfo]::InvariantCulture) }
+    $State.hitInFixture = $ownedHit
+    $State.hitId = if ($ownedHit) { $hit.Current.AutomationId }
+    Write-CandidateEvidence $State
     while ($hit -and $hit.Current.ProcessId -eq $script:UiApp.Id) {
         if ([Windows.Automation.Automation]::Compare($hit, $save)) {
+            $State.stage = 'invoking'
+            Write-CandidateEvidence $State
             $save.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
+            $State.stage = 'invoked'
+            Write-CandidateEvidence $State
             return $save
         }
         $hit = [Windows.Automation.TreeWalker]::RawViewWalker.GetParent($hit)
@@ -52,6 +87,8 @@ function Invoke-CandidateSave {
 # Continue with the candidate captured in the transcription scenario.
 Click-Ui -Id nav-cards
 Click-Ui -Id notebook-candidates
+$main = Get-AppWindow
+$candidateHandle = [IntPtr]$main.Current.NativeWindowHandle
 Click-Ui -Id source-preview-audio -Enabled
 Set-CandidateField source-term 'practice phrase'
 $answer = 'meaning visible only after reveal'
@@ -60,26 +97,31 @@ $null = Wait-Ui -Id source-preview-audio -Enabled -Seconds 90
 if ($previewError = Find-Ui -Id source-error) {
     throw "Candidate audio preview failed: $($previewError.Current.Name)"
 }
-$observation = @{ saveDisabled = $false }
+$observation = [ordered]@{ stage = 'capturing'; buttonFound = $null; saveDisabledAfterInvoke = $null }
 try {
-    $save = Invoke-CandidateSave
+    $save = Invoke-CandidateSave $main $candidateHandle $observation
     $review = Wait-UiState {
         if ($saveError = Find-Ui -Id source-error) {
             throw "Candidate save failed: $($saveError.Current.Name)"
         }
         $button = Find-Ui -Id notebook-review -Enabled
-        if (!$button -and !$observation.saveDisabled) {
-            $observation.saveDisabled = !$save.Current.IsEnabled
+        if (!$button -and !$observation.saveDisabledAfterInvoke) {
+            $observation.saveDisabledAfterInvoke = !$save.Current.IsEnabled
         }
         $button
     } 'the saved candidate to be available for review' 150
+    $observation.stage = 'review-available'
+    Write-CandidateEvidence $observation
 } catch {
-    Write-Warning "Candidate save button observed disabled after invocation: $($observation.saveDisabled)"
+    $observation.responsiveOnFailure = [SurtitleUiDesktop]::RespondsToMessages($candidateHandle)
+    try { Write-CandidateEvidence $observation } catch { Write-Warning "Could not write save-button state: $_" }
+    Write-Warning "Candidate save stopped at '$($observation.stage)'. See candidate-before-save.json."
     try { Save-CandidateStoreEvidence } catch {
         Write-Warning "Could not read candidate save state: $_"
     }
     throw
 }
+if ($observation.captureError) { throw "Candidate save reached review, but capture failed: $($observation.captureError)" }
 Click-Ui -Element $review
 
 # An answer must be revealed before it can be rated. Undoing the rating must
