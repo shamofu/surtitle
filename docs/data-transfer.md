@@ -1,85 +1,38 @@
-# Learning data export and restore
+<a id="learning-data-export-and-restore"></a>
 
-JSON preserves learning records and review history without audio. ZIP contains
-the same records and every registered card-audio clip. CSV/TSV export all saved
-cards with columns `term`, `meaning`, `example`, `translation`, `explanation`,
-`language`, `source`, `start_ms`, `end_ms`, and `due_at` (RFC-4180 quoted with
-`\r\n` line endings and a leading `'` escaping spreadsheet formula prefixes `=`,
-`+`, `-`, `@`, `\t`, `\r`). SRT/VTT import cleans inline markup (stripping ASS
-`{\...}` overrides, `<ruby>` `<rt>`/`<rp>` annotations, known formatting tags,
-and karaoke timestamps, and decoding basic HTML entities while keeping bare `&`
-and non-tag `<`); SRT/VTT export writes a selected media item's source
-subtitles and, when available, a separate translation file, emitting only
-precise timed `cue` rows. Rows marked **Audio range** (`source_block`) are
-omitted because their enclosing source bounds are not subtitle timings; JSON/ZIP
-preserve their text, reading order and source audio bounds. Each untimed passage can be selected individually. A replay hint does not qualify a row for SRT/VTT.
+# 学習データのエクスポートと復元
 
-Export from a media item defaults to SRT for that item's subtitles. Export from
-the library defaults to a ZIP backup. JSON/ZIP always cover the whole learning
-collection, and CSV/TSV always cover all cards. The dialog describes the selected
-scope before export, then lists the files actually written, including any
-translation file, and offers to open their containing folder.
+作品からエクスポートを開くと、その作品の字幕（SRT）が初期選択される。ライブラリから開くと ZIP バックアップが初期選択される。ダイアログで形式と対象を確認でき、書き出した後は翻訳ファイルを含む出力一覧から保存先フォルダーを開ける。
 
-JSON/ZIP archives use version 3, preserving subtitle timing precision, phrase and
-subtitle editor drafts, generated status and retained review alternatives. Restore
-accepts versions 1 through 3; older rows default to precise `cue` timing. Restored drafts keep their text but are
-detached from the old source; choose current subtitles explicitly to reconnect
-them before saving a card or subtitle edit.
+| 形式 | 対象と内容 |
+| --- | --- |
+| JSON | コレクション全体。作品、字幕、復習カードと各用例、復習履歴、表現・字幕の下書きなどを保存する。音声のバイト列と端末上のクリップパスは含まない。 |
+| ZIP | JSON と同じ学習データと、各用例に登録されたすべてのカード音声を保存する。 |
+| CSV・TSV | 全カードの用例を一行ずつ出力する。同じカードの各行は見出し表現、語義、次回復習予定を共有する。用例をすべて移したカードも、出典欄が空の一行として残る。 |
+| SRT・WebVTT | 選んだ作品の字幕を出力する。翻訳があれば別ファイルに書き出す。 |
 
-Cards keep nominal source timestamps separately from the actual extracted audio
-range. New clips include the configured playback context (150 ms per side by
-default, up to 1,000 ms), bounded by the media duration. JSON/ZIP preserve this
-`audioClipRange` metadata and validate that it contains the nominal source range.
-Changing playback context or editing subtitles does not regenerate existing
-clips or rewrite their saved source context. JSON retains the range as provenance
-even though it does not include audio bytes.
+CSV・TSV の列順は `term`, `meaning`, `example`, `translation`, `explanation`, `language`, `source`, `start_ms`, `end_ms`, `due_at`, `card_id`, `example_id`, `source_text`。`example` はカードの編集可能な説明用の例文、`source_text` は用例を保存した時点の場面の原文である。CSV と TSV はフィールドを引用符で囲み、内部の引用符を二重化し、行末に CRLF を使う。表計算ソフトで式として解釈される先頭文字（`=`、`+`、`-`、`@`、タブ、復帰）の前には `'` を付ける。
 
-For a source-block card, the nominal card range can be an explicitly chosen
-subrange of at most 180 seconds within the original audio block. Its immutable
-`sourceCues` snapshot keeps the complete original text, source bounds and timing
-precision. The extracted clip's context is validated around that chosen subrange,
-without relabeling the source block as a synchronized cue.
+SRT・WebVTT の取り込みでは ASS の `{\...}` 指示、ルビの `rt`・`rp`、既知の装飾タグやカラオケ時刻を除去し、基本的な HTML 実体参照を復号する。本文中の単独の `&` やタグでない `<` は保持する。字幕ファイルに出力するのは、正確な時刻を持つ `cue` だけである。**音声範囲**（`source_block`）の本文は個別に選択できる。JSON・ZIP はその読み順と元音声の範囲を保存する。聞き直しの目安から字幕時刻を補うことはない。
 
-ZIP export fails if a registered clip is missing, unreadable, outside managed
-audio storage, or no longer a regular file. The error identifies its card and
-asks the user to restore the clip. A card that never had audio is valid; a missing
-registered clip is not silently converted into an audio-less card. Pending editor
-changes are saved before export. Writing the archive does not change saved cards
-or source audio.
+## バックアップの形式
 
-JSON/ZIP export enforces the same byte limits as restore: 256 MiB for learning
-JSON, 64 MiB per audio clip, and 8 GiB for the complete uncompressed ZIP contents.
-The total includes both JSON and audio. Streaming checks enforce bytes actually
-written, so compressed size and an earlier audio-file size check cannot bypass
-the limits. A collection exceeding a limit fails export; archive splitting is
-not implemented.
+JSON と ZIP 内の `learning.json` は `format: "surtitle.learning"`、`schemaVersion: 4` を使用する。以前の開発用形式は復元時に拒否する。復習予定、評価履歴、前回評価した用例の位置はカード単位で保存する。各用例には独立した ID と出典を持たせる。元の字幕を切り替えたり作品をライブラリから除外したりしても、用例の保存済みの原文と音声を引き継げる。
 
-JSON and ZIP are first written to a uniquely created temporary file beside the
-chosen destination. Only a successfully completed and synced file replaces the
-destination through a same-directory rename. Serialization, input, size, ZIP
-finalization, and replacement failures leave an existing destination unchanged
-and remove only the owned temporary file. This is an application failure
-guarantee, not a promise against hardware failure or filesystem corruption.
+用例の対象範囲と実際に切り出した音声範囲（`audioClipRange`）は別に保存する。新しい音声には再生設定に従って前後の余白（既定で各 150 ms、最大各 1,000 ms）を含め、作品の長さに収める。復元時には切り出し範囲が用例の対象範囲を含むか検証する。JSON にも範囲を記録するため、音声ファイルがなくても出典を確認できる。再生設定や字幕を変更しても既存音声は再生成しない。
 
-Restore previews and validates the archive before applying it, backs up the
-current learning database, and places restored audio in a new managed directory.
-Pending editor changes are saved before restore, the learning generation
-advances transactionally on commit, and old editing sessions, publication
-sessions, and operational transcript-review state are cleared afterward so
-stale writers or pending background output cannot overwrite restored data or
-drafts. A committed restore can report cleanup or playback warnings; the
-restored data and refresh still take effect, and those warnings must not prompt
-repeating the restore.
+一つの音声範囲から用例を作る場合は、本人が選んだ最長 180 秒の部分区間を対象にできる。`sourceCues` には選択前の本文全体、元の範囲、時刻の精度と読み順を保持する。部分区間を選んでも元の音声範囲を同期字幕に変換しない。
 
-Deleting an AI result preserves saved cards, excerpts and user-edited subtitle drafts in the learning database. Detached drafts and excerpts remain available from the media. Started sends, reported usage and unknown outcomes remain in the local AI history.
+ZIP の各音声は `audio/<UUID>.wav` に格納する。登録済みクリップが見つからない、読み取れない、管理領域の外を指す、または通常のファイルでない場合、ZIP の作成は失敗し、対象のカードと用例を表示する。登録済みクリップを復旧してからやり直す。最初から音声を登録しなかった用例は音声なしで出力できる。エクスポートの前に保留中の編集を保存する。
 
-Backups exclude and restore never imports original media files, credentials,
-provider usage records, paid jobs, execution approvals, external-tool selections,
-publication sessions, operational transcript-review decisions, or device-local
-settings and existing-card/import drafts in `data-v1/workspace.sqlite`. Old card drafts
-in `data-v1/workspace.sqlite` remain readable as stale input without applying over
-restored cards, and paid-job digests and usage records stay in their separate
-store.
+学習 JSON の上限は 256 MiB、各クリップは 64 MiB、JSON とすべての音声を合わせた ZIP の展開後サイズは 8 GiB。書き込み中にも実際のバイト数を検査する。上限を超えた場合は失敗し、自動分割は行わない。JSON・ZIP は保存先と同じフォルダーの専用一時ファイルに書き、完了と同期を確認してから置き換える。シリアライズ、入力、サイズ制限、ZIP の確定、置き換えのいずれかで失敗しても、既存の出力は維持し、作成した一時ファイルだけを片付ける。この保護はアプリケーションの失敗を対象とする。
 
-See the [application test guide](testing.md) for export and restore regression
-coverage.
+## 復元とデータの境界
+
+復元前にアーカイブを検証し、作品・カード・用例・評価・音声の件数と警告を表示する。置き換えの確定後、音声を新しい管理フォルダーに展開し、現在の学習データベースをバックアップする。復元前に保留中の編集を保存し、データの置き換えと世代更新を一つのトランザクションで実行する。古い編集・公開セッションと運用上の文字起こし確認状態を破棄するため、復元前に始まった処理からの書き戻しでデータを上書きしない。コミット後の後処理や再生の警告が表示されても、復元と画面の更新は適用済みである。
+
+復元した下書きは本文を保持したまま以前の出典から切り離す。カードまたは字幕の編集を確定するには、現在の字幕を本人が選んで関連付け直す。AI の結果を削除した場合も、保存した用例、抜粋、本人が編集した字幕下書きは学習データベースに残る。切り離された下書き・抜粋は作品から開ける。
+
+元の作品ファイル、認証情報、サービスの利用履歴、有料依頼、実行承認、外部ツールの選択、公開セッション、文字起こし確認の運用上の判断、および端末固有の設定・既存カード編集・取り込みの未完了入力は対象外。`data-v1/workspace.sqlite` に残った以前のカード編集入力は古い入力として読める。復元したカードには自動適用しない。開始した送信、報告された使用量、結果不明の記録や有料依頼のダイジェストは別のローカルストアに残る。
+
+検証方法は[アプリケーションのテストガイド](testing.md)を参照。

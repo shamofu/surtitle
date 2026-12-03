@@ -5,6 +5,7 @@ pub async fn save_card_with_editor_draft(
     state: AppState,
     request: SaveCard,
     draft: Option<surtitle_core::EditorDraftVersion>,
+    destination: surtitle_core::CardDestination,
     operation_id: Option<String>,
 ) -> IpcResult<()> {
     let state = state.clone();
@@ -37,36 +38,56 @@ pub async fn save_card_with_editor_draft(
             operation_id.as_deref(),
         )
         .await?;
-        audio.commit_with(|path| {
-            let db = lock(&state.db)?;
-            db.save_card_with_source_snapshot(
-                &request,
-                &source,
-                Some(path.to_string_lossy().into_owned()),
-                Some(clip_range),
-                draft.as_ref(),
-            )?;
-            Ok(())
-        })
+        audio
+            .commit_with(|path| {
+                let db = lock(&state.db)?;
+                db.promote_card_with_source_snapshot(
+                    &request,
+                    &source,
+                    Some(path.to_string_lossy().into_owned()),
+                    Some(clip_range),
+                    draft.as_ref(),
+                    &destination,
+                )
+            })
+            .map(|_| ())
     }
     .await
     .map_err(err)
 }
 pub fn rate_card_with_receipt(
     state: AppState,
-    card_id: String,
+    expected: surtitle_core::StudyCard,
+    example_id: String,
+    generation: String,
     rating: String,
 ) -> IpcResult<surtitle_core::ReviewReceipt> {
     (|| {
         let retention = state.settings()?.retention;
-        lock(&state.db)?.rate_card_with_receipt(
-            &card_id,
+        lock(&state.db)?.rate_card_example_with_receipt(
+            &expected,
+            &example_id,
+            &generation,
             &rating,
             retention,
             time::OffsetDateTime::now_utc(),
         )
     })()
     .map_err(err)
+}
+pub fn move_card_example(
+    state: &AppState,
+    card: &str,
+    example: &str,
+    destination: &surtitle_core::CardDestination,
+    generation: &str,
+) -> IpcResult<()> {
+    lock(&state.db)
+        .and_then(|db| {
+            db.move_card_example(card, example, destination, generation)
+                .map(|_| ())
+        })
+        .map_err(err)
 }
 pub fn undo_review(
     state: AppState,

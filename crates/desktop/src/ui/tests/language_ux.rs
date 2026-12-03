@@ -582,6 +582,63 @@ fn source_form_focus_quick_fill_and_ctrl_enter_respects_ime(cx: &mut TestAppCont
 }
 
 #[gpui_kit::test]
+fn notebook_moves_an_example_only_after_its_destination_is_chosen(cx: &mut TestAppContext) {
+    let harness = Harness::open(cx);
+    let store = Store::open(harness.root.path().join("data-v1/learning.sqlite")).unwrap();
+    let mut source = store.card("ui-card").unwrap();
+    source.id = "source-card".into();
+    source.examples[0].id = "example-to-move".into();
+    source.examples[0].capture_key = "test:example-to-move".into();
+    source.examples[0].capture_key = "test:example-to-move".into();
+    source.term = "Another headword".into();
+    store.put_card(&source).unwrap();
+    harness.state.changes.publish(ChangeDomain::Cards, None);
+    harness.wait(cx, "two cards in notebook", |view, app| {
+        view.session
+            .read(app)
+            .snapshot
+            .as_ref()
+            .is_some_and(|s| s.cards.len() == 2)
+    });
+    harness.route(cx, "cards");
+    cx.update_window(harness.window, |_, window, app| {
+        window.render_frame(app);
+        window.click(("card-details", 0usize), app);
+    })
+    .unwrap();
+    harness.wait_window(cx, harness.window, "example move button", |window| {
+        window
+            .try_find(("example-move", 0usize))
+            .is_some_and(|node| node.visible())
+    });
+    cx.update_window(harness.window, |_, window, app| {
+        window.click(("example-move", 0usize), app);
+        window.render_frame(app);
+        assert!(window.find("move-example-new").visible());
+        window.input("unmatched phrase", app);
+        window.render_frame(app);
+        assert!(window.try_find(("choose-card", 1usize)).is_none());
+        window.press("ctrl-a", app);
+        window.input("at home", app);
+        window.render_frame(app);
+        assert!(window.find(("choose-card", 1usize)).visible());
+        assert_eq!(store.card("source-card").unwrap().examples.len(), 1);
+        window.click(("choose-card", 1usize), app);
+    })
+    .unwrap();
+    harness.wait(cx, "selected card acquired the example", |view, app| {
+        view.session.read(app).snapshot.as_ref().is_some_and(|s| {
+            s.cards
+                .iter()
+                .any(|c| c.id == "ui-card" && c.examples.len() == 2)
+        })
+    });
+    assert!(store.card("source-card").unwrap().examples.is_empty());
+    assert!(store.list_reviews().unwrap().is_empty());
+    harness.close(cx);
+}
+
+#[gpui_kit::test]
 fn review_and_cards_source_jumps_record_study_target(cx: &mut TestAppContext) {
     let harness = Harness::open(cx);
     let backend = cx.read(|app| harness.view.read(app).session.read(app).backend.clone());
@@ -697,9 +754,24 @@ fn review_intervals_undo_scope_card_audio_and_autoplay_setting(cx: &mut TestAppC
         store
             .put_card(&StudyCard {
                 id: "card-fr".into(),
-                media_id: "ui-media-fr".into(),
-                segment_id: fr_cue.id.clone(),
-                source_cues: vec![fr_cue.clone()],
+                examples: vec![surtitle_core::CardExample {
+                    id: "example-fr".into(),
+                    capture_key: "test:example-fr".into(),
+                    saved_at: surtitle_core::now(),
+                    media_id: "ui-media-fr".into(),
+                    segment_id: fr_cue.id.clone(),
+                    source_cues: vec![fr_cue.clone()],
+                    audio_path: Some(clip_file.to_string_lossy().into_owned()),
+                    audio_clip_range: Some(surtitle_core::AudioClipRange {
+                        start_ms: 0,
+                        end_ms: 900,
+                    }),
+                    audio_stream_index: None,
+                    source_title: "French clip".into(),
+                    start_ms: 0,
+                    end_ms: 900,
+                }],
+                last_reviewed_example_id: None,
                 term: "bonjour".into(),
                 meaning: "hello".into(),
                 example: fr_cue.text,
@@ -707,18 +779,9 @@ fn review_intervals_undo_scope_card_audio_and_autoplay_setting(cx: &mut TestAppC
                 due_at: "1999-01-01T00:00:00Z".into(),
                 created_at: surtitle_core::now(),
                 review_count: 0,
-                audio_path: Some(clip_file.to_string_lossy().into_owned()),
-                audio_clip_range: Some(surtitle_core::AudioClipRange {
-                    start_ms: 0,
-                    end_ms: 900,
-                }),
-                audio_stream_index: None,
                 suspended: false,
                 translation: fr_cue.translation,
                 explanation: None,
-                source_title: "French clip".into(),
-                start_ms: 0,
-                end_ms: 900,
                 memory: None,
                 last_review: None,
             })

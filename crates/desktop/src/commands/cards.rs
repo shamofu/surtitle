@@ -2,12 +2,20 @@ use crate::application::AppState;
 type IpcResult<T> = std::result::Result<T, String>;
 pub fn rate_card_with_receipt(
     state: &AppState,
-    card_id: String,
+    expected: surtitle_core::StudyCard,
+    example_id: String,
+    generation: String,
     rating: String,
 ) -> IpcResult<surtitle_core::ReviewReceipt> {
     let committed_changes = state.changes.clone();
-    let changed_cards = Some(card_id.clone());
-    let result = crate::application::cards::rate_card_with_receipt(state.clone(), card_id, rating);
+    let changed_cards = Some(expected.id.clone());
+    let result = crate::application::cards::rate_card_with_receipt(
+        state.clone(),
+        expected,
+        example_id,
+        generation,
+        rating,
+    );
     if result.is_ok() {
         committed_changes.publish(
             crate::application::changes::ChangeDomain::Cards,
@@ -19,6 +27,19 @@ pub fn rate_card_with_receipt(
         );
     }
     result
+}
+pub fn move_card_example(
+    state: &AppState,
+    card: &str,
+    example: &str,
+    destination: &surtitle_core::CardDestination,
+    generation: &str,
+) -> IpcResult<()> {
+    crate::application::cards::move_card_example(state, card, example, destination, generation)?;
+    state
+        .changes
+        .publish(crate::application::changes::ChangeDomain::Cards, None);
+    Ok(())
 }
 pub fn undo_review(
     state: &AppState,

@@ -272,61 +272,75 @@ impl Store {
         audio_path: Option<String>,
         audio_clip_range: Option<AudioClipRange>,
     ) -> Result<StudyCard> {
-        ensure!(
-            !fields.term.trim().is_empty() && fields.term.len() < 4096,
-            "Enter a term"
-        );
-        ensure!(
-            [
-                Some(&fields.meaning),
-                fields.translation.as_ref(),
-                fields.explanation.as_ref()
-            ]
-            .into_iter()
-            .flatten()
-            .all(|text| text.len() < 64 * 1024),
-            "Card is too large"
-        );
+        Ok(self
+            .promote_draft_selection_card(
+                id,
+                expected_version,
+                fields,
+                audio_path,
+                audio_clip_range,
+                &CardDestination::New,
+            )?
+            .card)
+    }
+
+    pub fn promote_draft_selection_card(
+        &self,
+        id: &str,
+        expected_version: u64,
+        fields: &DraftStudyCardFields,
+        audio_path: Option<String>,
+        audio_clip_range: Option<AudioClipRange>,
+        destination: &CardDestination,
+    ) -> Result<CardPromotion> {
         let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
         let selection = read(&tx, id)?;
         let media = media(&tx, &selection.media_id)?;
-        let cue = confirmed_source(&selection, expected_version, &media)?;
-        if let Some(range) = audio_clip_range {
-            ensure!(audio_path.is_some(), "Clip range requires saved audio");
-            range.validate_source(cue.start_ms, cue.end_ms)?;
-            ensure!(
-                range.end_ms <= media.duration_ms,
-                "Clip exceeds media duration"
-            );
-        }
-        let at = now();
-        let card = StudyCard {
-            id: crate::id(),
-            media_id: media.id,
-            segment_id: cue.id.clone(),
-            source_cues: vec![cue.clone()],
-            term: fields.term.trim().into(),
-            meaning: fields.meaning.clone(),
-            example: cue.text.clone(),
-            language: media.learning_language,
-            due_at: at.clone(),
-            created_at: at,
-            review_count: 0,
-            audio_path,
-            audio_clip_range,
-            audio_stream_index: media.audio_stream_index,
-            suspended: false,
-            translation: fields.translation.clone(),
-            explanation: fields.explanation.clone(),
-            source_title: media.title,
+        let mut cue = confirmed_source(&selection, expected_version, &media)?;
+        let range = AudioClipRange {
             start_ms: cue.start_ms,
             end_ms: cue.end_ms,
-            memory: None,
-            last_review: None,
         };
-        tx.execute(
-            "INSERT INTO cards(id,data) VALUES(?,?)",
-            params![card.id, serde_json::to_string(&card)?],
+        use sha2::{Digest, Sha256};
+        // The learner confirmed this audio interval. Editing a headword or
+        // reopening the same passage under a fresh bookmark ID cannot create
+        // a second example of it.
+        let identity = (&media.id, media.audio_stream_index, range);
+        let key = format!(
+            "excerpt:{:x}",
+            Sha256::digest(serde_json::to_vec(&identity)?)
+        );
+        if cue.timing_precision == "source_block" {
+            cue.start_ms = selection.source_start_ms;
+            cue.end_ms = selection.source_end_ms;
+        }
+        let request = SaveCard {
+            media_id: media.id.clone(),
+            segment_id: cue.id.clone(),
+            source_cue_ids: vec![cue.id.clone()],
+            source_range: Some(range),
+            term: fields.term.clone(),
+            meaning: fields.meaning.clone(),
+            example: cue.text.clone(),
+            explanation: fields.explanation.clone(),
+            translation: fields.translation.clone(),
+        };
+        if matches!(destination, CardDestination::New) {
+            super::cards::validate_card_fields(&request)?;
+        }
+        let source = super::cards::CardSourceSnapshot {
+            media,
+            cues: vec![cue],
+            range,
+            generation: self.learning_generation()?,
+        };
+        let card = self.insert_card_from_source(
+            &request,
+            source,
+            audio_path,
+            audio_clip_range,
+            Some(key),
+            destination,
         )?;
         tx.commit()?;
         Ok(card)
@@ -560,9 +574,9 @@ mod tests {
             .unwrap();
         assert_eq!(card.example, original.text);
         assert_eq!(card.term, "unchanged");
-        assert_eq!(card.source_cues[0].text, original.text);
-        assert_eq!(card.audio_stream_index, Some(2));
-        assert_eq!(card.audio_clip_range, Some(range));
+        assert_eq!(card.examples[0].source_cues[0].text, original.text);
+        assert_eq!(card.examples[0].audio_stream_index, Some(2));
+        assert_eq!(card.examples[0].audio_clip_range, Some(range));
         let fixed_card = serde_json::to_value(&card).unwrap();
         let mut change = edit(&confirmed, false);
         change.text = "Later source revision".into();
@@ -586,7 +600,7 @@ mod tests {
         drop(db);
         let reopened = Store::open(temp.path().join("learning.sqlite")).unwrap();
         assert_eq!(
-            reopened.card(&card.id).unwrap().source_cues[0].text,
+            reopened.card(&card.id).unwrap().examples[0].source_cues[0].text,
             card.example
         );
         assert_eq!(reopened.list_reviews().unwrap().len(), 1);
@@ -677,6 +691,74 @@ mod tests {
         );
         db.remove_media("media").unwrap();
         assert!(db.list_draft_study_selections("media").unwrap().is_empty());
+    }
+
+    #[test]
+    fn confirmed_interval_decides_excerpt_identity_across_card_edits_and_bookmarks() {
+        let (_directory, db, selection) = fixture();
+        let first = db.insert_draft_study_selection(&selection).unwrap();
+        let confirmed = db
+            .update_draft_study_selection(&first.id, 1, &edit(&first, true))
+            .unwrap();
+        let saved = db
+            .promote_draft_selection_card(
+                &first.id,
+                confirmed.version,
+                &fields(),
+                None,
+                None,
+                &CardDestination::New,
+            )
+            .unwrap();
+        let another = DraftStudySelection {
+            id: "another-bookmark".into(),
+            version: 1,
+            source_start_ms: 0,
+            source_end_ms: 7500,
+            cue_ids: vec!["another-edition-cue".into()],
+            ordinal: None,
+            ..confirmed.clone()
+        };
+        let another = db.insert_draft_study_selection(&another).unwrap();
+        let mut changed = fields();
+        changed.term = "edited title".into();
+        let duplicate = db
+            .promote_draft_selection_card(
+                &another.id,
+                another.version,
+                &changed,
+                None,
+                None,
+                &CardDestination::New,
+            )
+            .unwrap();
+        assert!(!duplicate.added);
+        assert_eq!(duplicate.example_id, saved.example_id);
+        let different = db
+            .update_draft_study_selection(
+                &another.id,
+                another.version,
+                &DraftStudySelectionEdit {
+                    start_ms: confirmed.start_ms + 100,
+                    ..edit(&confirmed, true)
+                },
+            )
+            .unwrap();
+        changed.term.clear();
+        changed.meaning.clear();
+        let appended = db
+            .promote_draft_selection_card(
+                &different.id,
+                different.version,
+                &changed,
+                None,
+                None,
+                &CardDestination::Existing(saved.card.id),
+            )
+            .unwrap();
+        assert!(appended.added);
+        assert_eq!(appended.card.examples.len(), 2);
+        assert_eq!(appended.card.term, fields().term.trim());
     }
 
     #[test]

@@ -1,59 +1,68 @@
-# Surtitle architecture
+<a id="surtitle-architecture"></a>
 
-Surtitle is a Windows 11 x64 desktop application built with Rust, GPUI, GPUI Kit and SQLite. Cargo builds the native executable; standard NSIS packages it with its native libraries and notices.
+# Surtitle のアーキテクチャ
 
-| Component | Responsibility |
+Surtitle は Rust、GPUI、GPUI Kit、SQLite を使う Windows 11 x64 向けデスクトップアプリケーションである。Cargo でネイティブ実行ファイルをビルドし、NSIS でネイティブライブラリおよびライセンス表示とともに配布する。
+
+| コンポーネント | 責務 |
 | --- | --- |
-| `surtitle` GPUI views/controllers | Library, study, cards/review, settings, AI approval, durable raw input and data transfer |
-| `surtitle` application/desktop host | Typed in-process services, resource events, Tokio workers, native window lifecycle and playback |
-| `surtitle-core` | Learning data, subtitle parsing, FSRS scheduling and portable archives |
-| `surtitle-tools` | Executable discovery, selection, bounded processes and managed updates |
-| `surtitle-ai` | Shared request/approval lifecycle, Vertex and OpenAI adapters, encrypted credentials and per-service usage recording |
+| `surtitle` の GPUI ビューとコントローラー | ライブラリ、学習、学習ノート・復習、設定、AI の承認、編集中の入力の保持、データ転送 |
+| `surtitle` のアプリケーションサービスとデスクトップホスト | 型付きのプロセス内サービス、変更通知、Tokio ワーカー、ネイティブウィンドウの寿命、再生 |
+| `surtitle-core` | 学習データ、字幕解析、FSRS による復習予定、学習データのバックアップ |
+| `surtitle-tools` | 実行ファイルの検出と選択、制限付きプロセスの実行、管理ツールの更新 |
+| `surtitle-ai` | 依頼・承認のライフサイクル、Vertex・OpenAI アダプター、認証情報の暗号化、サービス別の利用記録 |
+| `surtitle-ai-validation` | 開発用の検証 CLI。製品配布の対象外。 |
 
-Views call typed Rust facades that delegate to application services and the core crates. The UI receives credential status rather than saved secrets; approved provider operations and bounded external processes remain owned by their services. GPUI entities and native window lifetime stay on the GUI thread, while blocking and asynchronous work use the explicit Tokio runtime. These are in-process ownership boundaries, not a separate renderer sandbox. The production dependency graph excludes Electron, Tauri and WebView runtimes.
+ビューは型付きの Rust インターフェースを介してアプリケーションサービスと各クレートを利用する。UI が受け取る認証情報は設定状態だけで、承認済みの送信や外部プロセスの実行は各サービスが管理する。GPUI エンティティとネイティブウィンドウの寿命は GUI スレッドが所有し、ブロッキング処理と非同期処理は明示的な Tokio ランタイムで実行する。これらの所有権の境界は同一プロセス内にある。製品の依存関係には Electron、Tauri、WebView を含めない。
 
-## Data and service boundaries
+<a id="data-and-service-boundaries"></a>
 
-| Store | Authority |
+## データとサービスの境界
+
+| 保存先 | 正本となる情報 |
 | --- | --- |
-| `data-v1/learning.sqlite` | Cards, subtitles, review history and portable phrase/subtitle drafts |
-| `data-v1/workspace.sqlite` | Device-local, revisioned raw input for settings, existing-card edits and import |
-| `preferences.json` | Committed preferences and the credential identifier |
-| `data-v1/ai-usage.sqlite` | Request approvals, started sends, provider-reported usage and execution outcomes |
+| `data-v1/learning.sqlite` | 復習カード、用例、字幕、復習履歴、持ち運び可能な表現・字幕の下書き |
+| `data-v1/workspace.sqlite` | 設定、既存カード編集、取り込みで入力中の内容と、端末内のリビジョン |
+| `preferences.json` | 確定した設定と有効な認証情報の識別子 |
+| `data-v1/ai-usage.sqlite` | 依頼と承認、送信開始、サービスが報告した使用量、実行結果 |
 
-All three SQLite stores begin at schema version 1 in the profile’s `data-v1` directory. The app leaves previous database files in place. Portable learning backups can be imported explicitly. Provider identities and DPAPI credentials continue to use the existing profile. Learning backups exclude operational settings, credentials, approvals and provider usage. Settings changes use revision checks and atomic preference-file replacement.
+SQLite データベースはプロファイルの `data-v1` 配下に置く。学習データのスキーマは 2、ワークスペースと AI 利用記録は 1。旧開発版の学習データベースとバックアップは自動変換しない。認証先の識別子と DPAPI で暗号化した認証情報はプロファイル内で管理する。運用設定、認証情報、承認、利用履歴を学習バックアップに含めない。設定を書き込むときはリビジョンを照合し、設定ファイルを不可分に置き換える。
 
-The native UI uses Rust argument/result types directly. Native use cases enforce semantic constraints, expected revisions and source authority.
+UI とサービス間では Rust の引数・戻り値を直接使用する。サービスが値の意味、期待するリビジョン、出典への書き込み権限を検証する。変更通知には対象エンティティ、プロセス世代、リビジョンを含める。購読側は通知をまとめて差分を読み、通知の欠落、フォーカス・ネットワークの変更、表示中ウィンドウのチェックポイントで同期を回復する。再生位置の通知は独立している。古い読み込み結果が新しいリビジョンや復元後の状態を上書きすることはない。
 
-Resource events carry entity, process epoch and revision. Shared subscriptions coalesce notifications, request incremental snapshots and recover after gaps, focus/network changes or a visible-window checkpoint. Playback ticks are independent. Older reads cannot overwrite newer revisions or cross a restore boundary.
+設定と既存カード編集は入力停止から 500 ms 後、またはフォーカスを外した時点で保存する。未完成の入力は画面遷移後も残り、保存済み下書きは再起動後に復旧できる。競合した入力も本人が回収できるよう保持する。閉じる、エクスポート、復元、出典変更の各操作では新規送信を一時停止し、受理済みのサービス処理と GUI コールバックの完了後に、保持中の各エディターの書き込みを完了する。保存失敗時は入力を保持して再試行できる。表現・字幕の下書きは確定済みの学習データと分け、本人が明示的に保存する。出典を変更または復元した場合は下書きの本文を保持し、改めて出典を関連付けてから確定する。
 
-Settings and existing-card edits save after 500 ms idle or blur. Raw incomplete input survives navigation, acknowledged drafts survive restart, and conflicting input stays available for explicit recovery. Close, export, restore and source-changing actions freeze new submissions, drain admitted service operations and their GUI callbacks, and then flush every retained editor. Persistence failure leaves input available for retry. Phrase/subtitle drafts remain separate from committed learning content and require explicit save. Source changes and archive restore preserve their text but require explicit reconnection before saving.
+<a id="study-surface-and-native-rendering"></a>
 
-## Study surface and native rendering
+## 学習画面とネイティブ描画
 
-The library opens local media and offers one-action resume for the last watched work. Study groups the video, current subtitles and candidate capture together. The transcript remains a continuous, searchable reading surface. Selecting text then using **Save as candidate**, or pressing **S** on the Study surface, keeps the captured phrase in the study notebook. **B** opens the notebook from the Study surface. Different selections from one subtitle remain independently editable. The notebook shows one candidate at a time and advances when a card has been saved. Review reveals one answer before grading.
+ライブラリからローカルの作品を開き、前回の作品へ一操作で戻れる。学習画面には映像、字幕、候補の保存をまとめる。字幕は作品を通して検索・閲覧できる。文字列を選択して「候補に保存」を選ぶか、学習画面本体にフォーカスがある状態で **S** を押すと学習ノートに残る。**B** で学習ノートを開く。同じ字幕内で異なる語句を選んだ候補は個別に編集できる。ノートでは候補を一件ずつ表示し、カードへの追加が済むと次の候補へ進む。復習では答えを開いた後に評価する。
 
-The Study companion displays one AI page at a time for the chosen media. Before sending, it displays the source, service, model and maximum sends. Processing reports known counts and allows navigation to available results. Opening another page or editing a candidate keeps that context across background notifications. Activity indexes work across the library. Playback and text input keep the existing focus, IME and shortcut boundaries.
+学習画面のサイドパネルには、その作品の AI ページを一つずつ表示する。送信前に出典、サービス、モデル、最大送信回数を示す。処理中は判明した件数を表示し、参照可能になった結果を開ける。バックグラウンドの変更通知を受けても、選んだページや編集中の候補を保つ。「処理状況」ではライブラリ全体の作業を一覧できる。再生中も文字入力のフォーカス、IME、ショートカットの適用範囲を保つ。
 
-The shipping mpv transfers an owned D3D11 swapchain through its pinned bridge. Windows GPUI owners can also run the API 2.7 candidate. In that mode Surtitle creates a D3D11 device and composition swapchain, chooses gpu-next through libmpv's public Render API, and renders into the back buffer. The update callback wakes a dedicated worker which serializes rendering and Present. A confirmed media identity and a completed render make a new surface eligible for display. Source changes invalidate in-flight output. The GUI thread stages already-owned surfaces and post-filter aspect information without waiting on a render call. Renderer shutdown precedes core and DLL teardown. The backing size remains stable during companion reflow. A uniform visual scale fits its letterboxed content using the post-filter display aspect and rotation. Video pixels are never copied through CPU buffers into GPUI. Captions and controls stay outside the video viewport, including fullscreen.
+配布版の mpv は固定した専用ブリッジを通じて、所有権付きの D3D11 スワップチェーンを渡す。Windows の GPUI ホストでは API 2.7 候補版も利用できる。候補版では Surtitle が D3D11 デバイスと合成用スワップチェーンを作成し、libmpv の公開 Render API で `gpu-next` を選択してバックバッファに描画する。更新コールバックが専用ワーカーを起こし、ワーカーが描画と Present を直列に実行する。読み込んだ作品の識別と描画の完了を確認すると、新しい映像面を表示できる。出典の変更で処理中の出力を無効化する。GUI スレッドは描画を待たず、所有済みの映像面とフィルター適用後のアスペクト情報を配置する。終了時にはレンダラー、コア、DLL の順に解放する。サイドパネルの幅が変わっても描画バッファ寸法を保ち、回転とフィルター適用後の比率に基づく均等な拡大縮小で余白を含めて表示する。映像ピクセルを CPU バッファ経由で GPUI に転送しない。全画面でも字幕と操作部は映像表示領域の外に配置する。
 
-GPUI emits a stock NativeView at the video position. Its Windows backend clears the clipped pixels at that point in scene order. Later panels, menus and tooltips remain above video. Its rendered scene is copied on the GPU into a DirectComposition surface at the allocation's returned update offset. One device Commit publishes that surface update with the matching video placement and clip. This couples UI pixels and video geometry, not independently decoded video frames or audio timing. Desired, queued and published content retain their native-library owners; hide, source replacement and destruction invalidate visibility leases. Publication waits for the confirmed-media identity check. Standalone native consumers or owners without DirectComposition retain HWND playback with staged placement, rollback and bounded retry. Opaque Normal windows keep a black Windows redirection bitmap beneath native children; transparent windows retain their transparency path. GPUI owns pointer targeting over the full viewport, including letterbox bars. Eager media generations reject stale loads, controls and loop operations. Fake-platform tests do not establish physical composition, IME or audio behavior; required Windows acceptance is defined in [testing](testing.md#isolated-native-development-checks).
+GPUI は映像位置に標準の NativeView を配置する。Windows バックエンドは描画順に従ってクリップ内の領域をクリアし、後続のパネル、メニュー、ツールチップを映像の上に描く。シーンを GPU 上で DirectComposition サーフェスの更新オフセットへコピーし、その更新と対応する映像配置・クリップを一度の Commit で公開する。この同期の対象は UI のピクセルと映像の配置であり、映像デコードや音声の時間軸は独立している。
 
-Window fitting uses monitor work area, DPI and visible frame bounds. The 840×443 logical client minimum is capped on smaller work areas. Appearance offers 1280×720, 1600×900 and 1920×1080 presets, while valid saved placement takes precedence. Windows retains normal maximized/minimized behavior; edge alignment moves without resizing. Retained controllers own editing state independently of visible rows; database reads are not paginated.
+表示要求から公開完了まで対応するネイティブライブラリの所有権を保ち、非表示、出典の置換、破棄の際に古い表示権限を無効化する。公開前に対象の作品を再確認する。DirectComposition を使わないホストや単独の利用側では、段階的な配置、ロールバック、回数制限付きの再試行を伴う HWND 再生を維持する。不透明な通常ウィンドウでは子の下に黒い Windows リダイレクションビットマップを置き、透過ウィンドウでは透過経路を維持する。レターボックスの余白を含む全表示領域で GPUI がポインター入力を受け取る。作品の切替時に世代を進め、古い読み込み・操作・ループを退ける。実機での描画、IME、音声の確認条件は[テストガイド](testing.md#isolated-native-development-checks)を参照。
 
-Only the selected tab, card or settings detail is mounted. Controllers retain the selection and drafts across navigation. The top navigation indicator slides, while companion and Activity drawer widths change actual layout with fixed inner text width. GPUI keeps pointer handling, keyboard focus and reading order on the current content. The reduced-motion preference settles ongoing effects immediately. Buttons keep stable hit regions, and filters in Library, Study notebook and Transcript preserve scroll anchors.
+ウィンドウの配置にはモニターの作業領域、DPI、可視フレーム境界を使う。クライアントの最小サイズは論理 840×443 で、小さい作業領域ではその範囲に収める。外観設定には 1280×720、1600×900、1920×1080 のプリセットがあり、有効な保存済み配置を優先する。最大化・最小化は Windows 標準の動作を使い、端に寄せる操作ではサイズを維持する。コントローラーは表示中の行と独立して編集状態を保持し、データベースの読み取りにページ分割は使わない。
 
-Owned GPUI dialogs open at their final position. The Windows backend places the hidden window, then reveals its first submitted frame. Every close path runs the same guard and persistence checks. Escape preserves IME and popup priority. A continuation opens the next dialog after native destruction and owner restoration. OS file dialogs retain their standard lifecycle.
+選択中のタブ、カード、設定詳細だけをマウントする。選択や下書きはコントローラーが画面遷移をまたいで保持する。上部ナビゲーションのインジケーターはスライドし、サイドパネルと処理状況ドロワーは内部の文字幅を保ってレイアウト幅を変える。現在のコンテンツのポインター入力、フォーカス、読み順を維持する。動きを減らす設定では進行中の効果を即座に完了する。ボタンの操作領域は安定させ、ライブラリ、学習ノート、字幕のフィルターでは一覧のスクロール位置の基準を保つ。
 
-The bundled DLL is loaded by absolute path with restricted dependency search; mpv configuration, scripts and URL hooks are disabled. Basic playback uses mpv metadata and codecs without the separate FFmpeg CLI. Windows uses real libmpv. Linux supports compilation and shared service/component tests; its desktop entry point refuses product launch. Deterministic test adapters do not establish Windows rendering. See [native runtime and packaging](native-runtime.md).
+所有する GPUI ダイアログは最終位置で開く。Windows バックエンドは非表示のまま位置を決め、最初に提出したフレームを表示する。どの経路で閉じても、同じ終了条件と保存状態を確認する。Escape では IME とポップアップを優先する。次のダイアログはネイティブウィンドウの破棄と所有元の復帰後に開く。OS のファイルダイアログは標準のライフサイクルを使う。
 
-## Behavioral boundaries
+同梱 DLL は絶対パスと制限付きの依存ライブラリ検索を使って読み込む。mpv の設定、スクリプト、URL フックは無効にする。通常の再生には mpv のメタデータとコーデックを使用し、別途 FFmpeg CLI を必要としない。Windows では実際の libmpv を使う。Linux ではコンパイルと共通のサービス・コンポーネントのテストを実行でき、製品としての起動は受け付けない。[ネイティブランタイムとパッケージ](native-runtime.md)
 
-- **Playback and source identity:** Resume occurs only after native file-load confirmation. Loading positions cannot overwrite the saved resume point. Audio selections are absolute FFmpeg stream indices; mpv track IDs are mapped through `ff-index`. Preparation receipts and saved cards retain that selection.
-- **Subtitle timing and import cleanup:** `surtitle_core::subtitles::parse` cleans imported SRT/WebVTT text with `clean_cue_text` (stripping ASS `{\...}` overrides, `<ruby>` `<rt>`/`<rp>` annotations, known formatting tags, and WebVTT karaoke timestamps while decoding basic HTML entities and preserving bare `&` and non-tag `<`, dropping cues that become empty). `source_block` intervals remain unaffected. Precise `cue` rows support synchronized captions, sentence pauses and SRT/VTT export (`format` omits `source_block`); text with only submitted-audio bounds remains a `source_block` and never acquires invented cue timing. Optional sentence pauses use cue-aligned punctuation/gap heuristics; explicit range playback and looping take priority.
-- **Learning records:** Cards snapshot their validated adjacent source cues independently of editable card text and extracted audio. Edits preserve source snapshots, audio, schedules and review history. Removing a library item preserves originals and cards; deleting a card removes its review records. Unreferenced audio is not automatically removed.
-- **Review:** FSRS schedules cards and `preview_review_intervals` shares the exact `rate_card_with_receipt` math (`Again` requeues in 1 minute; `Hard`, `Good`, and `Easy` clamp intervals to `1..=36500` days). When the review surface has focus, `page_shortcut` supports `Space` (reveal), `1`–`4` (rate after reveal), `R` (play audio), `E` (edit phrase), and `Z` (or the Undo button). `undo_review` verifies `learning_generation`, matching `review_id`, and card schedule CAS (`review_count`, `due_at`, `last_review`), restoring only scheduling fields while preserving concurrent text edits. Optional `review_autoplay_audio` (`reviewAutoplayAudio`, default `false`) plays card audio when Review is active (`set_active(true)`), and language/media filters carry from the study notebook into Review via `StartReview` / `set_scope`. Stale snapshots cannot offer an already-rated schedule again, and ordinary review sends no AI request.
-- **AI publication:** Requests and approvals are immutable, accounting is durable, and received subtitles publish without requiring a whole-transcript review. Local edits are protected from later arrivals. Source import/restore detaches prior publication authority. [AI behavior](ai.md) owns the detailed approval, retry, timing and recovery contracts.
-- **Restore:** Validate first, back up SQLite and replace learning records transactionally. A generation change rejects old writers. Playback is held during replacement and reconciled afterward: a surviving available item reopens paused, otherwise the player detaches. Cleanup/player warnings after commit describe a completed restore; they do not imply rollback. See [export and restore](data-transfer.md) for formats, archive validation and audio retention.
+<a id="behavioral-boundaries"></a>
 
-See [tool management](tools.md) for executable and update rules, and [testing](testing.md) for verification.
+## 動作上の契約
+
+- **再生と作品の識別**　ネイティブ側でファイルの読み込みを確認してから前回の位置に戻す。読み込み中の位置で再開地点を上書きしない。音声トラックは FFmpeg の絶対ストリーム番号で保持し、mpv のトラック ID は `ff-index` から対応付ける。音声準備の記録と保存した用例は選択したストリームを保持する。
+- **字幕の時刻と取り込み**　`surtitle_core::subtitles::parse` は `clean_cue_text` で装飾・ルビ・カラオケ時刻を除去し、HTML 実体参照を復号し、空になった字幕を取り除く。正確な `cue` は同期字幕、文末での一時停止、SRT・WebVTT 出力に使用する。送信音声の範囲だけが分かる `source_block` には字幕時刻を補わない。文末での一時停止は字幕に合わせた句読点と間隔に基づき、明示的な区間再生とループを優先する。[データ転送](data-transfer.md)
+- **学習記録**　復習カードは学習言語・見出し表現・語義に対応し、各用例が出典、保存時の原文、任意のカード音声を持つ。連続した字幕を選んだ場合は検証済みの字幕列をそのまま保存する。編集可能な例文を変えても出典、音声、復習予定、履歴は保たれる。用例の移動では当時評価したカードに過去の履歴と予定を残す。全用例を移したカードは出題対象から外れる。ライブラリから作品を除外しても元の作品ファイルとカードを保つ。カード自体の削除ではその評価を削除する。参照されなくなった音声は自動削除しない。
+- **復習**　作品で絞り込むと、その作品に属する用例を使って出題する。再生可能な音声がある場合は音声を優先し、すべて利用できない場合は見出し表現と場面の原文を表示する。答えを開くまでは語義を伏せる。FSRS の間隔プレビューと評価は同じ計算を使い、「もう一度」は 1 分後、ほかの段階は 1〜36,500 日に収める。評価すると共通の予定と用例の順番が進む。取り消しは学習世代、評価 ID、予定のリビジョン相当の値を照合して予定と用例の位置を戻し、並行した本文編集を保持する。復習画面にフォーカスがある場合は Space で答え、1〜4 で評価、R で音声、E で編集、Z で取り消しを操作できる。音声自動再生（`reviewAutoplayAudio`）の初期値は無効。学習ノートからの遷移時に言語・作品の絞り込みを引き継ぐ。復習では AI に送信しない。
+- **AI の結果公開**　依頼と承認は変更不可とし、利用記録を永続化する。受信した字幕は全文の確認を待たずに公開できる。遅れて届いた応答から手編集を守り、出典の取り込みや復元で以前の公開権限を切り離す。[AI の承認・再試行・復旧](ai.md)
+- **復元**　アーカイブを検証してからデータベースをバックアップし、学習記録をトランザクションで置き換える。学習世代の更新により古い書き込みを退ける。置き換え中は再生を保留し、復元後も利用できる作品であれば一時停止で開き直し、それ以外はプレーヤーを切り離す。コミット後の後処理・再生に関する警告は復元完了後の状態を示す。[エクスポートと復元](data-transfer.md)
+
+実行ファイルの扱いと更新規則は[ツール管理](tools.md)、検証手順は[テストガイド](testing.md)を参照。

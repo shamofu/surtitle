@@ -169,7 +169,7 @@ pub(crate) struct CandidateRequest {
     pub media_signature: String,
     reply: Arc<std::sync::Mutex<Option<CandidateReply>>>,
 }
-type CandidateResult = Result<(surtitle_core::EditorDraftView, bool), String>;
+type CandidateResult = Result<surtitle_core::CaptureResult, String>;
 type CandidateReply = tokio::sync::oneshot::Sender<CandidateResult>;
 impl CandidateRequest {
     pub fn finish(&self, result: CandidateResult) {

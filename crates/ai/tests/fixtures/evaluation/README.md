@@ -1,7 +1,5 @@
-# Authored regression data
+# 回帰・評価用のデータ
 
-These original English/Japanese materials are GPL-3.0-or-later. They contain no external works, live credentials or speech recordings.
+テストのために作成した英語・日本語の素材を GPL-3.0-or-later で収録しています。外部著作物、実際の認証情報、発話の録音は含みません。
 
-`semantic-regressions.json` supplies vocabulary cases to Rust parser tests in the automatic workspace CI suite.
-
-A passing deterministic test does not establish semantic accuracy or human review.
+`semantic-regressions.json` はワークスペースの CI が実行する Rust パーサーテストに語彙の事例を供給します。ここで確認するのは固定入力に対する動作です。実モデルの意味理解の精度や人による評価は別途確認します。

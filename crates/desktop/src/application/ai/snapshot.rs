@@ -15,6 +15,18 @@ pub fn get_app_snapshot(state: AppState) -> std::result::Result<AppSnapshot, Str
         Ok(AppSnapshot {
             candidates,
             recently_watched: lock(&state.workspace)?.recent_watches(&generation)?,
+            learning_generation: generation,
+            available_card_audio: cards
+                .iter()
+                .flat_map(|card| &card.examples)
+                .filter(|example| {
+                    example
+                        .audio_path
+                        .as_deref()
+                        .is_some_and(crate::application::media_tools::saved_audio_available)
+                })
+                .map(|example| example.id.clone())
+                .collect(),
             media,
             cards,
             tools: crate::application::tool_runtime::statuses(&state)?,

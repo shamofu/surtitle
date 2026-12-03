@@ -13,7 +13,7 @@ pub(crate) mod draft_study;
 mod management;
 mod transcript_publication;
 mod transcript_ranges;
-pub use cards::{CardSourceSnapshot, preview_review_intervals};
+pub use cards::{CardSourceSnapshot, preview_review_intervals, subtitle_capture_key};
 pub use management::CardEditState;
 pub use transcript_publication::{TranscriptPublicationRange, TranscriptPublicationReport};
 pub use transcript_ranges::TranscriptRangeEdit;
@@ -34,13 +34,20 @@ impl Store {
         }
         let conn = Connection::open(&path)?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
-        let version: u32 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        let (version, empty): (u32, bool) = conn.query_row(
+            "SELECT user_version, NOT EXISTS(SELECT 1 FROM sqlite_master WHERE name NOT LIKE 'sqlite_%') FROM pragma_user_version",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
         ensure!(
-            version <= 1,
-            "Learning data was created by a newer application"
+            version == 2 || (version == 0 && empty),
+            "Unsupported learning database version {version}"
         );
-        conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;
-            CREATE TABLE IF NOT EXISTS media (id TEXT PRIMARY KEY, data TEXT NOT NULL);
+        conn.execute_batch(
+            "PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;",
+        )?;
+        let schema = conn.unchecked_transaction()?;
+        schema.execute_batch("CREATE TABLE IF NOT EXISTS media (id TEXT PRIMARY KEY, data TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS segments (id TEXT PRIMARY KEY, media_id TEXT NOT NULL REFERENCES media(id) ON DELETE CASCADE, start_ms INTEGER NOT NULL, data TEXT NOT NULL);
             CREATE INDEX IF NOT EXISTS segments_media_time ON segments(media_id,start_ms);
             CREATE TABLE IF NOT EXISTS cards (id TEXT PRIMARY KEY, data TEXT NOT NULL);
@@ -50,18 +57,19 @@ impl Store {
             CREATE TABLE IF NOT EXISTS transcript_draft_heads (job_id TEXT PRIMARY KEY, job_digest TEXT NOT NULL, data TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS transcript_adoptions (job_id TEXT PRIMARY KEY, job_digest TEXT NOT NULL, draft_digest TEXT NOT NULL, previous_segments_json TEXT NOT NULL, adopted_at TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS subtitle_versions (id TEXT PRIMARY KEY, media_id TEXT NOT NULL REFERENCES media(id) ON DELETE CASCADE, data TEXT NOT NULL);
-            PRAGMA user_version=1;")?;
-        conn.execute_batch(&format!("CREATE INDEX IF NOT EXISTS segments_reading_order ON segments(media_id,{SUBTITLE_READING_ORDER})"))?;
-        transcript_ranges::initialize(&conn)?;
-        draft_study::initialize(&conn)?;
-        editor_drafts::initialize(&conn)?;
-        conn.execute_batch("CREATE TABLE IF NOT EXISTS learning_metadata (key TEXT PRIMARY KEY,value TEXT NOT NULL);")?;
-        conn.execute(
+            PRAGMA user_version=2;")?;
+        schema.execute_batch(&format!("CREATE INDEX IF NOT EXISTS segments_reading_order ON segments(media_id,{SUBTITLE_READING_ORDER})"))?;
+        transcript_ranges::initialize(&schema)?;
+        draft_study::initialize(&schema)?;
+        editor_drafts::initialize(&schema)?;
+        schema.execute_batch("CREATE TABLE IF NOT EXISTS learning_metadata (key TEXT PRIMARY KEY,value TEXT NOT NULL);")?;
+        schema.execute(
             "INSERT OR IGNORE INTO learning_metadata(key,value) VALUES('generation',?)",
             [id()],
         )?;
-        transcript_issues::initialize(&conn)?;
-        transcript_publication::initialize(&conn)?;
+        transcript_issues::initialize(&schema)?;
+        transcript_publication::initialize(&schema)?;
+        schema.commit()?;
         Ok(Self { conn, path })
     }
     /// Device-local identity changes atomically with a learning restore.

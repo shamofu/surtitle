@@ -9,7 +9,7 @@ use gpui_kit::base::{Disableable, TestSupportExt};
 use gpui_kit::component::{
     ActiveTheme,
     button::ButtonVariants,
-    input::{InputEditsEvent, InputEvent, Textarea, TextareaState},
+    input::{InputEditsEvent, InputEvent, InputState, Textarea, TextareaState},
 };
 use gpui_kit::{
     AppContext, Context, Entity, EntityInputHandler, Focusable, Subscription, Window, canvas, div,
@@ -160,6 +160,8 @@ fn open_key(
 pub(super) struct SourceForm {
     inline: bool,
     edit_context: bool,
+    choosing_card: bool,
+    card_search: Entity<InputState>,
     session: Entity<Session>,
     editors: Entity<SourceEditors>,
     window: gpui_kit::AnyWindowHandle,
@@ -194,7 +196,9 @@ impl SourceForm {
             .unwrap_or_default();
         let mut inputs = BTreeMap::new();
         let delivered = fields.clone();
-        let mut subscriptions = vec![];
+        let card_search = cx.new(|cx| InputState::new(window, cx));
+        let mut subscriptions =
+            vec![cx.subscribe(&card_search, |_, _, _: &InputEditsEvent, cx| cx.notify())];
         for (name, value) in fields {
             let input = cx.new(|cx| {
                 let input = TextareaState::new(window, cx);
@@ -268,6 +272,8 @@ impl SourceForm {
         Self {
             inline,
             edit_context: false,
+            choosing_card: false,
+            card_search,
             session,
             editors,
             window: window.window_handle(),
@@ -347,7 +353,11 @@ impl SourceForm {
             }
         });
     }
-    fn submission(&self, cx: &gpui_kit::App) -> Result<DraftAction, String> {
+    fn submission(
+        &self,
+        destination: surtitle_core::CardDestination,
+        cx: &gpui_kit::App,
+    ) -> Result<DraftAction, String> {
         let ja = self.session.read(cx).text("ja", "en") == "ja";
         let t =
             move |ja_text: &'static str, en_text: &'static str| if ja { ja_text } else { en_text };
@@ -420,7 +430,7 @@ impl SourceForm {
             Ok(DraftAction::Subtitle(cue))
         } else {
             let term = get("term").trim().to_owned();
-            if term.is_empty() {
+            if term.is_empty() && destination == surtitle_core::CardDestination::New {
                 return Err(t("フレーズを入力してください", "Enter a phrase").into());
             }
             let source_range = if fields.contains_key("audioStart") {
@@ -432,25 +442,32 @@ impl SourceForm {
             } else {
                 None
             };
-            Ok(DraftAction::Phrase(SaveCard {
-                media_id: options.media_id.clone(),
-                segment_id: first.id.clone(),
-                source_cue_ids: source.iter().map(|cue| cue.id.clone()).collect(),
-                source_range,
-                term,
-                meaning: get("meaning"),
-                example: get("example"),
-                explanation: nonempty(get("explanation")),
-                // The store derives a complete translation from every bound cue.
-                translation: None,
-            }))
+            Ok(DraftAction::Phrase(
+                SaveCard {
+                    media_id: options.media_id.clone(),
+                    segment_id: first.id.clone(),
+                    source_cue_ids: source.iter().map(|cue| cue.id.clone()).collect(),
+                    source_range,
+                    term,
+                    meaning: get("meaning"),
+                    example: get("example"),
+                    explanation: nonempty(get("explanation")),
+                    // The store derives a complete translation from every bound cue.
+                    translation: None,
+                },
+                destination,
+            ))
         }
     }
     fn save(&mut self, cx: &mut Context<Self>) {
-        if self.busy || self.editors.read(cx).frozen() {
+        self.save_to(surtitle_core::CardDestination::New, cx);
+    }
+
+    fn save_to(&mut self, destination: surtitle_core::CardDestination, cx: &mut Context<Self>) {
+        if self.busy || self.done || self.editors.read(cx).frozen() {
             return;
         }
-        let action = match self.submission(cx) {
+        let action = match self.submission(destination, cx) {
             Ok(action) => action,
             Err(error) => {
                 self.error = Some(error);
@@ -645,6 +662,9 @@ impl SourceForm {
         })
     }
     fn try_shortcut_save(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.choosing_card {
+            return false;
+        }
         if self.focus_composing(window, cx) {
             return true;
         }
@@ -758,6 +778,36 @@ impl Render for SourceForm {
                 .find(|m| m.id == cue.media_id)
                 .map(|m| m.title.clone())
         });
+        let picker = if self.choosing_card && !self.done {
+            self.session
+                .read(cx)
+                .snapshot
+                .as_ref()
+                .and_then(|snapshot| {
+                    let cue = source.first()?;
+                    let media = snapshot
+                        .media
+                        .iter()
+                        .find(|media| media.id == cue.media_id)?;
+                    let form = cx.entity().downgrade();
+                    Some(super::cards::destination_picker(
+                        &self.card_search,
+                        &snapshot.cards,
+                        &media.learning_language,
+                        None,
+                        disabled || stale,
+                        ja,
+                        cx,
+                        move |id, _, cx| {
+                            let _ = form.update(cx, |this, cx| {
+                                this.save_to(surtitle_core::CardDestination::Existing(id), cx);
+                            });
+                        },
+                    ))
+                })
+        } else {
+            None
+        };
         let saved_silence = self
             .editors
             .read(cx)
@@ -1054,8 +1104,9 @@ impl Render for SourceForm {
                 .when(self.inline, |body|body.child(compact_button("candidate-edit-context").ghost().self_start()
                     .label(if self.edit_context { t("例文とメモを閉じる", "Hide example and notes") } else { t("例文とメモを編集", "Edit example and notes") })
                     .on_click(cx.listener(|this,_,_,cx|{this.edit_context = !this.edit_context; cx.notify();}))))
-                .when(!self.inline || self.edit_context, |body|body.child(field("example", t("例文・元の文脈", "Example and original context"), 96.))
+                .when(!self.inline || self.edit_context, |body|body.child(field("example", t("説明用の例文", "Example sentence"), 96.))
                 .child(field("explanation", t("解説・メモ（任意）", "Explanation or notes (optional)"), 72.))))
+            .when_some(picker, |body, picker| body.child(picker))
             .when(saved_silence, |body| body.child(muted(t("発話なしと記録", "Marked as no speech"))))
             .when(stale && source.is_empty(), |body| body.child(muted(t("この下書きは教材に保存されています。本文と時刻を引き続き編集できます。", "This draft is saved with the media. You can keep editing its text and times."))))
             .when(stale && !source.is_empty(), |body| {
@@ -1114,11 +1165,20 @@ impl Render for SourceForm {
                             .disabled(self.busy)
                             .on_click(|_, window, cx| { crate::desktop::dialog::request_close(window, cx); }),
                     ))
+                    .when(!is_subtitle, |row| row.child(compact_button("choose-example-card").ghost()
+                        .accessibility_id("choose-example-card")
+                        .label(t("既存カードに用例を追加", "Add example to existing card"))
+                        .disabled(disabled || stale)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.choosing_card = !this.choosing_card;
+                            if this.choosing_card { this.card_search.read(cx).focus_handle(cx).focus(window, cx); }
+                            cx.notify();
+                        }))))
                     .child({
-                        let save_label = if self.inline { t("復習カードにする", "Make review card") } else if is_subtitle {
+                        let save_label = if is_subtitle {
                             t("内容を確認して保存", "Confirm and save")
                         } else {
-                            t("フレーズを保存", "Save phrase")
+                            t("新しいカードにする", "Create new card")
                         };
                         let shortcut = if cfg!(target_os = "macos") {
                             "⌘Enter"

@@ -1,27 +1,38 @@
-# Application test guide
+<a id="application-test-guide"></a>
 
-Product checks are organized across four test layers, all using authored fixtures and disposable data with zero paid provider requests during ordinary runs:
+# アプリケーションのテストガイド
 
-- **Unit & Store (`surtitle-core`, `surtitle-tools`)**: Subtitle parsing and `clean_cue_text` inline markup cleanup, sentence grouping, FSRS scheduling (`preview_review_intervals`, `rate_card_with_receipt`, and `undo_review` generation/CAS undo), portable archive validation and byte limits, and bounded external-tool process execution.
-- **Offline AI & Fault Replay (`surtitle-ai`, `surtitle`)**: Approval, claim, dispatch, accounting, settlement, and transcript publication against real SQLite databases and offline HTTP transport. Covers whole-file audio preparation (`25,000,000`-byte OpenAI upload and `24`-hour bounds; Vertex `15`-minute / `30,240`-second duration and `20,000,000`-byte JSON transport bounds; `2`-second sustained low-speech intervals with `250 ms` inward guards, unequal compression, measured backtracking, forced-cut review, and exact PCM coverage), transactional v2→v3 migration, legacy plan/hash/profile compatibility, separate service caps and unknown-outcome holds, global dispatch serialization, quota exhaustion, token/duration settlement, provider switching, obsolete preparation rejection, delayed roundtrip responses, and source/audio tampering. Live Vertex or OpenAI verification requires separate approval of the exact input and spending limit; see the [Vertex verification guide](vertex-verification.md) for the live CLI.
-- **GPUI Fake-Platform UI, Motion & Keyboard (`surtitle`)**: Actual GPUI views and services driven on GPUI's fake platform (`ui/tests/`), verifying `ja`/`en` layout stability, wheel input, page/companion motion, Study and Review keyboard shortcuts, windowed/fullscreen `Esc` focus return and IME `marked_text_range` preservation, transcript drag-selection preservation, `SourceForm` audio preview and quick phrase fill, Review interval previews, undo, scope filtering, autoplay, and control semantics. These checks do not establish native D3D11/DirectComposition rendering, real Windows IME, measured audio output, multi-DPI transitions, or live transcription accuracy.
-- **Explicit Real-Media & Native DLL Suites (`#[ignore]`)**: FFmpeg/ffprobe extraction and split checks, real-media `360`-second / `900`-second FLAC encoding fixtures, Windows `libmpv` / Silero ORT / D3D11 composition tests, and hidden-HWND `study_wheel::applied` tests.
+通常の検証では作成済みのフィクスチャと使い捨てのデータを使い、有料サービスへの送信は行わない。
 
-## State and UI verification boundaries
-
-| Contract | Implementation evidence |
+| テストの層 | 確認する内容 |
 | --- | --- |
-| Subtitle markup cleanup and FSRS preview/undo | [subtitles.rs](../crates/core/src/subtitles.rs) covers ASS, ruby, formatting/karaoke tags, and HTML entity decoding while preserving plain `&`/`<`; [cards.rs](../crates/core/src/store/cards.rs) verifies `preview_review_intervals` parity with `rate_card_with_receipt` and `undo_review` generation/CAS invariants while retaining text edits |
-| Claim, dispatch, evidence, holds, retry and recovery | [dispatch.rs](../crates/ai/src/ledger/dispatch.rs), [vertex.rs](../crates/ai/src/vertex.rs), and offline worker/SQLite ledger tests |
-| Boundary replay across authorization, retry, unknown holds and provider isolation | [model_boundary_replay.rs](../crates/ai/src/vertex/fault_tests/model_boundary_replay.rs) (actual worker plus SQLite, cancellation, durable evidence with failed settlement, 429/unknown holds through reapproval, stale completion and raw recovery settlement) |
-| Manual edits and publication ownership | [transcript_publication_order_tests.rs](../crates/core/src/store/transcript_publication_order_tests.rs): 1,260 real Store histories, two jobs/three initial cues, precise/source-block intervals, disjoint/touching/overlap/containment, edits/deletes/moves, partial/duplicate results, restart and detachment |
-| Change epochs and delayed reads | [ui/session.rs](../crates/desktop/src/ui/session.rs) validates before/after change checkpoints and retries snapshots invalidated during a read; [ui/tests.rs](../crates/desktop/src/ui/tests.rs) drives actual GPUI components through delayed autosave, navigation and combined flush/drain boundaries on the fake platform |
-| Stable controls, shortcuts, and wheel input | [UI component tests](../crates/desktop/src/ui/tests) (including [keyboard.rs](../crates/desktop/src/ui/tests/keyboard.rs), [language_ux.rs](../crates/desktop/src/ui/tests/language_ux.rs), [study_fullscreen.rs](../crates/desktop/src/ui/tests/study_fullscreen.rs), [card_dialog.rs](../crates/desktop/src/ui/tests/card_dialog.rs), [layout_stability.rs](../crates/desktop/src/ui/tests/layout_stability.rs), [form_stability.rs](../crates/desktop/src/ui/tests/form_stability.rs), and [study_wheel.rs](../crates/desktop/src/ui/tests/study_wheel.rs)) address `ja`/`en` control bounds, `page_shortcut` gating, fullscreen/windowed `Esc` focus return, IME `marked_text_range` preservation, Study/Review shortcuts, transcript drag-selection preservation, `SourceForm` audio preview and quick phrase fill, Review scope filtering and autoplay, and wheel controls (with Windows libmpv cases in ignored `study_wheel::applied`) |
-| Raw input, persistence and restore | [controller/editing.rs](../crates/desktop/src/controller/editing.rs) and its tests cover late commit/refresh responses, newer raw input and restore invalidation; [editor lifecycle tests](../crates/desktop/src/ui/editors/tests.rs) and [source editor worker/tests](../crates/desktop/src/ui/source_editors/worker.rs) cover generation changes, in-flight drain, immediate close during load, newer-input flush and exact saved-draft reopening |
+| 単体・ストア（`surtitle-core`、`surtitle-tools`） | 字幕解析と `clean_cue_text` による装飾除去、文のグループ化、用例と FSRS の復習予定・間隔プレビュー・評価取り消し、バックアップ検証とサイズ制限、外部プロセスの入出力・時間制限。 |
+| オフライン AI と障害の再現（`surtitle-ai`、`surtitle`） | 実際の SQLite とオフライン HTTP を使い、承認、実行権の取得、送信、使用量の記録、精算、字幕の公開を検証する。 |
+| GPUI テストプラットフォーム（`surtitle`） | `ui/tests/` が実際のビューとサービスを操作し、日本語・英語のレイアウト、ホイール、アニメーション、学習・復習のショートカット、IME の未確定範囲、音声プレビュー、復習の取り消し・絞り込み・自動再生を検証する。 |
+| 実メディア・ネイティブ DLL（`#[ignore]`） | FFmpeg・ffprobe の抽出と分割、360 秒・900 秒の実メディアによる FLAC エンコード、Windows の libmpv、Silero ORT、D3D11 合成、非表示 HWND の `study_wheel::applied` を、前提がそろった環境で明示的に実行する。 |
 
-## Routine checks
+AI のテスト範囲には、OpenAI のファイル上限 25,000,000 バイト・24 時間、Vertex の 15 分・30,240 秒の時間制限と 20,000,000 バイトの JSON 転送上限が含まれる。音声全体の準備では、発話確率の低い状態が 2 秒続く区間、端から各 250 ms 内側の余白、圧縮率の差、実測に基づく分割位置の引き直し、強制分割時の要確認、PCM の全範囲の網羅を確認する。旧評価用 AI データベースを変更せずに拒否すること、旧プラン・ハッシュ・プロファイルとの互換、サービス別上限、結果不明時の保留、全体の送信直列化、クォータ枯渇、トークン・時間の精算、サービス切替、古い準備結果の拒否、遅延応答、出典・音声の改変も検証する。実サービスを使う場合は対象入力と費用上限について別途承認を得る。[Vertex 検証 CLI](vertex-verification.md)
 
-Install Rust from [rust-toolchain.toml](../rust-toolchain.toml), `cargo-nextest`, and `cargo-deny`, then run from the repository root (`.cargo/config.toml` directs Cargo output to `work/target`). Because [Cargo.toml](../Cargo.toml) limits `default-members` to `crates/core`, `crates/tools`, and `crates/ai`, pass `--workspace` or `-p` to include `surtitle` (`crates/desktop`) and `surtitle-ai-validation`, and test excluded patch crates explicitly:
+<a id="state-and-ui-verification-boundaries"></a>
+
+## 状態と UI の検証範囲
+
+| 対象 | テストと確認項目 |
+| --- | --- |
+| 字幕の装飾と復習予定 | [字幕テスト](../crates/core/src/subtitles.rs)は ASS、ルビ、装飾・カラオケタグ、HTML 実体参照と、通常の `&`・`<` の維持を検証する。[復習ストアのテスト](../crates/core/src/store/cards.rs)は間隔プレビューと実評価の一致、世代と現在値の照合による取り消し、並行した本文編集の保持を確認する。 |
+| 学習データの転送 | [転送テスト](../crates/core/src/transfer.rs)は JSON・ZIP での出典と復習予定の保持、用例ごとの音声、サイズ制限、失敗時のファイル・ストア保護を確認する。[復元テスト](../crates/desktop/src/application/transfer/restore_tests.rs)は確認済みスナップショットへの結び付け、独立した音声フォルダーへの展開、復元後の警告を扱う。 |
+| AI の実行権・送信・証跡・保留・再試行・復旧 | [送信台帳](../crates/ai/src/ledger/dispatch.rs)、[Vertex ワーカー](../crates/ai/src/vertex.rs)、オフラインのワーカーと SQLite 台帳のテスト。 |
+| 承認・再試行・結果不明・サービス分離の境界 | [境界の再現テスト](../crates/ai/src/vertex/fault_tests/model_boundary_replay.rs)は実ワーカーと SQLite を使い、キャンセル、精算失敗後に残る証跡、再承認をまたぐ 429・結果不明の保留、古い完了通知、保管した応答による精算を検証する。 |
+| 手編集と公開権限 | [字幕公開の順序テスト](../crates/core/src/store/transcript_publication_order_tests.rs)は二つの依頼と三つの初期字幕から始まる 1,260 通りのストア履歴を実行する。正確な字幕と音声範囲、非接触・隣接・重なり・包含、編集・削除・移動、部分・重複応答、再起動と出典の切り離しを扱う。 |
+| 変更世代と遅延読み込み | [UI セッション](../crates/desktop/src/ui/session.rs)は変更前後のチェックポイントを検査し、読み込み中に無効化されたスナップショットを再取得する。[GPUI テスト](../crates/desktop/src/ui/tests.rs)は自動保存の遅延、画面遷移、処理の完了待ちと書き込み確定を組み合わせて実際のコンポーネントを操作する。 |
+| 操作領域・キーボード・ホイール | [キーボード](../crates/desktop/src/ui/tests/keyboard.rs)、[言語別 UI](../crates/desktop/src/ui/tests/language_ux.rs)、[全画面](../crates/desktop/src/ui/tests/study_fullscreen.rs)、[カードダイアログ](../crates/desktop/src/ui/tests/card_dialog.rs)、[レイアウト](../crates/desktop/src/ui/tests/layout_stability.rs)、[フォーム](../crates/desktop/src/ui/tests/form_stability.rs)、[ホイール](../crates/desktop/src/ui/tests/study_wheel.rs)の各テストで、日本語・英語の操作領域、`page_shortcut` の適用範囲、通常・全画面での Esc 後のフォーカス、IME の `marked_text_range`、字幕のドラッグ選択、`SourceForm` の音声プレビューと語句入力、復習の絞り込み・自動再生を扱う。 |
+| 入力の保持と復元 | [編集コントローラー](../crates/desktop/src/controller/editing.rs)は遅れた保存・再取得結果、新しい生入力、復元による無効化を検証する。[エディターのライフサイクル](../crates/desktop/src/ui/editors/tests.rs)と[出典エディター](../crates/desktop/src/ui/source_editors/worker.rs)は世代変更、実行中の書き込み完了待ち、読み込み直後の終了、新しい入力の保存、同じ下書きの再表示を扱う。 |
+
+<a id="routine-checks"></a>
+
+## 通常のチェック
+
+[rust-toolchain.toml](../rust-toolchain.toml) の Rust、`cargo-nextest`、`cargo-deny` を用意し、リポジトリのルートで以下を実行する。`.cargo/config.toml` は出力先を `work/target` に指定している。[Cargo.toml](../Cargo.toml) の既定メンバーは `crates/core`、`crates/tools`、`crates/ai`。デスクトップの `surtitle` と `surtitle-ai-validation` を含めるには `--workspace` または `-p` を使う。ワークスペース対象外のパッチクレートは個別にテストする。
 
 ```sh
 cargo build --locked --package surtitle
@@ -34,13 +45,15 @@ cargo test -p surtitle-ai --no-default-features --locked --doc
 cargo deny check licenses bans sources
 ```
 
-Verify the production dependency graph (`surtitle --no-default-features`) excludes browser runtimes and development-only features (`development-validation`, `e2e-fixtures`, `e2e-test`, `test-support`) using `cargo tree --locked --package surtitle --no-default-features --edges normal,build --prefix none --format "{p}|{f}"` (automated in CI and [package.ps1](../native/windows/package.ps1)).
+製品の依存関係は `cargo tree --locked --package surtitle --no-default-features --edges normal,build --prefix none --format "{p}|{f}"` で確認する。ブラウザーランタイムおよび開発専用機能（`development-validation`、`e2e-fixtures`、`e2e-test`、`test-support`）の除外は CI と[パッケージ処理](../native/windows/package.ps1)でも検査する。
 
-Before publishing platform-dependent Rust changes, run the build, workspace tests and strict Clippy on both Windows and Linux; the [Dev Container](../.devcontainer/README.md) provides the Linux environment. On Windows, also run `cargo test -p gpui-pre-windows --lib --locked` (the Windows backend is excluded from workspace membership).
+プラットフォーム依存の Rust を変更した場合は、公開前に Windows と Linux の両方でビルド、ワークスペースのテスト、警告をエラーとする Clippy を実行する。Linux には [Dev Container](../.devcontainer/README.md) を使用できる。Windows ではワークスペース外のバックエンドを `cargo test -p gpui-pre-windows --lib --locked` で追加検証する。
 
-### Subtitle parser fuzzing
+<a id="subtitle-parser-fuzzing"></a>
 
-On Linux x86-64, use the `cargo-fuzz` version from the [fuzz workflow](../.github/workflows/fuzz.yml). In the Dev Container, set `RUSTUP_HOME="$PWD/work/rustup-fuzz"` from the repository root and add `$CARGO_HOME/bin` to `PATH` before installing it. Run from the repository root:
+### 字幕パーサーのファジング
+
+Linux x86-64 環境に[ファジングのワークフロー](../.github/workflows/fuzz.yml)指定の `cargo-fuzz` を入れる。Dev Container ではインストール前にリポジトリルートで `RUSTUP_HOME="$PWD/work/rustup-fuzz"` を設定し、`$CARGO_HOME/bin` を `PATH` に追加する。ルートから以下を実行する。
 
 ```sh
 cd fuzz
@@ -48,47 +61,55 @@ mkdir -p ../work/test-results/fuzz/corpus
 cargo fuzz-subtitles
 ```
 
-The fuzz directory selects its pinned Rust nightly. The target uses the workspace lockfile and starts with Japanese SRT and WebVTT seeds. Each run spends 60 seconds checking parsing, positive cue durations, and start-time order. Local runs keep generated inputs and failure artifacts under `work/test-results/fuzz/`.
+`fuzz` ディレクトリで固定の Rust nightly を選ぶ。ワークスペースのロックファイルを使い、日本語の SRT と WebVTT を初期入力とする。1 回 60 秒間、解析、字幕区間が正の長さであること、開始時刻の順序を検証する。生成入力と失敗時の資料は `work/test-results/fuzz/` に置く。
 
-## Isolated native development checks
+<a id="isolated-native-development-checks"></a>
 
-Fixture-enabled development builds (`cargo build -p surtitle --features e2e-test --locked`) require an explicit absolute `SURTITLE_E2E_DATA_DIR` and refuse startup without it. Never point a fixture build or `cargo run -p surtitle-core --example seed_fixture` at normal `%LOCALAPPDATA%\app.surtitle.desktop` learning data.
+## 隔離したネイティブ開発環境での検証
 
-### Windows desktop operation tests
+フィクスチャを含む開発ビルド（`cargo build -p surtitle --features e2e-test --locked`）の起動には `SURTITLE_E2E_DATA_DIR` に明示的な絶対パスが必要である。フィクスチャビルドや `cargo run -p surtitle-core --example seed_fixture` の保存先として、通常の `%LOCALAPPDATA%\app.surtitle.desktop` を使わない。
 
-On an interactive Windows desktop, stage the runtime and model with `pwsh native/windows/native-prepare.ps1 -WithDevModel`. Set `SURTITLE_TEST_FFMPEG` to the absolute path of an FFmpeg executable with ffprobe alongside it, then run:
+<a id="windows-desktop-operation-tests"></a>
+
+### Windows デスクトップの操作テスト
+
+操作できる Windows デスクトップで `pwsh native/windows/native-prepare.ps1 -WithDevModel` を実行し、ランタイムとモデルを用意する。`SURTITLE_TEST_FFMPEG` に FFmpeg 実行ファイルの絶対パスを設定し、同じ場所に ffprobe を置く。
 
 ```powershell
 pwsh -NoProfile -STA -File native/windows/ui-e2e.ps1
 ```
 
-This is the Windows CI desktop test. It opens the Windows file dialog, registers a generated video, checks the playhead stays at zero through audio preparation, approves a simulated provider request and uses the returned subtitles. It also exercises learning, settings, media management, data transfer and recovery after an interrupted send. Use `-Scenario core` for the first registration and transcription flow, `-Scenario multi` for multi-file selection or `-Scenario faults` for interruption and restart. For a local machine with a Japanese input method, `-JapaneseIme` exercises live preedit and Escape in the card editor. Use `-ResourceDir` to exercise an independently prepared candidate runtime. Each run writes disposable profiles under `work/ui-e2e` and diagnostic evidence under `work/test-results/ui-e2e`.
+Windows CI ではこのテストでファイル選択ダイアログを開き、生成した動画を登録し、音声準備中も再生位置がゼロに留まることを確かめる。模擬サービスへの送信を承認して返された字幕を利用し、学習、設定、作品管理、データ転送、送信中断後の復旧も操作する。`-Scenario core` は初回登録と文字起こし、`-Scenario multi` は複数ファイル選択、`-Scenario faults` は中断と再起動を対象とする。日本語 IME を使用できる端末では `-JapaneseIme` を付け、カードエディターの未確定入力と Escape を確認できる。別に準備した候補ランタイムは `-ResourceDir` で指定する。使い捨てプロファイルは `work/ui-e2e`、診断資料は `work/test-results/ui-e2e` に残る。
 
-Use `-Scenario 10-learning` to run registration, transcription, card creation and review. Inspect `candidate-before-save.png` for the fixture's client area immediately before saving. The driver first tries Windows Graphics Capture on the fixture window, then tries PrintWindow if needed. Each attempt has a 10-second limit. A passing scenario requires a nonuniform image.
+`-Scenario 10-learning` は登録、文字起こし、カード作成、復習を実行する。候補を保存する直前のクライアント領域は `candidate-before-save.png` で確認できる。ドライバーは Windows Graphics Capture を先に試し、必要に応じて PrintWindow を使う。各試行の上限は 10 秒で、成功には単色でない画像が必要である。`candidate-before-save.json` には取得方法、ウィンドウの応答状態、保存ボタンの検出・呼び出し段階と直前のヒット対象を記録する。UI Automation でボタンを検出できた場合は、画面座標から `clientOrigin` を引くと PNG 上の位置が分かる。保存に失敗したときは `candidate-save-state.json` に残りの候補・保存カード・音声を持つカードの件数を記録する。例外は `failure.json`、実行シナリオは `scenarios.json` で確認する。
 
-`candidate-before-save.json` records the capture method, window responsiveness, save-button lookup and invocation stage. When UI Automation finds the button, subtract `clientOrigin` from its screen coordinates to locate it in the PNG. The JSON also records the hit target before invocation. If saving fails, `candidate-save-state.json` records counts of remaining candidates, saved cards and cards with audio clips. See `failure.json` for the original exception and `scenarios.json` for the scenarios that ran.
+手動で試すには、新規の絶対パスを `SURTITLE_E2E_DATA_DIR` に指定し、`SURTITLE_E2E_AI_SCENARIO=success` で同じビルドを起動する。Vertex AI と OpenAI のテストモデルを構成する。ほかに `missing-usage`、`rate-limited-once`、`unknown-outcome`、`hold-response`、複数の依頼を必要とする `partial-failure` を選べる。音声は通常のアプリの経路でローカル準備・承認し、サービスの応答とモデル一覧はフィクスチャで供給する。
 
-For hands-on testing, use that build with a fresh absolute `SURTITLE_E2E_DATA_DIR` and `SURTITLE_E2E_AI_SCENARIO=success`. The app sets up test models for Vertex AI and OpenAI. Other scenarios are `missing-usage`, `rate-limited-once`, `unknown-outcome`, `hold-response` and `partial-failure` (requires multiple requests). Local audio preparation and approval use the normal application flow. Provider responses and the model catalogue come from the fixture transport.
+実際のローカル FFmpeg・ffprobe で候補から復習までを通すには、`SURTITLE_TEST_FFMPEG` を設定し、`cargo test -p surtitle --locked --features e2e-test notebook_flow -- --ignored` を実行する。テストプラットフォーム上の実 GPUI コンポーネントにマウス・キーボード入力を送り、一時プロファイルにカード音声を作成する。
 
-To run the complete candidate and review flow with a real local FFmpeg/ffprobe pair, set `SURTITLE_TEST_FFMPEG` to the FFmpeg executable and run `cargo test -p surtitle --locked --features e2e-test notebook_flow -- --ignored`. It exercises mouse and keyboard input in actual GPUI components on the test platform and creates the three card clips in a disposable profile.
+テストプラットフォームでは表示中のタブ・カードだけをマウントすること、下書きの保持、IME 未確定範囲、操作領域の安定、パネル幅の変化と動きを減らす設定を確認する。NativeView のテストは仮想の端数 DPI で描画順、クリップ、キャッシュ再描画を検査する。Windows レンダラーでは ClearView と代替の上書き経路で透過や重なりを確認し、ネイティブ HWND では子ウィンドウ移動・リサイズ後の不透明な背景を確認する。Windows UI Automation は実際のアクセシビリティツリーからサイドパネルの操作部や復習の答えの表示状態を検査する。ダイアログは終了条件、次のダイアログへの引き渡し、最初の提出フレームを対象とする。テストプラットフォームの結果から物理的な D3D11 合成、実 IME、音声出力、複数モニター間の DPI 変化、実サービスの文字起こし精度は判定できない。
 
-Fake-platform tests exercise current-only tab and card mounting, preserved drafts, IME marked ranges, stable control geometry, animated panel widths and reduced-motion settling. The native-view tests check ordered paint, clipping and cached replay at fractional fake DPI. The Windows renderer checks transparency and overlaid pixels with both ClearView and its overwrite fallback. A native HWND regression checks the opaque backing after a child moves or resizes. The Windows UI Automation scenarios query the live accessibility tree for active companion controls and concealed or revealed review answers. Dialog regressions cover guarded close, deferred handoff and the first submitted frame.
+Windows バックエンドの `composition_video_tests` は専用の非アクティブウィンドウと Desktop Duplication を使い、該当クライアント領域だけを CPU に取得する。まず映像と UI の提出を意図的に分けてマーカーのずれを検出できることを確認し、続いて製品の一括提出で動きの反転、マーカーの一致、アスペクト比、クリップ、黒い背景を確認する。別の GPU テストで、切り離し、表示権限の無効化、描画対象の破棄まで所有権を検証する。デスクトップの `composition_tests` には `SURTITLE_RESOURCE_DIR` に用意した DLL とローカルの D3D11 対応環境が必要である。
 
-The Windows backend's `composition_video_tests` uses an isolated inactive window and Desktop Duplication, copying only its owned client crop to CPU memory. A deliberately split submission must first produce a detectable video/UI marker mismatch; shared production submissions then exercise reversals and check marker alignment, aspect, clipping and black backing in acquired compositor frames. A separate GPU test covers published ownership through detach, lease invalidation and target retirement. The ignored desktop `composition_tests` require `SURTITLE_RESOURCE_DIR` with a prepared DLL and local D3D11 support.
+実機のピクセル測定を再現するには、対話可能なデスクトップで `cargo build -p surtitle --example native_host --features e2e-test --locked` を実行する。`SURTITLE_NATIVE_HOST` をビルドしたサンプルの絶対パスに、`SURTITLE_RESOURCE_DIR` と `SURTITLE_TEST_FFMPEG` を準備済みのリソースと FFmpeg に設定する。実機の受け入れ検証では `SURTITLE_E2E_REAL_RENDERER=1` を指定する。モニターを二台接続した環境では `SURTITLE_TEST_MOVE_MONITOR=1` でホストを移動し、各画面の DPI とデコードした緑色のサンプルを記録できる。
 
-To repeat the end-to-end pixel measurement on an interactive Windows desktop, build `cargo build -p surtitle --example native_host --features e2e-test --locked`. Set `SURTITLE_NATIVE_HOST` to the absolute example path and set `SURTITLE_RESOURCE_DIR` and `SURTITLE_TEST_FFMPEG` to the prepared resources and local FFmpeg executable. For hardware acceptance set `SURTITLE_E2E_REAL_RENDERER=1`. Set `SURTITLE_TEST_MOVE_MONITOR=1` with two attached outputs to move the live host and record each output’s DPI and decoded green sample. Run `cargo nextest run -p gpui-pre-windows --lib --locked --profile required --run-ignored only --ignore-default-filter --no-tests fail -E 'test(native_host_player_keeps_video_and_ui_markers_together)'`. The host opens only a generated centerline clip. The observer requires a detectable 30-physical-pixel positive control followed by at least 24 real captures at six or more positions, each aligned within one physical pixel. A missing capture or an empty test selection leaves the check unverified.
+```sh
+cargo nextest run -p gpui-pre-windows --lib --locked --profile required --run-ignored only --ignore-default-filter --no-tests fail -E 'test(native_host_player_keeps_video_and_ui_markers_together)'
+```
 
-## Explicit Rust integration suites
+ホストで開くのは中央線を描いた生成クリップだけである。まず物理 30 ピクセルの意図的なずれが検出されることを確認し、続いて六か所以上で 24 枚以上の実キャプチャを取得し、各マーカーが物理 1 ピクセル以内で一致することを検証する。キャプチャが取れなかった場合やテスト選択が空の場合は未検証とする。
 
-Real-media and native DLL tests are marked `#[ignore]` and run explicitly when external prerequisites are present:
+<a id="explicit-rust-integration-suites"></a>
 
-- **FFmpeg integration tests**: Set `SURTITLE_TEST_FFMPEG` to an absolute `ffmpeg` executable paired with `ffprobe` in the same directory:
-  - `surtitle` (`--features e2e-test`): `application::media_tools::card_audio::tests::installed_ffmpeg_preserves_native_rate_wav_tail_without_padding` and `installed_ffmpeg_preserves_source_clock_and_cleans_failed_outputs`
-  - `surtitle-tools`: `command::tests::multitrack_extraction_preserves_selected_stream`
-  - `surtitle-ai` (`--no-default-features`): `prepare::encoding::file_tests::openai_file_real_encoding_splits_only_oversized_files_and_preserves_pcm`
-- **Windows native DLL & D3D11 tests** (require `pwsh -File native/windows/native-prepare.ps1 -WithDevModel` and `SURTITLE_RESOURCE_DIR` pointing to `work/resources`):
-  - `surtitle` (`--features e2e-test`): `player::subtitle_tests::real_mpv_load_restores_position_and_maps_audio_stream`, `player::native::composition_tests::*`, `application::transfer::restore_tests::real_mpv_restore_reconciles_resume_audio_subtitles_and_stale_ticks`, and `ui::tests::study_wheel::applied::*`
-  - `surtitle-ai` (`--no-default-features`, plus `SURTITLE_TEST_FFMPEG`): `prepare::tests::real_silero_and_ffmpeg_preserve_selection_time` and `prepare::tests::real_preparation_failures_remove_receipts_and_temporary_files`
-  - Optional speech test (`prepare::spoken_pause_test::real_spoken_audio_and_interior_pause_require_only_local_warning_review`): also requires `SURTITLE_SPOKEN_FIXTURES` containing LibriSpeech test-clean `1089-134686-0001.wav` and `1089-134686-0003.wav`.
+## 明示的に実行する Rust 統合テスト
 
-Run individual suites with `cargo nextest run ... --profile required --run-ignored only --ignore-default-filter --no-tests fail -E '...'` (matching [.github/workflows/ci.yml](../.github/workflows/ci.yml)). Nextest JUnit outputs live under `work/test-results/nextest/`, and generated test/packaging outputs stay under ignored `work/`. See [fixed AI responses](../crates/ai/tests/fixtures/README.md) for offline fixture maintenance.
+実メディア・ネイティブ DLL を使うテストは `#[ignore]` を付け、前提を満たす環境で個別に実行する。
+
+| 前提 | クレート・対象 |
+| --- | --- |
+| `SURTITLE_TEST_FFMPEG` に FFmpeg の絶対パス、同じディレクトリに ffprobe | `surtitle --features e2e-test` の `application::media_tools::card_audio::tests::installed_ffmpeg_preserves_native_rate_wav_tail_without_padding` と `installed_ffmpeg_preserves_source_clock_and_cleans_failed_outputs`。`surtitle-tools` の `command::tests::multitrack_extraction_preserves_selected_stream`。`surtitle-ai --no-default-features` の `prepare::encoding::file_tests::openai_file_real_encoding_splits_only_oversized_files_and_preserves_pcm`。 |
+| Windows、`pwsh -File native/windows/native-prepare.ps1 -WithDevModel` 実行済み、`SURTITLE_RESOURCE_DIR` に `work/resources` | `surtitle --features e2e-test` の `player::subtitle_tests::real_mpv_load_restores_position_and_maps_audio_stream`、`player::native::composition_tests::*`、`application::transfer::restore_tests::real_mpv_restore_reconciles_resume_audio_subtitles_and_stale_ticks`、`ui::tests::study_wheel::applied::*`。 |
+| 上記の Windows 前提に加え `SURTITLE_TEST_FFMPEG` | `surtitle-ai --no-default-features` の `prepare::tests::real_silero_and_ffmpeg_preserve_selection_time` と `prepare::tests::real_preparation_failures_remove_receipts_and_temporary_files`。 |
+| 追加の音声フィクスチャ | `prepare::spoken_pause_test::real_spoken_audio_and_interior_pause_require_only_local_warning_review` は `SURTITLE_SPOKEN_FIXTURES` に LibriSpeech test-clean の `1089-134686-0001.wav` と `1089-134686-0003.wav` を要求する。 |
+
+個別実行は [CI ワークフロー](../.github/workflows/ci.yml)に合わせて `cargo nextest run ... --profile required --run-ignored only --ignore-default-filter --no-tests fail -E '...'` を使う。Nextest の JUnit 出力先は `work/test-results/nextest/`。生成したテスト結果とパッケージは Git の対象外である `work/` 以下に置く。オフラインフィクスチャの保守は[固定 AI 応答](../crates/ai/tests/fixtures/README.md)を参照。

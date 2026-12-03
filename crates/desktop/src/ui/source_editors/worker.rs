@@ -15,7 +15,7 @@ use tokio::sync::{mpsc, oneshot};
 
 pub(crate) enum DraftAction {
     Subtitle(SubtitleSegment),
-    Phrase(SaveCard),
+    Phrase(SaveCard, surtitle_core::CardDestination),
     Rebind(Vec<SubtitleSegment>),
 }
 pub(crate) enum DraftOutcome {
@@ -199,11 +199,12 @@ impl Writer {
                 self.options.source_cues = vec![committed];
                 DraftOutcome::Saved(warning)
             }
-            DraftAction::Phrase(request) => {
+            DraftAction::Phrase(request, destination) => {
                 commands::editor_drafts::save_phrase_editor_draft(
                     &self.state,
                     reference,
                     request,
+                    destination,
                     Some(surtitle_core::id()),
                 )
                 .await?;

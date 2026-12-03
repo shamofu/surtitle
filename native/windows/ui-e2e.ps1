@@ -186,7 +186,11 @@ with sqlite3.connect(uri, uri=True, timeout=1) as db:
     candidates = db.execute(
         "SELECT count(*) FROM editor_drafts WHERE kind='phrase' AND source_key LIKE 'capture:%'"
     ).fetchone()[0]
-    cards = db.execute("SELECT json_extract(data, '$.audioPath') FROM cards").fetchall()
+    card_count = db.execute("SELECT count(*) FROM cards").fetchone()[0]
+    audio = db.execute(
+        "SELECT cards.id, json_extract(example.value, '$.audioPath') "
+        "FROM cards, json_each(cards.data, '$.examples') AS example"
+    ).fetchall()
 
 # Enumerate only files in the fixture's clip directory. A stored path is comparison data.
 directory = profile / "card-audio"
@@ -195,8 +199,9 @@ if os.path.lexists(directory) and not (directory.lstat().st_file_attributes & st
     with os.scandir(directory) as entries:
         clips = {pathlib.Path(entry.path) for entry in entries
                  if entry.name.lower().endswith(".wav") and entry.is_file(follow_symlinks=False)}
-print(json.dumps({"candidateCount": candidates, "cardCount": len(cards),
-                  "cardsWithClip": sum(bool(path) and pathlib.Path(path) in clips for (path,) in cards)}))
+cards_with_clip = {card_id for card_id, path in audio if path and pathlib.Path(path) in clips}
+print(json.dumps({"candidateCount": candidates, "cardCount": card_count,
+                  "cardsWithClip": len(cards_with_clip)}))
 '@
     $result = & python -c $probe $script:ProfileDir
     if ($LASTEXITCODE -ne 0) { throw 'Could not read the candidate store.' }

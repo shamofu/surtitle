@@ -116,9 +116,9 @@ fn seed_card(directory: &tempfile::TempDir) {
     let store =
         surtitle_core::Store::open(directory.path().join("data-v1/learning.sqlite")).unwrap();
     let card: surtitle_core::StudyCard = serde_json::from_value(serde_json::json!({
-        "id":"card", "mediaId":"media", "segmentId":"segment", "term":"original", "meaning":"meaning", "example":"example",
+        "id":"card", "examples":[{"id":"scene", "captureKey":"test:scene", "mediaId":"media", "segmentId":"segment", "sourceCues":[], "startMs":0, "endMs":1000, "savedAt":"2026-11-06T00:00:00Z", "audioPath":"preserved.wav"}], "term":"original", "meaning":"meaning", "example":"example",
         "language":"en", "dueAt":"2026-11-06T00:00:00Z", "createdAt":"2026-11-06T00:00:00Z", "reviewCount":7,
-        "audioPath":"preserved.wav", "suspended":true, "translation":"translation"
+        "suspended":true, "translation":"translation"
     })).unwrap();
     store.put_card(&card).unwrap();
 }
@@ -164,7 +164,10 @@ fn card_commit_rejects_empty_term_then_trims_only_term_without_changing_scheduli
     assert_eq!(saved.card.translation, None);
     assert_eq!(saved.card.review_count, 7);
     assert!(saved.card.suspended);
-    assert_eq!(saved.card.audio_path.as_deref(), Some("preserved.wav"));
+    assert_eq!(
+        saved.card.examples[0].audio_path.as_deref(),
+        Some("preserved.wav")
+    );
 }
 
 #[test]

@@ -307,8 +307,8 @@ impl SettingsView {
         column()
             .gap_4()
             .child(muted(self.t(
-                "CSV・TSVはフレーズ一覧、JSONは学習履歴を含むデータ、ZIPは保存した復習音声も含みます。元の動画と認証情報は含みません。",
-                "CSV and TSV export phrases. JSON preserves learning history. ZIP includes saved review audio. Original media and credentials are excluded.",
+                "CSV・TSVでカードと用例の一覧を書き出せます。JSONは復習履歴を含む学習データを保存し、ZIPには各用例のカード音声も含まれます。元の動画と認証情報は含みません。",
+                "CSV and TSV export cards and their examples. JSON preserves learning data and review history. ZIP also includes each example’s saved audio. Original media and credentials are excluded.",
                 cx,
             )))
             .child(

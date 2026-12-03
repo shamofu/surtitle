@@ -9,7 +9,7 @@ pub fn capture_candidate(
     state: &AppState,
     cues: &[SubtitleSegment],
     term: Option<&str>,
-) -> IpcResult<(EditorDraftView, bool)> {
+) -> IpcResult<surtitle_core::CaptureResult> {
     lock(&state.db)
         .and_then(|db| db.capture_candidate(cues, term))
         .map_err(err)
@@ -20,7 +20,7 @@ pub fn prepare_candidate_editor_draft(
     candidate: &super::ai::VocabularyCandidate,
     source_cues: Vec<SubtitleSegment>,
     expected_media_signature: String,
-) -> IpcResult<(EditorDraftView, bool)> {
+) -> IpcResult<surtitle_core::CaptureResult> {
     (|| {
         // Keep source verification and creation under the same lock. A relink,
         // audio change or subtitle edit must not replace the reviewed source
@@ -150,9 +150,17 @@ pub async fn save_phrase_editor_draft(
     state: AppState,
     reference: EditorDraftVersion,
     request: SaveCard,
+    destination: surtitle_core::CardDestination,
     operation_id: Option<String>,
 ) -> IpcResult<()> {
-    super::cards::save_card_with_editor_draft(state, request, Some(reference), operation_id).await
+    super::cards::save_card_with_editor_draft(
+        state,
+        request,
+        Some(reference),
+        destination,
+        operation_id,
+    )
+    .await
 }
 
 #[cfg(test)]

@@ -50,9 +50,14 @@ fn apply_card_fields(card: &mut StudyCard, request: &EditCard) -> Result<()> {
 
 impl Store {
     pub fn edit_card(&self, request: &EditCard) -> Result<StudyCard> {
+        let transaction = rusqlite::Transaction::new_unchecked(
+            &self.conn,
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
         let mut card = self.card(&request.id)?;
         apply_card_fields(&mut card, request)?;
         self.put_card(&card)?;
+        transaction.commit()?;
         Ok(card)
     }
     pub fn card_edit_state(&self, id: &str) -> Result<CardEditState> {
@@ -96,9 +101,14 @@ impl Store {
         Ok(CardEditState { card, revision })
     }
     pub fn suspend_card(&self, id: &str, suspended: bool) -> Result<()> {
-        let mut card = self.card(id)?;
-        card.suspended = suspended;
-        self.put_card(&card)
+        ensure!(
+            self.conn.execute(
+                "UPDATE cards SET data=json_set(data,'$.suspended',json(?)) WHERE id=?",
+                params![if suspended { "true" } else { "false" }, id]
+            )? == 1,
+            "Card no longer exists"
+        );
+        Ok(())
     }
     pub fn delete_card(&self, id: &str) -> Result<StudyCard> {
         let card = self.card(id)?;
@@ -270,9 +280,9 @@ mod tests {
                 explanation: Some("Note".into()),
             })
             .unwrap();
-        assert_eq!(edited.audio_path, card.audio_path);
-        assert_eq!(edited.audio_stream_index, Some(4));
-        assert_eq!(edited.source_title, media.title);
+        assert_eq!(edited.examples[0].audio_path, card.examples[0].audio_path);
+        assert_eq!(edited.examples[0].audio_stream_index, Some(4));
+        assert_eq!(edited.examples[0].source_title, media.title);
         assert_eq!(edited.due_at, rated.due_at);
         assert_eq!(edited.review_count, 1);
         db.suspend_card(&card.id, true).unwrap();
@@ -324,7 +334,10 @@ mod tests {
         let saved = db.edit_card_checked(&request, &before.revision).unwrap();
         assert_eq!(saved.card.due_at, rated.due_at);
         assert_eq!(saved.card.review_count, rated.review_count);
-        assert_eq!(saved.card.audio_path, card.audio_path);
+        assert_eq!(
+            saved.card.examples[0].audio_path,
+            card.examples[0].audio_path
+        );
         assert_eq!(db.list_reviews().unwrap().len(), 1);
         assert!(db.edit_card_checked(&request, &before.revision).is_err());
         let archive = db.archive().unwrap();
@@ -372,10 +385,13 @@ mod tests {
         let saved = db
             .save_card_with_audio_range(&request, Some("whole-source.wav".into()), Some(range))
             .unwrap();
-        assert_eq!((saved.start_ms, saved.end_ms), (1000, 3000));
-        assert_eq!(saved.source_cues.len(), 2);
-        assert_eq!(saved.audio_stream_index, Some(4));
-        assert_eq!(saved.audio_clip_range, Some(range));
+        assert_eq!(
+            (saved.examples[0].start_ms, saved.examples[0].end_ms),
+            (1000, 3000)
+        );
+        assert_eq!(saved.examples[0].source_cues.len(), 2);
+        assert_eq!(saved.examples[0].audio_stream_index, Some(4));
+        assert_eq!(saved.examples[0].audio_clip_range, Some(range));
         assert!(
             db.save_card_with_audio_range(&request, None, Some(range))
                 .is_err()
@@ -429,14 +445,17 @@ mod tests {
         second.text = "Changed later".into();
         db.set_segments(&media.id, &[first, second]).unwrap();
         let retained = db.card(&saved.id).unwrap();
-        assert_eq!(retained.source_cues[1].text, "Second half");
-        assert_eq!(retained.audio_path.as_deref(), Some("whole-source.wav"));
-        assert_eq!(retained.audio_clip_range, Some(range));
+        assert_eq!(retained.examples[0].source_cues[1].text, "Second half");
+        assert_eq!(
+            retained.examples[0].audio_path.as_deref(),
+            Some("whole-source.wav")
+        );
+        assert_eq!(retained.examples[0].audio_clip_range, Some(range));
         crate::transfer::validate(&db.archive().unwrap()).unwrap();
         db.remove_media(&media.id).unwrap();
         crate::transfer::validate(&db.archive().unwrap()).unwrap();
         assert_eq!(
-            db.card(&saved.id).unwrap().source_cues[1].text,
+            db.card(&saved.id).unwrap().examples[0].source_cues[1].text,
             "Second half"
         );
     }

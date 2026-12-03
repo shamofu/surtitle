@@ -78,10 +78,34 @@ fn validate_wav(path: &Path, range: AudioClipRange) -> Result<()> {
     let expected_bytes = (range.end_ms - range.start_ms)
         .checked_mul(SAMPLES_PER_MS * 2)
         .context("Audio length overflow")?;
-    let mut file = File::open(path)?;
+    inspect_wave(File::open(path)?, Some(expected_bytes))
+}
+
+// Newly extracted clips use canonical PCM. Older saved WAVs can use other
+// sample formats and rates, and are still playable if their chunks are intact.
+pub(crate) fn saved_audio_available(path: &str) -> bool {
+    let path = Path::new(path);
+    if !path.is_absolute()
+        || !path
+            .metadata()
+            .is_ok_and(|meta| meta.is_file() && meta.len() > 0)
+    {
+        return false;
+    }
+    let Ok(file) = File::open(path) else {
+        return false;
+    };
+    !path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("wav"))
+        || inspect_wave(file, None).is_ok()
+}
+
+fn inspect_wave(mut file: File, expected_bytes: Option<u64>) -> Result<()> {
     let size = file.metadata()?.len();
     ensure!(
-        size <= expected_bytes + 65_536,
+        expected_bytes.is_none_or(|expected| size <= expected + 65_536),
         "Card audio exceeds expected size"
     );
     let mut header = [0; 12];
@@ -109,14 +133,17 @@ fn validate_wav(path: &Path, range: AudioClipRange) -> Result<()> {
                 let mut format = [0; 16];
                 file.read_exact(&mut format)?;
                 ensure!(
-                    format == [1, 0, 1, 0, 128, 62, 0, 0, 0, 125, 0, 0, 2, 0, 16, 0],
+                    expected_bytes.is_none()
+                        || format == [1, 0, 1, 0, 128, 62, 0, 0, 0, 125, 0, 0, 2, 0, 16, 0],
                     "Card audio must be mono 16000 Hz PCM16"
                 );
                 format_seen = true;
             }
             b"data" => {
                 ensure!(
-                    !data_seen && length == expected_bytes,
+                    !data_seen
+                        && length > 0
+                        && expected_bytes.is_none_or(|expected| length == expected),
                     "Card audio does not cover its complete source range"
                 );
                 data_seen = true;

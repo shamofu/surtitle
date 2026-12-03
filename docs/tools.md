@@ -1,35 +1,25 @@
-# CLI tools
+# 外部コマンドの選択と管理
 
-`surtitle-tools` owns executable discovery, validation, bounded processes and private managed storage. Native libmpv and ONNX Runtime loading are separate and never search PATH for DLLs.
+`surtitle-tools` が実行ファイルの発見・検証、プロセスの実行制限、管理版ツールの保存を担当する。再生用 libmpv と推論用 ONNX Runtime は専用のローダーから読み込み、DLL を PATH から検索しない。
 
-## Selection and use
+## 選択と実行
 
-FFmpeg/ffprobe has a managed or external selection. FFmpeg and ffprobe must come from the same package directory. Local audio extraction and embedded subtitle inspection use this pair.
+音声抽出と埋め込み字幕の検査には同じパッケージディレクトリの FFmpeg と ffprobe を選ぶ。起動時の探索と再スキャンでは固定のファイル名を探すだけで、実行・選択変更は行わない。利用者が候補を選ぶとパスを解決して動作を調べる。Windows はネイティブの `.exe` と単純な Scoop の `path = ...` 形式に対応する。引数・環境変数展開・作業ディレクトリ変更・昇格を必要とする shim やスクリプトには、実体の実行ファイルを指定する。
 
-Startup discovery and rescanning read fixed executable names without running candidates or changing selections. Selecting a candidate resolves and probes it. Windows supports native `.exe` files and simple Scoop `path = ...` shims. Shell scripts, aliases and shims needing arguments, environment expansion, cwd changes or elevation are not interpreted; select the underlying executable. Saved shim paths and junctions are resolved again for each job.
+ジョブごとに shim とジャンクションを再解決し、選択パス、解決先、ハッシュ、実測バージョン、機能を記録する。起動のたびに実行ファイルのハッシュを検証し、引数はシェルを介さず渡す。出力容量、期限、キャンセルを制御し、子プロセスは Windows Job Object または Unix プロセスグループで終了する。UI は目的別の操作だけを呼ぶ。実行ファイル自体の信頼性は選択元に依存する。
 
-Each job holds exact executable snapshots and verifies their hashes before every process starts. Processes use literal arguments without a shell, bounded output, deadlines and cancellation. Windows Job Objects and Unix process groups clean up child processes; they are not a sandbox for hostile executables. The UI calls specific tool operations rather than a generic process-execution API.
+音声は新しいファイルにモノラル 16 kHz の WAV・FLAC として抽出する。`-map 0:<index>` は FFmpeg の絶対ストリーム番号で指定する。AI 送信の前に入力ファイルの識別情報と出力の長さを確認する。
 
-Receipts retain selected/resolved paths, hashes, observed versions and capabilities, including ffprobe.
+## 管理版の更新
 
-Audio extraction refuses overwrites and produces mono 16 kHz WAV/FLAC. Its selected stream is an absolute FFmpeg index (`-map 0:<index>`), not an audio-only ordinal or mpv track ID. The source fingerprint and output duration are checked before AI upload.
+Windows x64 の管理版は gyan.dev の FFmpeg release essentials（ffprobe 同梱）を HTTPS で取得し、配布元の SHA-256 を検証する。このハッシュは同じ配布元の識別情報で、独立署名や固定版の許可リストは用いない。Linux 開発環境ではインストール済みのツールを選ぶ。
 
-## Managed updates
+バックグラウンド確認は15分ごと、インストール済み管理版の取得成功情報は24時間キャッシュする。「更新を確認」はキャッシュを迂回する。外部版と未導入の管理版は対象外。配布元・インストールの変更後に届いた古い結果は破棄する。ダウンロードと適用はそれぞれ明示操作で開始する。
 
-Background checks wake every 15 minutes and cache successful installed-tool metadata for 24 hours. **Check updates** bypasses that cache but does not install or activate anything. Checks skip external selections and missing managed tools; stale responses are discarded after provider or installation changes. Downloading and applying updates require explicit actions.
+一時領域と HTTPS リダイレクトを制限し、展開時にパストラバーサル、重複、シンボリックリンク、過大な展開サイズを拒否する。有効化前に機能を検査する。失敗・中止時は従来版を保持し、途中のダウンロードは廃棄する。管理版では `--enable-nonfree` を拒否し、外部版では診断情報として記録する。記録と配布時のライセンス確認は別に行う。
 
-| Tool | Source | Verification |
-| --- | --- | --- |
-| FFmpeg/ffprobe | gyan.dev latest release essentials Windows x64 package | Provider HTTPS package and SHA-256 |
+過去版は不変で、実行中のジョブはリースで選択版を保持する。巻き戻しは次のジョブから反映する。明示的な整理でも現行版・直前版を保持し、リース中は削除しない。外部版の管理・更新・削除は利用者が行う。外部版の内容が変わった場合、次回起動時に変更を知らせる。
 
-Same-provider HTTPS hashes are not independent signatures. There is no production exact-version allowlist.
+## 検証
 
-Downloads use bounded temporary storage and restricted HTTPS redirects. Extraction rejects traversal, duplicate entries, symlinks and excessive sizes. Capabilities are checked before activation; failure or cancellation preserves the previous active version. Partial downloads are discarded without byte-range resume.
-
-Old versions remain immutable. Running jobs retain their selected versions through storage leases; rollback affects subsequent jobs. Explicit pruning preserves active/previous versions and refuses while a lease exists. If an external package manager changes a selected executable, the next spawn reports the change rather than silently switching tools.
-
-Managed packages are Windows x64 only; Linux development/CI selects installed tools. External tools are never updated, copied into managed storage or deleted. An external FFmpeg `--enable-nonfree` flag is recorded as a diagnostic; managed packages with that flag are rejected. Receipts record provenance and license declarations but do not replace distribution license review.
-
-## Verification
-
-The [routine tests](testing.md#routine-checks) cover discovery, snapshot changes, literal arguments, archive/hash validation and update lifecycle offline. Required native tests also run real FFmpeg extraction against generated inputs when `SURTITLE_TEST_FFMPEG` is set to an absolute FFmpeg executable paired with `ffprobe` in the same directory; see [testing](testing.md) for setup and commands.
+探索、ハッシュ変更、引数、アーカイブ検査、更新・取消をオフラインでテストする。実際の音声抽出を検証するには、同じディレクトリに ffprobe がある FFmpeg の絶対パスを `SURTITLE_TEST_FFMPEG` に指定する。[検証手順](testing.md)

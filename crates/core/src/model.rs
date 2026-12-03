@@ -137,10 +137,8 @@ pub struct SentenceRange {
 #[serde(rename_all = "camelCase")]
 pub struct StudyCard {
     pub id: String,
-    pub media_id: String,
-    pub segment_id: String,
-    #[serde(default)]
-    pub source_cues: Vec<SubtitleSegment>,
+    pub examples: Vec<CardExample>,
+    pub last_reviewed_example_id: Option<String>,
     pub term: String,
     pub meaning: String,
     pub example: String,
@@ -148,26 +146,70 @@ pub struct StudyCard {
     pub due_at: String,
     pub created_at: String,
     pub review_count: u32,
-    pub audio_path: Option<String>,
-    #[serde(default)]
-    pub audio_clip_range: Option<AudioClipRange>,
-    #[serde(default)]
-    pub audio_stream_index: Option<u32>,
     pub suspended: bool,
     #[serde(default)]
     pub translation: Option<String>,
     #[serde(default)]
     pub explanation: Option<String>,
     #[serde(default)]
-    pub source_title: String,
-    #[serde(default)]
-    pub start_ms: u64,
-    #[serde(default)]
-    pub end_ms: u64,
-    #[serde(default)]
     pub memory: Option<MemoryState>,
     #[serde(default)]
     pub last_review: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CardExample {
+    pub id: String,
+    pub capture_key: String,
+    pub saved_at: String,
+    pub media_id: String,
+    pub segment_id: String,
+    pub source_cues: Vec<SubtitleSegment>,
+    pub audio_path: Option<String>,
+    pub audio_clip_range: Option<AudioClipRange>,
+    pub audio_stream_index: Option<u32>,
+    #[serde(default)]
+    pub source_title: String,
+    pub start_ms: u64,
+    pub end_ms: u64,
+}
+
+impl CardExample {
+    pub fn original_text(&self) -> Option<String> {
+        let text = self
+            .source_cues
+            .iter()
+            .map(|cue| cue.text.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        (!text.trim().is_empty()).then_some(text)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CardDestination {
+    New,
+    Existing(String),
+}
+
+#[derive(Debug, Clone)]
+pub struct CardPromotion {
+    pub card: StudyCard,
+    pub example_id: String,
+    pub added: bool,
+}
+
+#[derive(Debug, Clone)]
+pub enum CaptureResult {
+    Candidate {
+        view: crate::EditorDraftView,
+        created: bool,
+    },
+    AlreadySaved {
+        card_id: String,
+        example_id: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -211,6 +253,7 @@ pub struct ReviewReceipt {
     pub previous_review_count: u32,
     pub previous_last_review: Option<String>,
     pub previous_due_at: String,
+    pub previous_last_reviewed_example_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

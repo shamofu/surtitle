@@ -419,13 +419,17 @@ fn confirmed_selection(
 pub async fn save_draft_selection_card(
     state: AppState,
     request: SelectionCard,
+    destination: surtitle_core::CardDestination,
     operation_id: Option<String>,
 ) -> std::result::Result<(), String> {
     let state = state.clone();
     async {
-        let (selected, cue) = {
+        let (selected, cue, generation) = {
             let _guard = lock(&state.ai_session.transcript_review)?;
-            confirmed_selection(&state, &request.selection_id, request.version, true)?
+            let generation = lock(&state.db)?.learning_generation()?;
+            let (selected, cue) =
+                confirmed_selection(&state, &request.selection_id, request.version, true)?;
+            (selected, cue, generation)
         };
         crate::application::media_tools::ensure_audio_stream_with_context(
             &state,
@@ -449,34 +453,40 @@ pub async fn save_draft_selection_card(
             operation_id.as_deref(),
         )
         .await?;
-        audio.commit_with(|path| {
-            let _guard = lock(&state.ai_session.transcript_review)?;
-            let (current, _) =
-                confirmed_selection(&state, &request.selection_id, request.version, true)?;
-            let db = lock(&state.db)?;
-            let current_media = db.media(&selected.media_id)?;
-            ensure!(
-                current_media.path == media.path
-                    && current_media.audio_stream_index == media.audio_stream_index
-                    && current_media.learning_language == media.learning_language
-                    && current_media.explanation_language == media.explanation_language,
-                "The source media changed while extracting audio; review the excerpt again"
-            );
-            db.save_draft_selection_card(
-                &request.selection_id,
-                request.version,
-                &surtitle_core::DraftStudyCardFields {
-                    term: request.term,
-                    meaning: request.meaning,
-                    example: current.text,
-                    explanation: request.explanation,
-                    translation: request.translation,
-                },
-                Some(path.to_string_lossy().into_owned()),
-                Some(clip),
-            )?;
-            Ok(())
-        })
+        audio
+            .commit_with(|path| {
+                let _guard = lock(&state.ai_session.transcript_review)?;
+                let (current, _) =
+                    confirmed_selection(&state, &request.selection_id, request.version, true)?;
+                let db = lock(&state.db)?;
+                ensure!(
+                    db.learning_generation()? == generation,
+                    "Learning data was restored while preparing card audio"
+                );
+                let current_media = db.media(&selected.media_id)?;
+                ensure!(
+                    current_media.path == media.path
+                        && current_media.audio_stream_index == media.audio_stream_index
+                        && current_media.learning_language == media.learning_language
+                        && current_media.explanation_language == media.explanation_language,
+                    "The source media changed while extracting audio; review the excerpt again"
+                );
+                db.promote_draft_selection_card(
+                    &request.selection_id,
+                    request.version,
+                    &surtitle_core::DraftStudyCardFields {
+                        term: request.term,
+                        meaning: request.meaning,
+                        example: current.text,
+                        explanation: request.explanation,
+                        translation: request.translation,
+                    },
+                    Some(path.to_string_lossy().into_owned()),
+                    Some(clip),
+                    &destination,
+                )
+            })
+            .map(|_| ())
     }
     .await
     .map_err(err)

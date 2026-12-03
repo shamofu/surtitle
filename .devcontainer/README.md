@@ -1,12 +1,16 @@
-# Development container
+<a id="development-container"></a>
 
-The optional Ubuntu 24.04 environment supports Rust and GPUI compilation with Docker and `wslc`. It uses the `devcontainer` target in the [shared Dockerfile](../native/build/Dockerfile). Ubuntu's `rustup` package installs the toolchain selected by `rust-toolchain.toml`. The image also includes `cargo-deny`, the `cargo-nextest` version from `.config/nextest.toml` and the same source-built `ffmpeg` and `ffprobe` that Linux CI obtains from the `ffmpeg-export` target. Windows libmpv rendering, DPAPI, native input, and NSIS packaging require Windows.
+# 開発コンテナー
 
-## Open the workspace
+任意で利用できる Ubuntu 24.04 環境で、Docker と `wslc` の両方で Rust・GPUI をビルドできる。[共通 Dockerfile](../native/build/Dockerfile) の `devcontainer` ターゲットを使用する。Ubuntu の `rustup` パッケージが `rust-toolchain.toml` 指定のツールチェーンをインストールする。イメージには `cargo-deny`、`.config/nextest.toml` 指定の `cargo-nextest`、Linux CI が `ffmpeg-export` から取得するものと同じソースビルドの `ffmpeg`・`ffprobe` を含む。Windows の libmpv 描画、DPAPI、ネイティブ入力、NSIS パッケージは Windows で検証する。
 
-Install the VS Code Dev Containers extension, open this repository and run **Dev Containers: Reopen in Container**. Use **Dev Containers: Rebuild Container** after changing the image or configuration.
+<a id="open-the-workspace"></a>
 
-Choose the container engine in local tooling. The shared configuration supports Docker-compatible engines, including wslc. To use wslc in VS Code and keep host credentials out of the container, set the following in your local **User** settings (do not commit host-specific settings to shared configuration):
+## ワークスペースを開く
+
+VS Code の Dev Containers 拡張機能をインストールし、リポジトリを開いて **Dev Containers: Reopen in Container** を実行する。イメージや設定を変更した後は **Dev Containers: Rebuild Container** を使う。
+
+コンテナーエンジンは各端末で選択する。共有設定は wslc を含む Docker 互換エンジンに対応する。VS Code で wslc を使いホストの認証設定の共有を抑える場合は、ローカルの **User** 設定を次のようにする。端末固有の設定は共有構成にはコミットしない。
 
 ```json
 {
@@ -16,39 +20,40 @@ Choose the container engine in local tooling. The shared configuration supports 
 }
 ```
 
-Follow the container-operation rules for the current machine.
+コンテナーの操作は、使用中の PC に適用される手順に従う。
 
-## Isolation and security boundaries
+<a id="isolation-and-security-boundaries"></a>
 
-The image and `devcontainer.json` apply container defaults that remain compatible with both Docker and `wslc` (avoiding Docker-only flags such as `--security-opt`, `--read-only`, `--pids-limit`, or `--init` that `wslc` does not accept):
+## 隔離と権限の範囲
 
-- **Non-root default with `sudo` for `apt-get`**: Built from minimal `ubuntu:24.04` without SSH or cloud CLIs. Container processes run as non-root `vscode` by default with standard container capabilities so `sudo apt-get` works inside the container (`/etc/sudoers.d/vscode` grants passwordless `sudo`). Root login is password-locked, and setuid/setgid bits are stripped from all binaries except `/usr/bin/sudo`.
-- **Root-owned preinstalled toolchain.** The Rust command proxies in `/usr/bin`, installed toolchain in `/usr/local/rustup`, Cargo extensions in `/usr/local/cargo/bin` and FFmpeg tools in `/usr/local/bin` are read-only to normal `vscode` processes. Cargo writes its cache to `CARGO_HOME=/workspaces/surtitle/work/cargo-home`.
-- **Resource bounds**: `runArgs` sets `--ulimit=nofile=1024:8192`, `--ulimit=nproc=2048:4096`, and a bounded `--tmpfs=/tmp:rw,nosuid,nodev,exec,size=2g` (`exec` is required for test fixtures compiled in `TempDir`). Apply host-level CPU/memory caps via `.wslconfig` (for wslc) or Docker engine settings.
-- **Reduced credential exposure**: `remoteEnv` clears `SSH_AUTH_SOCK` and sets `GIT_TERMINAL_PROMPT=0` / `GCM_INTERACTIVE=never`, and `/etc/gitconfig` clears system credential helpers.
+イメージと `devcontainer.json` の既定値は Docker と wslc で共通に使える。wslc が受け付けない `--security-opt`、`--read-only`、`--pids-limit`、`--init` などの Docker 専用オプションは使わない。
 
-What this configuration does **not** block when using a bind-mounted workspace:
+- **ユーザー権限**　最小限の `ubuntu:24.04` を使い、SSH やクラウド CLI は同梱しない。既定の実行ユーザーは非 root の `vscode`。標準のコンテナー権限で `sudo apt-get` を使え、`/etc/sudoers.d/vscode` はパスワードなしの sudo を許可する。root のパスワードログインをロックし、`/usr/bin/sudo` 以外の実行ファイルの setuid・setgid を外している。sudo を使うプロセスはコンテナー内のシステムファイルやツールチェーンを変更できる。
+- **インストール済みツール**　`/usr/bin` の Rust コマンドプロキシ、`/usr/local/rustup` のツールチェーン、`/usr/local/cargo/bin` の Cargo 拡張、`/usr/local/bin` の FFmpeg は root 所有で、通常の `vscode` プロセスからは読み取り専用。Cargo キャッシュは `CARGO_HOME=/workspaces/surtitle/work/cargo-home` に書く。
+- **リソース制限**　`runArgs` では `--ulimit=nofile=1024:8192`、`--ulimit=nproc=2048:4096`、`--tmpfs=/tmp:rw,nosuid,nodev,exec,size=2g` を指定する。`exec` は `TempDir` でビルドするテストフィクスチャに必要である。ホスト全体の CPU・メモリ上限は wslc の `.wslconfig` または Docker エンジンの設定で指定する。
+- **認証情報**　`remoteEnv` は `SSH_AUTH_SOCK` を空にし、`GIT_TERMINAL_PROMPT=0`、`GCM_INTERACTIVE=never` を設定する。`/etc/gitconfig` ではシステムの認証ヘルパーを解除する。
+- **バインドマウント**　チェックアウトを `/workspaces/surtitle` で読み書き共有する。コンテナー内のコマンドはソース、未追跡ファイル、`.git/config`、`.git/hooks/` を変更できる。API キー、サービスアカウント JSON、`.env` はリポジトリに置かない。自動承認する作業は専用ブランチか `git worktree` で行い、ホスト側で Git を実行する前に `.git/hooks/` と `.git/config` を確認する。チェックアウトごとホストから分離するには **Dev Containers: Clone Repository in Container Volume** を使う。
+- **ネットワーク**　コンテナー内の拡張機能（Cline など）が設定済み LLM API に接続できるよう、標準の外向き通信を有効にしている。`apt-get` の Ubuntu パッケージ取得、必要時の Cargo クレート取得にも使用する。
 
-- **In-container root actions via `sudo`**: Because `vscode` has passwordless `sudo` for running `apt-get`, commands run inside the container (including automated agent commands) can modify container-local system files and preinstalled toolchains.
-- **Workspace and `.git` writes**: The checkout is shared read/write at `/workspaces/surtitle`, so automated commands inside the container can edit source files, untracked files (including a root `.env` if present), `.git/config`, and `.git/hooks/`. Never store API keys, service-account JSON, or `.env` files inside the repository. Use a dedicated branch or `git worktree` for auto-approved runs, and inspect `.git/hooks/` and `.git/config` before running host-side `git` commands. For full workspace separation from the host checkout, use **Dev Containers: Clone Repository in Container Volume**.
-- **Outbound network access**: Standard container networking stays enabled so in-container extensions (such as Cline) can reach their configured LLM API endpoints, `apt-get` can fetch Ubuntu packages, and `cargo` can fetch crates when needed.
+<a id="storage-and-sharing"></a>
 
-## Storage and sharing
+## ストレージと共有
 
-The checkout is shared read/write at `/workspaces/surtitle`. Source, configuration, Git and lockfile edits appear on the host. `.gitignore` does not restrict sharing; `.dockerignore` filters image build inputs.
+ソース・設定・Git・ロックファイルの変更はホストにも反映される。`.gitignore` は共有範囲を制限しない。`.dockerignore` はイメージのビルド入力を絞り込む。
 
-A named volume scoped to `${devcontainerId}` keeps build outputs and Cargo caches separate from host `work/` and retains them across restarts and rebuilds:
+`${devcontainerId}` ごとの名前付きボリューム（接尾辞 `work`）を `work` にマウントする。`work/cargo-home` の Cargo キャッシュ、`work/target` のビルド成果物、`work/resources` のリソース、テスト結果をホストの `work/` から分け、コンテナーの再起動・再ビルド後も維持する。新規ボリュームが非 root の所有権を引き継ぐよう、イメージ内の `/workspaces/surtitle/work` は空で `vscode:vscode` 所有にする。
 
-| Volume suffix | Workspace path | Contents |
-| --- | --- | --- |
-| `work` | `work` | Cargo caches (`work/cargo-home`), build targets (`work/target`), prepared resources (`work/resources`), and test results |
+コンテナーには次の環境変数が設定される。出力先を明示的に上書きすると、ボリューム外にも出力できる。
 
-`work/resources` and `work/cargo-home` use the existing `work` volume. Keep `/workspaces/surtitle/work` empty and owned by `vscode:vscode` in the image so newly created volumes inherit non-root ownership without needing `sudo`.
+| 変数 | 値 |
+| --- | --- |
+| `CARGO_HOME` | `/workspaces/surtitle/work/cargo-home` |
+| `CARGO_TARGET_DIR` | `/workspaces/surtitle/work/target` |
+| `SURTITLE_RESOURCE_DIR` | `/workspaces/surtitle/work/resources` |
+| `SURTITLE_TEST_FFMPEG` | `/usr/local/bin/ffmpeg` |
 
-The container sets `CARGO_HOME=/workspaces/surtitle/work/cargo-home`, `CARGO_TARGET_DIR=/workspaces/surtitle/work/target`, `SURTITLE_RESOURCE_DIR=/workspaces/surtitle/work/resources`, and `SURTITLE_TEST_FFMPEG=/usr/local/bin/ffmpeg`. Explicit output overrides can bypass isolation.
+<a id="development"></a>
 
-## Development
+## 開発と検証
 
-Run the commands in the [test guide](../docs/testing.md). The image includes X11/Wayland headers and Vulkan libraries for compiling the pinned GPUI dependency and running shared service/component tests. The product desktop entry point currently supports Windows only.
-
-Linux compilation and fake-platform tests do not verify Windows graphics, playback, IME or GPU efficiency. Use **Dev Containers: Reopen Folder Locally** for Windows desktop verification.
+[テストガイド](../docs/testing.md) のコマンドを実行する。イメージには固定版 GPUI のコンパイルと共通のサービス・コンポーネントのテストに必要な X11・Wayland ヘッダーと Vulkan ライブラリを含む。製品デスクトップの起動は Windows に対応する。Windows グラフィックス、再生、IME、GPU 効率の確認には **Dev Containers: Reopen Folder Locally** で Windows に戻って実行する。

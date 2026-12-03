@@ -69,6 +69,7 @@ pub(super) struct ReviewDialog {
     saved: Vec<SavedAiResult>,
     candidates: Vec<BoundCandidate>,
     candidate_receipt: Option<CandidateReceipt>,
+    saved_candidate_examples: BTreeMap<String, String>,
     review: Option<Arc<TranscriptReview>>,
     runtime: Option<crate::application::ai::runtime::RuntimeSnapshot>,
     details: BTreeMap<u32, TranscriptResultReview>,
@@ -157,6 +158,7 @@ impl ReviewDialog {
             saved: vec![],
             candidates: vec![],
             candidate_receipt: None,
+            saved_candidate_examples: BTreeMap::new(),
             review: None,
             runtime: None,
             details: BTreeMap::new(),
@@ -559,7 +561,10 @@ impl ReviewDialog {
                     return;
                 }
                 match result {
-                    Ok((draft, created)) => {
+                    Ok(surtitle_core::CaptureResult::Candidate {
+                        view: draft,
+                        created,
+                    }) => {
                         this.candidate_receipt = Some(CandidateReceipt {
                             candidate: candidate_id,
                             reference: surtitle_core::EditorDraftVersion {
@@ -569,6 +574,11 @@ impl ReviewDialog {
                             created,
                         });
                         this.session.update(cx, |session, cx| session.refresh(cx));
+                    }
+                    Ok(surtitle_core::CaptureResult::AlreadySaved { example_id, .. }) => {
+                        this.candidate_receipt = None;
+                        this.saved_candidate_examples
+                            .insert(candidate_id, example_id);
                     }
                     Err(error) => {
                         this.error = Some(if error.is_empty() {
@@ -1594,6 +1604,16 @@ impl Render for ReviewDialog {
                     .skip(offset)
                     .take(PER_PAGE)
                 {
+                    let example_saved = self
+                        .saved_candidate_examples
+                        .get(&candidate.id)
+                        .is_some_and(|id| {
+                            session.snapshot.as_ref().is_some_and(|snapshot| {
+                                snapshot.cards.iter().any(|card| {
+                                    card.examples.iter().any(|example| &example.id == id)
+                                })
+                            })
+                        });
                     let receipt = self.candidate_receipt.as_ref().filter(|receipt| {
                         receipt.candidate == candidate.id
                             && session.snapshot.as_ref().is_some_and(|s| {
@@ -1648,7 +1668,12 @@ impl Render for ReviewDialog {
                                     .gap_2()
                                     .child(
                                         Button::new(("save-ai-vocabulary", index))
-                                            .label(if receipt.is_some() {
+                                            .label(if example_saved {
+                                                localized(
+                                                    cx,
+                                                    "用例は保存済み / Example already saved",
+                                                )
+                                            } else if receipt.is_some() {
                                                 localized(
                                                     cx,
                                                     "候補に保存済み / Saved to candidates",
@@ -1656,7 +1681,9 @@ impl Render for ReviewDialog {
                                             } else {
                                                 localized(cx, "候補に保存 / Save to candidates")
                                             })
-                                            .disabled(disabled || receipt.is_some())
+                                            .disabled(
+                                                disabled || receipt.is_some() || example_saved,
+                                            )
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.save_candidate(index, cx)
                                             })),

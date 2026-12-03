@@ -66,10 +66,18 @@ pub async fn player_control(
 ) -> IpcResult<()> {
     crate::application::playback::player_control(app, state.clone(), request).await
 }
-pub async fn play_card_audio(
+pub fn play_card_audio(
     app: crate::runtime::DesktopHost,
     state: &AppState,
     card_id: String,
-) -> IpcResult<()> {
-    crate::application::playback::play_card_audio(app, state.clone(), card_id).await
+    example_id: String,
+    generation: String,
+) -> impl std::future::Future<Output = IpcResult<()>> + Send + 'static + use<> {
+    crate::application::playback::play_card_audio(
+        app,
+        state.clone(),
+        card_id,
+        example_id,
+        generation,
+    )
 }

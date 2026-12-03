@@ -4,7 +4,7 @@ impl Store {
     pub fn archive(&self) -> Result<LearningArchive> {
         Ok(LearningArchive {
             format: "surtitle.learning".into(),
-            schema_version: 3,
+            schema_version: crate::transfer::ARCHIVE_VERSION,
             exported_at: now(),
             media: self.list_media()?,
             segments: self.all(&format!(

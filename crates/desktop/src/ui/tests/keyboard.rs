@@ -93,6 +93,8 @@ fn review_rating_focus_advances_to_the_next_prompt_and_completion(cx: &mut TestA
         .unwrap()
         .card;
     next.id = "ui-card-next".into();
+    next.examples[0].id = "keyboard-next-example".into();
+    next.examples[0].capture_key = "test:keyboard-next-example".into();
     next.term = "Next review prompt".into();
     next.due_at = "2001-01-01T00:00:00Z".into();
     Store::open(harness.root.path().join("data-v1/learning.sqlite"))

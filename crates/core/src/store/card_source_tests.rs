@@ -75,6 +75,278 @@ fn phrase_draft(db: &Store, source: &CardSourceSnapshot) -> EditorDraftVersion {
 }
 
 #[test]
+fn explicit_destinations_preserve_examples_across_recapture_move_rating_and_undo() {
+    let (directory, mut db, mut request) = fixture();
+    let other = Store::open(directory.path().join("learning.sqlite")).unwrap();
+    let cues = db.list_segments("media").unwrap();
+    let CaptureResult::Candidate { view, .. } =
+        db.capture_candidate(&cues[..1], Some("a")).unwrap()
+    else {
+        panic!("expected a new candidate")
+    };
+    let draft = EditorDraftVersion {
+        id: view.draft.id,
+        version: view.draft.version,
+    };
+    request.source_cue_ids = vec!["a".into()];
+    request.term = "edited headword".into();
+    let first = db
+        .promote_card_with_source_snapshot(
+            &request,
+            &db.card_source_snapshot(&request).unwrap(),
+            None,
+            None,
+            Some(&draft),
+            &CardDestination::New,
+        )
+        .unwrap();
+    let generation = db.learning_generation().unwrap();
+    let receipt = db
+        .rate_card_example_with_receipt(
+            &first.card,
+            &first.example_id,
+            &generation,
+            "good",
+            0.9,
+            time::OffsetDateTime::now_utc(),
+        )
+        .unwrap();
+
+    request.segment_id = "c".into();
+    request.source_cue_ids = vec!["c".into()];
+    let source = other.card_source_snapshot(&request).unwrap();
+    let attached = other
+        .promote_card_with_source_snapshot(
+            &request,
+            &source,
+            None,
+            None,
+            None,
+            &CardDestination::Existing(first.card.id.clone()),
+        )
+        .unwrap();
+    assert_eq!(attached.card.examples.len(), 2);
+    assert_eq!(attached.card.due_at, receipt.card.due_at);
+    assert_eq!(attached.card.review_count, 1);
+    assert_eq!(
+        attached.card.last_reviewed_example_id,
+        Some(first.example_id.clone())
+    );
+    assert_eq!(
+        attached.card.examples[1].original_text().as_deref(),
+        Some("c")
+    );
+    let duplicate = db
+        .promote_card_with_source_snapshot(
+            &request,
+            &source,
+            None,
+            None,
+            None,
+            &CardDestination::New,
+        )
+        .unwrap();
+    assert!(!duplicate.added);
+    assert_eq!(duplicate.example_id, attached.example_id);
+    assert!(
+        db.promote_card_with_source_snapshot(
+            &request,
+            &source,
+            None,
+            None,
+            None,
+            &CardDestination::Existing("deleted".into())
+        )
+        .is_err()
+    );
+    assert_eq!(db.list_media().unwrap()[0].card_count, 1);
+    let graded = db
+        .rate_card_example_with_receipt(
+            &attached.card,
+            &attached.example_id,
+            &generation,
+            "hard",
+            0.9,
+            time::OffsetDateTime::now_utc(),
+        )
+        .unwrap();
+    assert_eq!(
+        graded.card.last_reviewed_example_id,
+        Some(attached.example_id.clone())
+    );
+    let undone = db.undo_review(&graded).unwrap();
+    assert_eq!(
+        undone.last_reviewed_example_id,
+        Some(first.example_id.clone())
+    );
+
+    let split = db
+        .move_card_example(
+            &first.card.id,
+            &first.example_id,
+            &CardDestination::New,
+            &generation,
+        )
+        .unwrap();
+    assert_ne!(split.id, first.card.id);
+    assert_eq!(split.review_count, 0);
+    assert_eq!(split.examples[0].id, first.example_id);
+    let CaptureResult::AlreadySaved {
+        card_id,
+        example_id,
+    } = other.capture_candidate(&cues[..1], Some("a")).unwrap()
+    else {
+        panic!("recapture must find the example even after editing and moving")
+    };
+    assert_eq!(card_id, split.id);
+    assert_eq!(example_id, first.example_id);
+    assert!(other.study_candidates().unwrap().is_empty());
+    db.move_card_example(
+        &first.card.id,
+        &attached.example_id,
+        &CardDestination::Existing(split.id.clone()),
+        &generation,
+    )
+    .unwrap();
+    let history_card = db.card(&first.card.id).unwrap();
+    assert!(history_card.examples.is_empty());
+    assert_eq!(history_card.review_count, 1);
+    assert_eq!(db.list_reviews().unwrap()[0].card_id, history_card.id);
+    assert!(
+        db.rate_card(
+            &history_card.id,
+            "good",
+            0.9,
+            time::OffsetDateTime::now_utc()
+        )
+        .is_err()
+    );
+    assert!(
+        db.move_card_example(
+            &first.card.id,
+            &attached.example_id,
+            &CardDestination::New,
+            &generation
+        )
+        .is_err()
+    );
+    let mut foreign = db.card(&split.id).unwrap();
+    foreign.id = "different-language".into();
+    foreign.language = "es".into();
+    foreign.examples.clear();
+    db.put_card(&foreign).unwrap();
+    assert!(
+        db.move_card_example(
+            &split.id,
+            &first.example_id,
+            &CardDestination::Existing(foreign.id),
+            &generation
+        )
+        .is_err()
+    );
+    assert_eq!(db.card(&split.id).unwrap().examples.len(), 2);
+}
+
+#[test]
+fn first_track_discovery_preserves_draft_identity_and_other_tracks_remain_distinct() {
+    let (directory, mut db, mut request) = fixture();
+    let mut media = db.media("media").unwrap();
+    media.audio_stream_index = None;
+    db.put_media(&media).unwrap();
+    let cues = db.list_segments("media").unwrap();
+    let CaptureResult::Candidate { view, .. } =
+        db.capture_candidate(&cues[..1], Some("a")).unwrap()
+    else {
+        panic!("expected a candidate")
+    };
+    media.audio_stream_index = Some(3);
+    db.put_media(&media).unwrap();
+    let CaptureResult::Candidate {
+        view: same,
+        created: false,
+    } = db.capture_candidate(&cues[..1], Some("a")).unwrap()
+    else {
+        panic!("did not find first draft")
+    };
+    assert_eq!(same.draft.id, view.draft.id);
+    let draft = EditorDraftVersion {
+        id: view.draft.id,
+        version: view.draft.version,
+    };
+    request.source_cue_ids = vec!["a".into()];
+    let saved = db
+        .promote_card_with_source_snapshot(
+            &request,
+            &db.card_source_snapshot(&request).unwrap(),
+            None,
+            None,
+            Some(&draft),
+            &CardDestination::New,
+        )
+        .unwrap();
+    assert!(matches!(
+        db.capture_candidate(&cues[..1], Some("a")).unwrap(),
+        CaptureResult::AlreadySaved { .. }
+    ));
+    media.audio_stream_index = Some(4);
+    db.put_media(&media).unwrap();
+    let CaptureResult::Candidate {
+        view: another,
+        created: true,
+    } = db.capture_candidate(&cues[..1], Some("a")).unwrap()
+    else {
+        panic!("the second track needs its own candidate")
+    };
+    let reference = EditorDraftVersion {
+        id: another.draft.id.clone(),
+        version: another.draft.version,
+    };
+    media.audio_stream_index = Some(5);
+    db.put_media(&media).unwrap();
+    assert!(
+        db.promote_card_with_source_snapshot(
+            &request,
+            &db.card_source_snapshot(&request).unwrap(),
+            None,
+            None,
+            Some(&reference),
+            &CardDestination::Existing(saved.card.id.clone())
+        )
+        .is_err()
+    );
+    assert_eq!(
+        db.editor_draft(&reference.id).unwrap().fields,
+        another.draft.fields
+    );
+    assert_eq!(db.card(&saved.card.id).unwrap().examples.len(), 1);
+
+    let backup = directory.path().join("cards.json");
+    crate::transfer::export_json(&db.archive().unwrap(), &backup).unwrap();
+    db.restore(
+        &crate::transfer::read_archive(&backup).unwrap(),
+        &directory.path().join("before.sqlite"),
+    )
+    .unwrap();
+    assert!(!db.editor_draft(&reference.id).unwrap().binding_verified);
+    media.path = directory
+        .path()
+        .join("relocated.wav")
+        .to_string_lossy()
+        .into_owned();
+    media.audio_stream_index = Some(3);
+    db.put_media(&media).unwrap();
+    let CaptureResult::AlreadySaved {
+        card_id,
+        example_id,
+    } = db.capture_candidate(&cues[..1], Some("a")).unwrap()
+    else {
+        panic!("restored example was recaptured")
+    };
+    assert_eq!(card_id, saved.card.id);
+    assert_eq!(example_id, saved.example_id);
+}
+
+#[test]
 fn contiguous_lookup_keeps_time_and_id_order_and_detects_inserted_neighbors() {
     let (_directory, mut db, request) = fixture();
     let first = cue("a", 1000, 2500);
@@ -107,7 +379,7 @@ fn contiguous_lookup_keeps_time_and_id_order_and_detects_inserted_neighbors() {
     );
     let card = save(&db, &request, &source, None).unwrap();
     assert_eq!(
-        serde_json::to_value(card.source_cues).unwrap(),
+        serde_json::to_value(&card.examples[0].source_cues).unwrap(),
         serde_json::to_value(source.cues()).unwrap()
     );
     db.set_segments("media", &[first, cue("b", 1000, 1800), second])
@@ -155,7 +427,10 @@ fn extraction_snapshot_rejects_changed_cues_and_does_not_restrict_unrelated_cues
         card.translation.is_none(),
         "a partial translation must remain missing"
     );
-    assert_eq!((card.start_ms, card.end_ms), (1000, 3000));
+    assert_eq!(
+        (card.examples[0].start_ms, card.examples[0].end_ms),
+        (1000, 3000)
+    );
 }
 
 #[test]
@@ -176,8 +451,11 @@ fn source_block_snapshot_keeps_original_bounds_and_checks_selected_range() {
     });
     let source = db.card_source_snapshot(&request).unwrap();
     let card = save(&db, &request, &source, None).unwrap();
-    assert_eq!(card.source_cues[0].end_ms, 300000);
-    assert_eq!((card.start_ms, card.end_ms), (1000, 2000));
+    assert_eq!(card.examples[0].source_cues[0].end_ms, 300000);
+    assert_eq!(
+        (card.examples[0].start_ms, card.examples[0].end_ms),
+        (1000, 2000)
+    );
     request.source_range = Some(AudioClipRange {
         start_ms: 1000,
         end_ms: 2500,
@@ -221,9 +499,13 @@ fn adjacent_timed_and_untimed_passages_keep_reading_order_on_a_portable_card() {
     db.set_segments("media", &[untimed, timed]).unwrap();
     let source = db.card_source_snapshot(&request).unwrap();
     let card = save(&db, &request, &source, None).unwrap();
-    assert_eq!((card.start_ms, card.end_ms), (1000, 3000));
     assert_eq!(
-        card.source_cues
+        (card.examples[0].start_ms, card.examples[0].end_ms),
+        (1000, 3000)
+    );
+    assert_eq!(
+        card.examples[0]
+            .source_cues
             .iter()
             .map(|c| c.id.as_str())
             .collect::<Vec<_>>(),
@@ -260,7 +542,7 @@ fn checked_save_retains_media_identity_policy_and_current_metadata() {
     media.duration_ms = 5000;
     db.put_media(&media).unwrap();
     let card = save(&db, &request, &source, None).unwrap();
-    assert_eq!(card.source_title, media.title);
+    assert_eq!(card.examples[0].source_title, media.title);
     assert_eq!(card.language, media.learning_language);
     media.duration_ms = 2000;
     db.put_media(&media).unwrap();
@@ -289,7 +571,9 @@ fn checked_phrase_save_rolls_back_card_when_draft_consumption_fails() {
     drop(db);
     let reopened = Store::open(directory.path().join("learning.sqlite")).unwrap();
     assert_eq!(
-        reopened.card(&card.id).unwrap().audio_path.as_deref(),
+        reopened.card(&card.id).unwrap().examples[0]
+            .audio_path
+            .as_deref(),
         Some("clip.wav")
     );
     assert!(reopened.list_editor_drafts("media").unwrap().is_empty());
@@ -298,7 +582,7 @@ fn checked_phrase_save_rolls_back_card_when_draft_consumption_fails() {
 }
 
 #[test]
-fn identical_restore_keeps_plain_save_compatible_but_detaches_phrase_drafts() {
+fn identical_restore_invalidates_snapshots_and_detaches_phrase_drafts() {
     let (directory, mut db, request) = fixture();
     let source = db.card_source_snapshot(&request).unwrap();
     let reference = phrase_draft(&db, &source);
@@ -310,6 +594,6 @@ fn identical_restore_keeps_plain_save_compatible_but_detaches_phrase_drafts() {
     assert!(save(&db, &request, &source, Some(&reference)).is_err());
     assert!(db.list_cards().unwrap().is_empty());
     assert!(!db.editor_draft(&reference.id).unwrap().binding_verified);
-    save(&db, &request, &source, None).unwrap();
-    assert_eq!(db.list_cards().unwrap().len(), 1);
+    assert!(save(&db, &request, &source, None).is_err());
+    assert!(db.list_cards().unwrap().is_empty());
 }

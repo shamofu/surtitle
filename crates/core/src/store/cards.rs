@@ -4,9 +4,33 @@ use rusqlite::{Transaction, TransactionBehavior};
 /// Immutable input for local audio extraction, not authority to save a card.
 /// Saving rechecks the current source in the same transaction as the card write.
 pub struct CardSourceSnapshot {
-    media: Media,
-    cues: Vec<SubtitleSegment>,
-    range: AudioClipRange,
+    pub(super) media: Media,
+    pub(super) cues: Vec<SubtitleSegment>,
+    pub(super) range: AudioClipRange,
+    pub(super) generation: String,
+}
+
+/// Portable identity of the original subtitle selection, independent of later card edits.
+pub fn subtitle_capture_key(
+    media_id: &str,
+    track: Option<u32>,
+    anchors: &[&str],
+    phrase: &str,
+) -> Result<String> {
+    use sha2::{Digest, Sha256};
+    let term = format!("{:x}", Sha256::digest(phrase.trim().as_bytes()));
+    capture_key_for_term(media_id, track, anchors, &term)
+}
+
+pub(super) fn capture_key_for_term(
+    media_id: &str,
+    track: Option<u32>,
+    anchors: &[&str],
+    term_digest: &str,
+) -> Result<String> {
+    use sha2::{Digest, Sha256};
+    let scene = Sha256::digest(serde_json::to_vec(&(media_id, track, anchors))?);
+    Ok(format!("capture:{scene:x}:{term_digest}"))
 }
 
 impl CardSourceSnapshot {
@@ -126,7 +150,12 @@ impl Store {
         let media = self.media(&request.media_id)?;
         let cues = self.card_source_cues(request)?;
         let range = selected_source_range(request, &cues)?;
-        Ok(CardSourceSnapshot { media, cues, range })
+        Ok(CardSourceSnapshot {
+            media,
+            cues,
+            range,
+            generation: self.learning_generation()?,
+        })
     }
     pub fn save_card(&self, request: &SaveCard, audio_path: Option<String>) -> Result<StudyCard> {
         self.save_card_with_audio_range(request, audio_path, None)
@@ -139,20 +168,17 @@ impl Store {
     ) -> Result<StudyCard> {
         validate_card_fields(request)?;
         let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
-        let card = self.insert_card_with_audio_range(request, audio_path, audio_clip_range)?;
-        tx.commit()?;
-        Ok(card)
-    }
-
-    // Callers validate fields and own the transaction, including draft consumption.
-    pub(super) fn insert_card_with_audio_range(
-        &self,
-        request: &SaveCard,
-        audio_path: Option<String>,
-        audio_clip_range: Option<AudioClipRange>,
-    ) -> Result<StudyCard> {
         let source = self.resolve_card_source(request)?;
-        self.insert_card_from_source(request, source, audio_path, audio_clip_range)
+        let saved = self.insert_card_from_source(
+            request,
+            source,
+            audio_path,
+            audio_clip_range,
+            None,
+            &CardDestination::New,
+        )?;
+        tx.commit()?;
+        Ok(saved.card)
     }
 
     /// Revalidate extracted audio against the current source and save atomically.
@@ -165,7 +191,33 @@ impl Store {
         audio_clip_range: Option<AudioClipRange>,
         draft: Option<&EditorDraftVersion>,
     ) -> Result<StudyCard> {
+        Ok(self
+            .promote_card_with_source_snapshot(
+                request,
+                expected,
+                audio_path,
+                audio_clip_range,
+                draft,
+                &CardDestination::New,
+            )?
+            .card)
+    }
+
+    pub fn promote_card_with_source_snapshot(
+        &self,
+        request: &SaveCard,
+        expected: &CardSourceSnapshot,
+        audio_path: Option<String>,
+        audio_clip_range: Option<AudioClipRange>,
+        draft: Option<&EditorDraftVersion>,
+        destination: &CardDestination,
+    ) -> Result<CardPromotion> {
         let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let generation = self.learning_generation()?;
+        ensure!(
+            generation == expected.generation,
+            "Learning data was restored while preparing card audio"
+        );
         let current = self.card_source_cues(request);
         // Keep media lookup errors ahead of the general changed-source error.
         let media = self.media(&expected.media.id)?;
@@ -179,10 +231,29 @@ impl Store {
             "The subtitle or media changed while preparing card audio. Save it again."
         );
         let cues = current?;
-        if let Some(reference) = draft {
-            self.check_phrase_editor_draft(reference, request)?;
+        let capture_key = if let Some(reference) = draft {
+            let draft = self.check_phrase_editor_draft(reference, request)?;
+            // FFprobe may have resolved the track since the original selection.
+            // Bind the saved example to the actual extracted track.
+            match draft
+                .source_key
+                .strip_prefix("capture:")
+                .and_then(|key| key.split_once(':'))
+            {
+                Some((_, term)) => Some(capture_key_for_term(
+                    &media.id,
+                    media.audio_stream_index,
+                    &cues.iter().map(|cue| cue.id.as_str()).collect::<Vec<_>>(),
+                    term,
+                )?),
+                None => None,
+            }
+        } else {
+            None
+        };
+        if matches!(destination, CardDestination::New) {
+            validate_card_fields(request)?;
         }
-        validate_card_fields(request)?;
         let range = selected_source_range(request, &cues)?;
         ensure!(
             range == expected.range,
@@ -190,9 +261,16 @@ impl Store {
         );
         let card = self.insert_card_from_source(
             request,
-            CardSourceSnapshot { media, cues, range },
+            CardSourceSnapshot {
+                media,
+                cues,
+                range,
+                generation,
+            },
             audio_path,
             audio_clip_range,
+            capture_key,
+            destination,
         )?;
         if let Some(reference) = draft {
             self.delete_editor_draft(reference)?;
@@ -201,17 +279,20 @@ impl Store {
         Ok(card)
     }
 
-    fn insert_card_from_source(
+    pub(super) fn insert_card_from_source(
         &self,
         request: &SaveCard,
         source: CardSourceSnapshot,
         audio_path: Option<String>,
         audio_clip_range: Option<AudioClipRange>,
-    ) -> Result<StudyCard> {
+        capture: Option<String>,
+        destination: &CardDestination,
+    ) -> Result<CardPromotion> {
         let CardSourceSnapshot {
             media,
             cues: source_cues,
             range: source_range,
+            ..
         } = source;
         let segment = &source_cues[0];
         let end_ms = source_range.end_ms;
@@ -235,32 +316,148 @@ impl Store {
             })
             .collect::<Option<Vec<_>>>()
             .map(|parts| parts.join("\n"));
-        let card = StudyCard {
+        let key = match capture {
+            Some(key) => key,
+            None => subtitle_capture_key(
+                &media.id,
+                media.audio_stream_index,
+                &source_cues
+                    .iter()
+                    .map(|cue| cue.id.as_str())
+                    .collect::<Vec<_>>(),
+                &request.term,
+            )?,
+        };
+        let target = match destination {
+            CardDestination::Existing(id) => {
+                Some(self.card_in_language(id, &media.learning_language)?)
+            }
+            CardDestination::New => None,
+        };
+        if let Some((card_id, example_id)) = self.saved_capture(&key)? {
+            return Ok(CardPromotion {
+                card: self.card(&card_id)?,
+                example_id,
+                added: false,
+            });
+        }
+        let at = now();
+        let example = CardExample {
             id: id(),
+            capture_key: key,
+            saved_at: at.clone(),
             media_id: media.id,
             segment_id: segment.id.clone(),
-            term: request.term.trim().into(),
-            meaning: request.meaning.clone(),
-            example: request.example.clone(),
-            language: media.learning_language,
-            due_at: now(),
-            created_at: now(),
-            review_count: 0,
             audio_path,
             audio_clip_range,
             audio_stream_index: media.audio_stream_index,
-            suspended: false,
-            translation: request.translation.clone().or(source_translation),
-            explanation: request.explanation.clone(),
             source_title: media.title,
             start_ms: source_range.start_ms,
             end_ms,
             source_cues,
+        };
+        let mut card = target.unwrap_or_else(|| StudyCard {
+            id: id(),
+            examples: vec![],
+            last_reviewed_example_id: None,
+            term: request.term.trim().into(),
+            meaning: request.meaning.clone(),
+            example: request.example.clone(),
+            language: media.learning_language,
+            due_at: at.clone(),
+            created_at: at,
+            review_count: 0,
+            suspended: false,
+            translation: request.translation.clone().or(source_translation),
+            explanation: request.explanation.clone(),
             memory: None,
             last_review: None,
-        };
+        });
+        let example_id = example.id.clone();
+        card.examples.push(example);
         self.put_card(&card)?;
+        Ok(CardPromotion {
+            card,
+            example_id,
+            added: true,
+        })
+    }
+
+    fn card_in_language(&self, id: &str, language: &str) -> Result<StudyCard> {
+        let card = self.card(id)?;
+        ensure!(
+            card.language.trim().eq_ignore_ascii_case(language.trim()),
+            "Choose a card in the same learning language"
+        );
         Ok(card)
+    }
+
+    pub(super) fn saved_capture(&self, key: &str) -> Result<Option<(String, String)>> {
+        Ok(self.conn.query_row(
+            "SELECT cards.id, json_extract(item.value,'$.id') FROM cards, json_each(cards.data,'$.examples') AS item
+             WHERE json_extract(item.value,'$.captureKey')=? LIMIT 1",
+            [key], |row| Ok((row.get(0)?, row.get(1)?)),
+        ).optional()?)
+    }
+
+    pub fn move_card_example(
+        &self,
+        source_card_id: &str,
+        example_id: &str,
+        destination: &CardDestination,
+        expected_generation: &str,
+    ) -> Result<StudyCard> {
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        ensure!(
+            self.learning_generation()? == expected_generation,
+            "Learning data was restored"
+        );
+        let mut source = self.card(source_card_id)?;
+        let index = source
+            .examples
+            .iter()
+            .position(|example| example.id == example_id)
+            .context("Example is no longer on this card")?;
+        let example = source.examples.remove(index);
+        let mut target = match destination {
+            CardDestination::Existing(id) => {
+                ensure!(id != source_card_id, "Choose a different card");
+                self.card_in_language(id, &source.language)?
+            }
+            CardDestination::New => {
+                let at = now();
+                StudyCard {
+                    id: id(),
+                    examples: vec![],
+                    last_reviewed_example_id: None,
+                    review_count: 0,
+                    memory: None,
+                    last_review: None,
+                    due_at: at.clone(),
+                    created_at: at,
+                    suspended: false,
+                    ..source.clone()
+                }
+            }
+        };
+        if source.last_reviewed_example_id.as_deref() == Some(example_id) {
+            source.last_reviewed_example_id = index
+                .checked_sub(1)
+                .map(|prior| source.examples[prior].id.clone());
+        }
+        let saved_at = crate::datetime::parse_rfc3339(&example.saved_at)?;
+        let mut position = target.examples.len();
+        for (index, existing) in target.examples.iter().enumerate() {
+            if crate::datetime::parse_rfc3339(&existing.saved_at)? > saved_at {
+                position = index;
+                break;
+            }
+        }
+        target.examples.insert(position, example);
+        self.put_card(&source)?;
+        self.put_card(&target)?;
+        tx.commit()?;
+        Ok(target)
     }
     pub fn put_card(&self, card: &StudyCard) -> Result<()> {
         self.conn.execute("INSERT INTO cards(id,data) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data",params![card.id,serde_json::to_string(card)?])?;
@@ -284,6 +481,37 @@ impl Store {
         retention: f32,
         at: time::OffsetDateTime,
     ) -> Result<ReviewReceipt> {
+        let card = self.card(card_id)?;
+        let next = card
+            .last_reviewed_example_id
+            .as_ref()
+            .and_then(|id| card.examples.iter().position(|example| &example.id == id))
+            .map_or(0, |index| index + 1);
+        let example = card
+            .examples
+            .get(next)
+            .or(card.examples.first())
+            .context("Card has no examples")?;
+        self.rate_card_example_with_receipt(
+            &card,
+            &example.id,
+            &self.learning_generation()?,
+            rating,
+            retention,
+            at,
+        )
+    }
+
+    pub fn rate_card_example_with_receipt(
+        &mut self,
+        expected: &StudyCard,
+        example_id: &str,
+        expected_generation: &str,
+        rating: &str,
+        retention: f32,
+        at: time::OffsetDateTime,
+    ) -> Result<ReviewReceipt> {
+        let card_id = &expected.id;
         ensure!((0.7..=0.97).contains(&retention), "retention out of range");
         let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
         let data: String = tx
@@ -294,11 +522,28 @@ impl Store {
             .context("item not found")?;
         let mut card: StudyCard = serde_json::from_str(&data)?;
         ensure!(!card.suspended, "card is suspended");
+        ensure!(
+            card.examples.iter().any(|example| example.id == example_id),
+            "Example no longer belongs to this card"
+        );
+        ensure!(
+            card.review_count == expected.review_count
+                && card.due_at == expected.due_at
+                && card.last_review == expected.last_review
+                && card.last_reviewed_example_id == expected.last_reviewed_example_id,
+            "Card review is no longer current"
+        );
         let generation: String = tx.query_row(
             "SELECT value FROM learning_metadata WHERE key='generation'",
             [],
             |row| row.get(0),
         )?;
+        ensure!(
+            generation == expected_generation,
+            "Learning data was restored"
+        );
+        let previous_last_reviewed_example_id =
+            card.last_reviewed_example_id.replace(example_id.to_owned());
         let previous_memory = card.memory;
         let previous_review_count = card.review_count;
         let previous_last_review = card.last_review.clone();
@@ -350,6 +595,7 @@ impl Store {
             previous_review_count,
             previous_last_review,
             previous_due_at,
+            previous_last_reviewed_example_id,
         })
     }
     /// Undo a single completed review if no newer review or restore superseded it.
@@ -395,6 +641,11 @@ impl Store {
         current.review_count = receipt.previous_review_count;
         current.last_review = receipt.previous_last_review.clone();
         current.due_at = receipt.previous_due_at.clone();
+        current.last_reviewed_example_id = receipt
+            .previous_last_reviewed_example_id
+            .as_ref()
+            .filter(|prior| current.examples.iter().any(|example| &example.id == *prior))
+            .cloned();
         tx.execute(
             "UPDATE cards SET data=? WHERE id=?",
             params![serde_json::to_string(&current)?, current.id],
@@ -472,8 +723,8 @@ mod tests {
         ] {
             for retention in [0.7_f32, 0.9, 0.97] {
                 let card: StudyCard = serde_json::from_value(serde_json::json!({
-                    "id": format!("{case}-{retention}"), "mediaId": "fixture",
-                    "segmentId": "fixture-cue", "term": "phrase", "meaning": "meaning",
+                    "id": format!("{case}-{retention}"), "examples": [{"id":format!("example-{case}-{retention}"), "captureKey":format!("capture-{case}-{retention}"), "savedAt":"2026-01-01T00:00:00Z", "mediaId":"fixture","segmentId":"fixture-cue","startMs":0, "endMs":1000, "sourceCues":[], "audioPath":"fixture-audio.wav"}],
+                    "term": "phrase", "meaning": "meaning",
                     "example": "Example.", "language": "en",
                     "dueAt": "2026-01-01T00:00:00Z", "createdAt": "2026-01-01T00:00:00Z",
                     "reviewCount": 0, "audioPath": "fixture-audio.wav", "suspended": false,
@@ -491,7 +742,7 @@ mod tests {
                     total_reviews += 1;
                     assert_eq!(rated.review_count, ordinal as u32 + 1);
                     assert_eq!(rated.last_review, Some(format_utc(at)));
-                    assert_eq!(rated.audio_path, card.audio_path);
+                    assert_eq!(rated.examples[0].audio_path, card.examples[0].audio_path);
                     let memory = rated.memory.unwrap();
                     assert!(memory.stability.is_finite() && memory.stability > 0.0);
                     assert!((1.0..=10.0).contains(&memory.difficulty));
@@ -537,8 +788,8 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let mut store = Store::open(temp.path().join("learning.sqlite")).unwrap();
         let card: StudyCard = serde_json::from_value(serde_json::json!({
-            "id": "undo-card", "mediaId": "fixture",
-            "segmentId": "fixture-cue", "term": "phrase", "meaning": "meaning",
+            "id": "undo-card", "examples": [{"id":"fixture-example", "captureKey":"undo-capture", "savedAt":"2026-01-01T00:00:00Z", "mediaId":"fixture","segmentId":"fixture-cue","startMs":0, "endMs":1000, "sourceCues":[], "audioPath":"fixture-audio.wav"}],
+            "term": "phrase", "meaning": "meaning",
             "example": "Example.", "language": "en",
             "dueAt": "2026-01-01T00:00:00Z", "createdAt": "2026-01-01T00:00:00Z",
             "reviewCount": 0, "audioPath": "fixture-audio.wav", "suspended": false,

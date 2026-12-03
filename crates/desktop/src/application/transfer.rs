@@ -121,6 +121,7 @@ pub struct RestorePreview {
     pub(crate) token: String,
     pub(crate) media_count: usize,
     pub(crate) card_count: usize,
+    pub(crate) example_count: usize,
     pub(crate) review_count: usize,
     pub(crate) audio_count: usize,
     pub(crate) warnings: Vec<String>,
@@ -155,11 +156,13 @@ fn preview_restore_at(state: &AppState, path: &Path) -> Result<RestorePreview> {
         token: token.clone(),
         media_count: archive.media.len(),
         card_count: archive.cards.len(),
+        example_count: archive.cards.iter().map(|card| card.examples.len()).sum(),
         review_count: archive.reviews.len(),
         audio_count: archive
             .cards
             .iter()
-            .filter(|c| c.audio_path.is_some())
+            .flat_map(|card| &card.examples)
+            .filter(|example| example.audio_path.is_some())
             .count(),
         warnings,
     };

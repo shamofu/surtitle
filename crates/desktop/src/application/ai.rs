@@ -10,6 +10,8 @@ pub struct AppSnapshot {
     pub(crate) candidates: Vec<surtitle_core::EditorDraftView>,
     pub(crate) recently_watched: Vec<String>,
     pub(crate) cards: Vec<surtitle_core::StudyCard>,
+    pub(crate) learning_generation: String,
+    pub(crate) available_card_audio: std::collections::BTreeSet<String>,
     pub(crate) tools: Vec<crate::application::tool_runtime::ToolStatus>,
     pub(crate) settings: surtitle_core::AppSettings,
     pub(crate) jobs: Vec<JobSummary>,

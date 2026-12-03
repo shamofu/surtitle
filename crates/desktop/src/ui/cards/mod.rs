@@ -22,8 +22,11 @@ use gpui_kit::{
     AppContext, Context, Entity, Focusable, Subscription, Window, div, prelude::*, px, relative,
 };
 use std::collections::{BTreeMap, BTreeSet};
-use surtitle_core::StudyCard;
+use surtitle_core::{CardDestination, CardExample, StudyCard};
 
+mod examples;
+pub(super) use examples::destination_picker;
+use examples::{ExampleKey, select_review_example, study_target};
 mod form;
 pub(super) use form::CardForm;
 
@@ -57,14 +60,18 @@ pub(crate) struct CardsView {
     answer_focus: gpui_kit::FocusHandle,
     rating_focus: [gpui_kit::FocusHandle; 4],
     focus_after_rating: Option<gpui_kit::FocusHandle>,
-    review_current: Option<String>,
+    review_current: Option<ExampleKey>,
+    failed_audio: BTreeSet<String>,
+    retry_audio: Option<ExampleKey>,
+    moving: Option<ExampleKey>,
+    destination_search: Entity<InputState>,
     review_scroll: gpui_kit::ScrollHandle,
 
     language: Option<String>,
     media_filter: Option<String>,
     status_filter: CardStatusFilter,
     last_undo: Option<surtitle_core::ReviewReceipt>,
-    autoplay_card_id: Option<String>,
+    autoplay_card_id: Option<ExampleKey>,
     last_generation: u64,
     review_active: bool,
     due_timer: Option<gpui_kit::Task<()>>,
@@ -95,6 +102,12 @@ impl CardsView {
             ))
         });
         let input = cx.subscribe(&search, |_, _, _: &InputEvent, cx| cx.notify());
+        let destination_search = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(t("見出し表現・語義で検索", "Search by headword or meaning"))
+        });
+        let destination_input =
+            cx.subscribe(&destination_search, |_, _, _: &InputEvent, cx| cx.notify());
         let changes = cx.subscribe(&session, |this, _, event: &UiEvent, cx| match event {
             UiEvent::Snapshot => cx.notify(),
             UiEvent::ClearReviewScope if this.review => {
@@ -133,6 +146,10 @@ impl CardsView {
             rating_focus: std::array::from_fn(|_| cx.focus_handle()),
             focus_after_rating: None,
             review_current: None,
+            failed_audio: Default::default(),
+            retry_audio: None,
+            moving: None,
+            destination_search,
             review_scroll: Default::default(),
 
             language: None,
@@ -149,7 +166,7 @@ impl CardsView {
             list_key: String::new(),
             list_filter: String::new(),
             list_ids: Vec::new(),
-            _subscriptions: vec![input, changes, editing],
+            _subscriptions: vec![input, destination_input, changes, editing],
         }
     }
     pub fn enter_notebook(&mut self, cx: &mut Context<Self>) {
@@ -170,6 +187,8 @@ impl CardsView {
         self.review_active = active;
         if !active {
             self.autoplay_card_id = None;
+            self.revealed = false;
+            self.retry_audio = None;
         }
     }
     #[cfg(test)]
@@ -191,7 +210,8 @@ impl CardsView {
     fn review_card(
         &self,
         card: &StudyCard,
-        revealed: bool,
+        example: &CardExample,
+        has_audio: bool,
         disabled: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -199,15 +219,21 @@ impl CardsView {
         let ja = self.session.read(cx).text("ja", "en") == "ja";
         let t = move |j: &'static str, e: &'static str| if ja { j } else { e };
         let theme = cx.theme().clone();
+        let revealed = self.revealed;
         let snapshot = self.session.read(cx).snapshot.clone();
         let source = self.session.clone();
-        let media_id = card.media_id.clone();
+        let media_id = example.media_id.clone();
         let media = snapshot
             .as_ref()
             .and_then(|s| s.media.iter().find(|m| m.id == media_id));
         let source_available = media.is_some();
-        let source_title = media.map_or_else(|| card.source_title.clone(), |m| m.title.clone());
-        let audio_id = card.id.clone();
+        let source_title = media.map_or_else(|| example.source_title.clone(), |m| m.title.clone());
+        let show_text = revealed || !has_audio;
+        let heading = if show_text {
+            card.term.clone()
+        } else {
+            t("用例の音声を聴く", "Listen to the example").to_owned()
+        };
         let short = window.viewport_size().height < px(760.);
         let mut prompt = column()
             .gap_3()
@@ -220,7 +246,7 @@ impl CardsView {
                     .track_focus(&self.prompt_focus)
                     .role(gpui_kit::accesskit::Role::Heading)
                     .aria_level(2)
-                    .aria_label(card.term.clone())
+                    .aria_label(heading.clone())
                     .when(
                         !revealed && !self.prompt_focus.is_focused(window),
                         |prompt| prompt.aria_active_descendant(),
@@ -229,21 +255,34 @@ impl CardsView {
                     .line_height(relative(1.4))
                     .font_weight(gpui_kit::FontWeight::MEDIUM)
                     .whitespace_normal()
-                    .child(card.term.clone()),
+                    .child(heading),
             )
-            .when(
-                !card.example.trim().is_empty() && card.term.trim() != card.example.trim(),
-                |prompt| {
-                    prompt.child(
-                        div()
-                            .text_size(px(if short { 16. } else { 18. }))
-                            .line_height(relative(1.8))
-                            .whitespace_normal()
-                            .child(card.example.clone()),
+            .when(show_text, |prompt| {
+                let original = example.original_text().unwrap_or_else(|| {
+                    t(
+                        "場面の原文は記録されていません",
+                        "No original text was recorded",
                     )
-                },
-            );
-        if card.audio_path.is_some() {
+                    .into()
+                });
+                prompt.child(
+                    div()
+                        .id("review-original")
+                        .test_support()
+                        .role(gpui_kit::accesskit::Role::Label)
+                        .aria_value(original.clone())
+                        .text_size(px(if short { 16. } else { 18. }))
+                        .line_height(relative(1.8))
+                        .whitespace_normal()
+                        .child(original),
+                )
+            });
+        if !has_audio {
+            prompt = prompt.child(div().id("review-audio-unavailable").test_support().child(
+                muted(t("カード音声を利用できません", "Card audio is unavailable")),
+            ));
+        } else if let Some(key) = &self.review_current {
+            let audio_key = key.clone();
             let audio_label = t("文脈を聴く", "Listen in context");
             prompt = prompt.child(
                 div().child(
@@ -256,7 +295,7 @@ impl CardsView {
                         .child(row().gap_2().child(audio_label).child(keycap_hint("r", cx)))
                         .disabled(disabled)
                         .on_click(
-                            cx.listener(move |this, _, _, cx| this.audio(audio_id.clone(), cx)),
+                            cx.listener(move |this, _, _, cx| this.audio(audio_key.clone(), cx)),
                         ),
                 ),
             );
@@ -349,15 +388,7 @@ impl CardsView {
                 answer_progress,
             ))
         });
-        let study_target = super::session::StudyTarget {
-            media_id: media_id.clone(),
-            cue_id: (!card.segment_id.is_empty()).then(|| card.segment_id.clone()),
-            position_ms: card
-                .audio_clip_range
-                .as_ref()
-                .map(|r| r.start_ms)
-                .or(Some(card.start_ms)),
-        };
+        let study_target = study_target(example);
         let footer = row()
             .px_6()
             .py_4()
@@ -603,7 +634,7 @@ impl CardsView {
             .as_ref()
             .into_iter()
             .flat_map(|snapshot| &snapshot.cards)
-            .filter(|card| !card.suspended)
+            .filter(|card| !card.suspended && !card.examples.is_empty())
             .filter_map(|card| {
                 surtitle_core::datetime::parse_rfc3339(&card.due_at)
                     .ok()
@@ -711,20 +742,84 @@ impl CardsView {
         }
         cx.notify();
     }
-    fn audio(&mut self, id: String, cx: &mut Context<Self>) {
+    fn audio(&mut self, key: ExampleKey, cx: &mut Context<Self>) {
         if self.editors.read(cx).frozen() {
             return;
         }
         let backend = self.session.read(cx).backend.clone();
         let state = backend.state.clone();
         let host = backend.host.clone();
+        let request = key.clone();
         run(
             &backend,
             cx,
-            async move { commands::playback::play_card_audio(host, &state, id).await },
-            |this, result, _| this.error = result.err(),
+            commands::playback::play_card_audio(
+                host,
+                &state,
+                request.card,
+                request.example,
+                request.generation,
+            ),
+            move |this, result, cx| {
+                if this.review
+                    && (!this.review_active || this.review_current.as_ref() != Some(&key))
+                {
+                    return;
+                }
+                if this.review && result.is_err() {
+                    this.failed_audio.insert(key.example);
+                    let snapshot = this.session.read(cx).snapshot.as_ref();
+                    this.retry_audio = snapshot.and_then(|snapshot| {
+                        let card = snapshot.cards.iter().find(|card| card.id == key.card)?;
+                        let (next, audio) = select_review_example(
+                            card,
+                            this.media_filter.as_deref(),
+                            &snapshot.available_card_audio,
+                            &this.failed_audio,
+                        )?;
+                        audio.then(|| ExampleKey::new(card, next, &snapshot.learning_generation))
+                    });
+                }
+                this.error = result.err();
+            },
         );
     }
+    fn move_example(&mut self, destination: CardDestination, cx: &mut Context<Self>) {
+        let Some(key) = self.moving.clone() else {
+            return;
+        };
+        if self.busy || self.editors.read(cx).frozen() {
+            return;
+        }
+        let backend = self.session.read(cx).backend.clone();
+        let state = backend.state.clone();
+        self.busy = true;
+        run(
+            &backend,
+            cx,
+            async move {
+                commands::cards::move_card_example(
+                    &state,
+                    &key.card,
+                    &key.example,
+                    &destination,
+                    &key.generation,
+                )
+            },
+            |this, result, cx| {
+                this.busy = false;
+                match result {
+                    Ok(()) => {
+                        this.moving = None;
+                        this.error = None;
+                        this.session.update(cx, |session, cx| session.refresh(cx));
+                    }
+                    Err(error) => this.error = Some(error),
+                }
+            },
+        );
+    }
+
     fn form_for(
         &mut self,
         id: String,
@@ -772,10 +867,30 @@ impl CardsView {
             }
         });
     }
-    fn rate(&mut self, id: String, rating: &str, window: &mut Window, cx: &mut Context<Self>) {
+    fn rate(&mut self, key: ExampleKey, rating: &str, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy || self.editors.read(cx).frozen() {
             return;
         }
+        if self.review_current.as_ref() != Some(&key) || !self.revealed {
+            return;
+        }
+        let Some(expected) = self
+            .session
+            .read(cx)
+            .snapshot
+            .as_ref()
+            .filter(|s| s.learning_generation == key.generation)
+            .and_then(|s| {
+                s.cards.iter().find(|card| {
+                    card.id == key.card
+                        && card.due_at == key.due_at
+                        && card.review_count == key.review_count
+                })
+            })
+            .cloned()
+        else {
+            return;
+        };
         self.busy = true;
         // Mouse activation can leave focus on navigation. Only the review's
         // own question, answer, or rating control may hand focus to the next card.
@@ -787,19 +902,20 @@ impl CardsView {
         let rating = rating.to_owned();
         let backend = self.session.read(cx).backend.clone();
         let state = backend.state.clone();
-        let reviewed_id = id.clone();
-        let previous_due = self
-            .session
-            .read(cx)
-            .snapshot
-            .as_ref()
-            .and_then(|snapshot| snapshot.cards.iter().find(|card| card.id == id))
-            .map(|card| card.due_at.clone())
-            .unwrap_or_default();
+        let reviewed_id = key.card;
+        let previous_due = expected.due_at.clone();
         run(
             &backend,
             cx,
-            async move { commands::cards::rate_card_with_receipt(&state, id, rating) },
+            async move {
+                commands::cards::rate_card_with_receipt(
+                    &state,
+                    expected,
+                    key.example,
+                    key.generation,
+                    rating,
+                )
+            },
             move |this, result, cx| {
                 this.busy = false;
                 match result {
@@ -843,7 +959,7 @@ impl CardsView {
                         this.last_undo = None;
                         this.reviewed.remove(&card_id);
                         this.revealed = false;
-                        this.autoplay_card_id = Some(card_id);
+                        this.autoplay_card_id = None;
                         this.focus_after_rating = return_focus;
                         this.session.update(cx, |session, cx| session.refresh(cx));
                     }
@@ -1042,16 +1158,23 @@ impl Render for CardsView {
             .load(std::sync::atomic::Ordering::Acquire);
         if self.last_generation != generation {
             self.last_generation = generation;
+            self.busy = false;
+            self.error = None;
+            self.retry_audio = None;
             self.last_undo = None;
             self.reviewed.clear();
             self.autoplay_card_id = None;
             self.review_current = None;
+            self.moving = None;
+            self.failed_audio.clear();
+            self.revealed = false;
         }
         let snapshot = self.session.read(cx).snapshot.clone();
         let query = self.search.read(cx).value().trim().to_lowercase();
         let now = self.session.read(cx).utc_now();
         let due = move |card: &StudyCard| {
             !card.suspended
+                && !card.examples.is_empty()
                 && surtitle_core::datetime::parse_rfc3339(&card.due_at)
                     .is_ok_and(|date| date <= now)
         };
@@ -1064,14 +1187,14 @@ impl Render for CardsView {
         let media_options: Vec<(String, String)> = {
             let mut map = BTreeMap::new();
             if let Some(s) = snapshot.as_ref() {
-                for card in &s.cards {
+                for example in s.cards.iter().flat_map(|card| &card.examples) {
                     let title = s
                         .media
                         .iter()
-                        .find(|m| m.id == card.media_id)
+                        .find(|m| m.id == example.media_id)
                         .map(|m| m.title.clone())
-                        .unwrap_or_else(|| card.source_title.clone());
-                    map.entry(card.media_id.clone()).or_insert(title);
+                        .unwrap_or_else(|| example.source_title.clone());
+                    map.entry(example.media_id.clone()).or_insert(title);
                 }
             }
             let mut options: Vec<(String, String)> = map.into_iter().collect();
@@ -1087,10 +1210,9 @@ impl Render for CardsView {
                     .language
                     .as_ref()
                     .is_none_or(|language| language == &card.language)
-                    && self
-                        .media_filter
-                        .as_ref()
-                        .is_none_or(|media_id| media_id == &card.media_id);
+                    && self.media_filter.as_ref().is_none_or(|media_id| {
+                        card.examples.iter().any(|e| &e.media_id == media_id)
+                    });
                 if self.review {
                     return matches_scope
                         && due(card)
@@ -1110,10 +1232,15 @@ impl Render for CardsView {
                             &card.example,
                             card.translation.as_deref().unwrap_or(""),
                             card.explanation.as_deref().unwrap_or(""),
-                            &card.source_title,
                         ]
                         .iter()
-                        .any(|text| text.to_lowercase().contains(&query)))
+                        .any(|text| text.to_lowercase().contains(&query))
+                        || card.examples.iter().any(|e| {
+                            e.source_title.to_lowercase().contains(&query)
+                                || e.source_cues
+                                    .iter()
+                                    .any(|cue| cue.text.to_lowercase().contains(&query))
+                        }))
             })
             .cloned()
             .collect();
@@ -1126,18 +1253,42 @@ impl Render for CardsView {
             {
                 self.prompt_focus.focus(window, cx);
             }
-            let current = cards.first().cloned();
+            let current = cards.first().and_then(|card| {
+                let snapshot = snapshot.as_ref()?;
+                let (example, audio) = select_review_example(
+                    card,
+                    self.media_filter.as_deref(),
+                    &snapshot.available_card_audio,
+                    &self.failed_audio,
+                )?;
+                Some((
+                    card,
+                    example,
+                    audio,
+                    ExampleKey::new(card, example, &snapshot.learning_generation),
+                ))
+            });
+            let next_id = current.as_ref().map(|(_, _, _, key)| key.clone());
+            if self.review_current != next_id {
+                self.review_scroll.set_offset(Default::default());
+                self.revealed = false;
+            }
+            self.review_current = next_id;
             let autoplay_enabled = snapshot
                 .as_ref()
                 .is_some_and(|s| s.settings.review_autoplay_audio);
-            if !self.review_active || !autoplay_enabled {
+            let retry_audio = self
+                .retry_audio
+                .take()
+                .is_some_and(|key| Some(&key) == self.review_current.as_ref());
+            if !self.review_active || !(autoplay_enabled || retry_audio) {
                 self.autoplay_card_id = None;
             } else if !disabled && window.is_visible() {
-                if let Some(card) = &current {
-                    if self.autoplay_card_id.as_deref() != Some(card.id.as_str()) {
-                        self.autoplay_card_id = Some(card.id.clone());
-                        if card.audio_path.is_some() {
-                            let id = card.id.clone();
+                if let Some((_, _, has_audio, key)) = &current {
+                    if self.autoplay_card_id.as_ref() != Some(key) {
+                        self.autoplay_card_id = Some(key.clone());
+                        if *has_audio {
+                            let id = key.clone();
                             let entity = cx.entity().downgrade();
                             let handle = window.window_handle();
                             gpui_kit::App::defer(cx, move |cx| {
@@ -1146,7 +1297,10 @@ impl Render for CardsView {
                                     .unwrap_or(false);
                                 if visible {
                                     let _ = entity.update(cx, |this, cx| {
-                                        if this.review_active && !this.busy {
+                                        if this.review_active
+                                            && !this.busy
+                                            && this.review_current.as_ref() == Some(&id)
+                                        {
                                             this.audio(id, cx);
                                         }
                                     });
@@ -1158,12 +1312,6 @@ impl Render for CardsView {
                     self.autoplay_card_id = None;
                 }
             }
-            let next_id = current.as_ref().map(|card| card.id.clone());
-            if self.review_current != next_id {
-                self.review_scroll.set_offset(Default::default());
-                self.revealed = false;
-            }
-            self.review_current = next_id;
             let reviewed_empty = self.reviewed.is_empty();
             let filtered_scope = self.language.is_some() || self.media_filter.is_some();
             let total = self.reviewed.len() + cards.len();
@@ -1205,9 +1353,7 @@ impl Render for CardsView {
             } else {
                 None
             };
-            let current_has_audio = current
-                .as_ref()
-                .is_some_and(|card| card.audio_path.is_some());
+            let current_has_audio = current.as_ref().is_some_and(|(_, _, audio, _)| *audio);
             let mut inner = column()
                 .max_w(px(840.))
                 .mx_auto()
@@ -1380,10 +1526,10 @@ impl Render for CardsView {
                 );
             let compact_review = window.viewport_size().height < px(600.);
             let mut pinned_actions = None;
-            if let Some(card) = current {
+            if let Some((card, example, has_audio, key)) = current {
                 let short = window.viewport_size().height < px(760.);
                 let retention = snapshot.as_ref().map_or(0.9, |s| s.settings.retention);
-                let intervals = surtitle_core::preview_review_intervals(&card, retention, now).ok();
+                let intervals = surtitle_core::preview_review_intervals(card, retention, now).ok();
                 let format_days = |days: u32| -> String {
                     if ja {
                         format!("{days}日")
@@ -1412,7 +1558,7 @@ impl Render for CardsView {
                         .map(|i| format_days(i.easy_days))
                         .unwrap_or_default(),
                 ];
-                let body = self.review_card(&card, self.revealed, disabled, window, cx);
+                let body = self.review_card(card, example, has_audio, disabled, window, cx);
                 inner = inner.child(body);
                 let ratings_progress = super::motion::reveal(
                     (format!("review-ratings-{}", card.id), "reveal"),
@@ -1426,7 +1572,7 @@ impl Render for CardsView {
                     window,
                     cx,
                 );
-                let id = card.id.clone();
+                let id = key;
                 let actions = column()
                         .when(!compact_review, |actions| actions.min_h(px(140.)))
                         .when(compact_review, |actions| actions.w_full().max_w(px(840.)).mx_auto().flex_shrink_0().py_2().border_t_1().border_color(theme.border))
@@ -1649,7 +1795,7 @@ impl Render for CardsView {
                                     return;
                                 }
                             }
-                            "e" => this.open(id, window, cx),
+                            "e" => this.open(id.card, window, cx),
                             "1" if this.revealed => this.rate(id, "again", window, cx),
                             "2" if this.revealed => this.rate(id, "hard", window, cx),
                             "3" if this.revealed => this.rate(id, "good", window, cx),
@@ -1837,10 +1983,9 @@ impl Render for CardsView {
                     self.language
                         .as_ref()
                         .is_none_or(|language| language == &c.language)
-                        && self
-                            .media_filter
-                            .as_ref()
-                            .is_none_or(|media_id| media_id == &c.media_id)
+                        && self.media_filter.as_ref().is_none_or(|media_id| {
+                            c.examples.iter().any(|e| &e.media_id == media_id)
+                        })
                         && due(c)
                 })
                 .count()
@@ -1854,6 +1999,9 @@ impl Render for CardsView {
             window.viewport_size().width
         );
         for card in &cards {
+            for example in &card.examples {
+                key.push_str(&example.id);
+            }
             key.push_str(&format!(
                 "{}:{}:{}:{}:{}:{}:{:?}:{:?}",
                 card.id,
@@ -1897,6 +2045,7 @@ impl Render for CardsView {
         let review_language = self.language.clone();
         let review_media = self.media_filter.clone();
         let expanded = self.expanded.clone();
+        let scoped_media = self.media_filter.clone();
         let review_label = if due_count > 0 {
             format!("{}  {due_count}", t("復習する", "Start review"))
         } else {
@@ -2015,6 +2164,60 @@ impl Render for CardsView {
                                 ),
                         ),
                 );
+        if let Some(moving) = &self.moving
+            && let Some(s) = snapshot.as_ref()
+            && let Some(card) = s.cards.iter().find(|card| card.id == moving.card)
+            && let Some(example) = card.examples.iter().find(|e| e.id == moving.example)
+        {
+            let handle = cx.entity().downgrade();
+            let picker = destination_picker(
+                &self.destination_search,
+                &s.cards,
+                &card.language,
+                Some(&card.id),
+                disabled,
+                ja,
+                cx,
+                move |id, _, cx| {
+                    let _ = handle.update(cx, |this, cx| {
+                        this.move_example(CardDestination::Existing(id), cx)
+                    });
+                },
+            );
+            inner = inner.child(
+                column()
+                    .gap_2()
+                    .child(section_title(t("用例の移動先", "Move example to")))
+                    .child(muted(
+                        example
+                            .original_text()
+                            .unwrap_or_else(|| example.source_title.clone()),
+                    ))
+                    .child(picker)
+                    .child(
+                        row()
+                            .gap_2()
+                            .child(
+                                button("move-example-new")
+                                    .accessibility_id("move-example-new")
+                                    .disabled(disabled)
+                                    .label(t("新しいカードに分ける", "Move to a new card"))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.move_example(CardDestination::New, cx)
+                                    })),
+                            )
+                            .child(
+                                button("cancel-example-move")
+                                    .label(t("キャンセル", "Cancel"))
+                                    .disabled(disabled)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.moving = None;
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
+            );
+        }
         if cards.is_empty() {
             let library = self.session.clone();
             inner = inner.child(
@@ -2087,7 +2290,6 @@ impl Render for CardsView {
                     let edit_view = view.clone();
                     let edit_id = id.clone();
                     let audio_view = view.clone();
-                    let audio_id = id.clone();
                     let detail_view = view.clone();
                     let detail_id = id.clone();
                     let actions_view = view.clone();
@@ -2133,27 +2335,35 @@ impl Render for CardsView {
                             )
                         });
                     let source = model.clone();
-                    let media_id = card.media_id.clone();
-                    let media = snapshot
+                    let snapshot = snapshot
                         .as_ref()
-                        .and_then(|s| s.media.iter().find(|m| m.id == media_id));
-                    let title =
-                        media.map_or_else(|| card.source_title.clone(), |m| m.title.clone());
+                        .expect("a listed card belongs to the snapshot");
+                    let example = card
+                        .examples
+                        .iter()
+                        .find(|e| scoped_media.as_ref().is_none_or(|id| &e.media_id == id));
+                    let media =
+                        example.and_then(|e| snapshot.media.iter().find(|m| m.id == e.media_id));
+                    let title = media
+                        .map(|m| m.title.clone())
+                        .or_else(|| example.map(|e| e.source_title.clone()))
+                        .unwrap_or_default();
                     let available = media.is_some();
+                    let audio_id = card
+                        .examples
+                        .iter()
+                        .find(|e| {
+                            scoped_media.as_ref().is_none_or(|id| &e.media_id == id)
+                                && snapshot.available_card_audio.contains(&e.id)
+                        })
+                        .map(|e| ExampleKey::new(card, e, &snapshot.learning_generation));
                     let is_due = due(card);
-                    let study_target = super::session::StudyTarget {
-                        media_id: media_id.clone(),
-                        cue_id: (!card.segment_id.is_empty()).then(|| card.segment_id.clone()),
-                        position_ms: card
-                            .audio_clip_range
+                    let first_target = example.map(study_target);
+                    let has_details = !card.examples.is_empty()
+                        || card
+                            .translation
                             .as_ref()
-                            .map(|r| r.start_ms)
-                            .or(Some(card.start_ms)),
-                    };
-                    let has_details = card
-                        .translation
-                        .as_ref()
-                        .is_some_and(|text| !text.trim().is_empty())
+                            .is_some_and(|text| !text.trim().is_empty())
                         || card
                             .explanation
                             .as_ref()
@@ -2214,10 +2424,12 @@ impl Render for CardsView {
                                                 .icon(IconName::Volume2)
                                                 .label(t("原音を聴く", "Listen"))
                                                 .accessibility_id(format!("card-audio-{}", card.id))
-                                                .disabled(disabled || card.audio_path.is_none())
+                                                .disabled(disabled || audio_id.is_none())
                                                 .on_click(move |_, _, cx| {
                                                     let _ = audio_view.update(cx, |this, cx| {
-                                                        this.audio(audio_id.clone(), cx)
+                                                        if let Some(key) = &audio_id {
+                                                            this.audio(key.clone(), cx)
+                                                        }
                                                     });
                                                 }),
                                         )
@@ -2291,7 +2503,11 @@ impl Render for CardsView {
                                             IconName::ChevronDown
                                         })
                                         .text_color(cx.theme().primary)
-                                        .label(t("訳・解説", "Translation and notes"))
+                                        .label(if ja {
+                                            format!("用例・訳・解説 ({})", card.examples.len())
+                                        } else {
+                                            format!("Examples and notes ({})", card.examples.len())
+                                        })
                                         .accessibility_id(format!("card-details-{}", card.id))
                                         .on_click(move |_, _, cx| {
                                             let _ = detail_view.update(cx, |this, cx| {
@@ -2336,6 +2552,92 @@ impl Render for CardsView {
                                 );
                             }
                         }
+                        for (example_ix, example) in card.examples.iter().enumerate() {
+                            let key = ExampleKey::new(card, example, &snapshot.learning_generation);
+                            let move_key = key.clone();
+                            let move_view = view.clone();
+                            let audio_view = view.clone();
+                            let target = study_target(example);
+                            let session = model.clone();
+                            let media = snapshot.media.iter().find(|m| m.id == example.media_id);
+                            let title = media
+                                .map_or_else(|| example.source_title.clone(), |m| m.title.clone());
+                            details = details.child(
+                                column()
+                                    .gap_1()
+                                    .child(div().child(example.original_text().unwrap_or_else(
+                                        || {
+                                            t(
+                                                "場面の原文は記録されていません",
+                                                "No original text was recorded",
+                                            )
+                                            .into()
+                                        },
+                                    )))
+                                    .child(
+                                        row()
+                                            .flex_wrap()
+                                            .gap_1()
+                                            .child(
+                                                compact_button(("example-source", example_ix))
+                                                    .label(title)
+                                                    .disabled(disabled || media.is_none())
+                                                    .accessibility_id(format!(
+                                                        "example-source-{}",
+                                                        example.id
+                                                    ))
+                                                    .on_click(move |_, _, cx| {
+                                                        session.update(cx, |s, cx| {
+                                                            s.open_study_at(target.clone(), cx)
+                                                        })
+                                                    }),
+                                            )
+                                            .child(
+                                                compact_button(("example-audio", example_ix))
+                                                    .label(t("原音を聴く", "Listen"))
+                                                    .accessibility_id(format!(
+                                                        "example-audio-{}",
+                                                        example.id
+                                                    ))
+                                                    .disabled(
+                                                        disabled
+                                                            || !snapshot
+                                                                .available_card_audio
+                                                                .contains(&example.id),
+                                                    )
+                                                    .on_click(move |_, _, cx| {
+                                                        let _ = audio_view
+                                                            .update(cx, |this, cx| {
+                                                                this.audio(key.clone(), cx)
+                                                            });
+                                                    }),
+                                            )
+                                            .child(
+                                                compact_button(("example-move", example_ix))
+                                                    .label(t("用例を移動", "Move example"))
+                                                    .accessibility_id(format!(
+                                                        "example-move-{}",
+                                                        example.id
+                                                    ))
+                                                    .disabled(disabled)
+                                                    .on_click(move |_, window, cx| {
+                                                        let _ = move_view.update(cx, |this, cx| {
+                                                            this.moving = Some(move_key.clone());
+                                                            this.destination_search
+                                                                .update(cx, |s, cx| {
+                                                                    s.set_value("", window, cx)
+                                                                });
+                                                            this.destination_search
+                                                                .read(cx)
+                                                                .focus_handle(cx)
+                                                                .focus(window, cx);
+                                                            cx.notify();
+                                                        });
+                                                    }),
+                                            ),
+                                    ),
+                            );
+                        }
                         article = article.child(super::motion_controls::reveal_vertical(
                             details,
                             details_progress,
@@ -2348,18 +2650,23 @@ impl Render for CardsView {
                                 .flex_wrap()
                                 .mt_2()
                                 .gap_4()
-                                .child(
-                                    button(("card-source", index))
-                                        .ghost()
-                                        .icon(IconName::BookOpen)
-                                        .label(title)
-                                        .accessibility_id(format!("card-source-{}", card.id))
-                                        .disabled(disabled || !available)
-                                        .on_click(move |_, _, cx| {
-                                            let target = study_target.clone();
-                                            source.update(cx, |s, cx| s.open_study_at(target, cx))
-                                        }),
-                                )
+                                .when(first_target.is_some(), |footer| {
+                                    footer.child(
+                                        button(("card-source", index))
+                                            .ghost()
+                                            .icon(IconName::BookOpen)
+                                            .label(title)
+                                            .accessibility_id(format!("card-source-{}", card.id))
+                                            .disabled(disabled || !available)
+                                            .on_click(move |_, _, cx| {
+                                                if let Some(target) = &first_target {
+                                                    source.update(cx, |s, cx| {
+                                                        s.open_study_at(target.clone(), cx)
+                                                    })
+                                                }
+                                            }),
+                                    )
+                                })
                                 .child(
                                     row()
                                         .gap_2()
@@ -2367,6 +2674,8 @@ impl Render for CardsView {
                                         .child(phrase_badge(
                                             if card.suspended {
                                                 t("復習を停止中", "Reviews suspended")
+                                            } else if card.examples.is_empty() {
+                                                t("用例なし", "No examples")
                                             } else if is_due {
                                                 t("復習の時間", "Ready to review")
                                             } else {

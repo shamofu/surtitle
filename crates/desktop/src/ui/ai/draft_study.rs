@@ -896,6 +896,8 @@ struct SelectionEditor {
     end: Entity<InputState>,
     text: Entity<TextareaState>,
     card_key: Option<EditorKey>,
+    choosing_card: bool,
+    card_search: Entity<InputState>,
     card_fields: BTreeMap<&'static str, Entity<TextareaState>>,
     model_form: Entity<ModelForm>,
     model_continuation: crate::application::continuations::AiContinuation,
@@ -940,7 +942,9 @@ impl SelectionEditor {
         });
         let text =
             cx.new(|cx| TextareaState::new(window, cx).default_value(bookmark.data.text.clone()));
-        let mut subscriptions = vec![];
+        let card_search = cx.new(|cx| InputState::new(window, cx));
+        let mut subscriptions =
+            vec![cx.subscribe(&card_search, |_, _, _: &InputEditsEvent, cx| cx.notify())];
         let (provider, configuration) = session
             .read(cx)
             .snapshot
@@ -1165,6 +1169,8 @@ impl SelectionEditor {
             end,
             text,
             card_key: key,
+            choosing_card: false,
+            card_search,
             card_fields,
             model_form,
             model_continuation,
@@ -1420,8 +1426,8 @@ impl SelectionEditor {
             },
         );
     }
-    fn save_card(&mut self, cx: &mut Context<Self>) {
-        if !self.confirmed(cx) {
+    fn save_card(&mut self, destination: surtitle_core::CardDestination, cx: &mut Context<Self>) {
+        if self.frozen(cx) || !self.confirmed(cx) {
             return;
         }
         let Some(key) = self.card_key.clone() else {
@@ -1436,7 +1442,9 @@ impl SelectionEditor {
         let f = &view.fields;
         let term = f.get("term").cloned().unwrap_or_default();
         let meaning = f.get("meaning").cloned().unwrap_or_default();
-        if term.trim().is_empty() || meaning.trim().is_empty() {
+        if destination == surtitle_core::CardDestination::New
+            && (term.trim().is_empty() || meaning.trim().is_empty())
+        {
             self.notice = None;
             self.error = Some(localized(
                 cx,
@@ -1468,8 +1476,13 @@ impl SelectionEditor {
             cx,
             async move {
                 flush.await?;
-                commands::transcript_study::save_draft_selection_card(&state, request, operation)
-                    .await
+                commands::transcript_study::save_draft_selection_card(
+                    &state,
+                    request,
+                    destination,
+                    operation,
+                )
+                .await
             },
             move |this, _, cx| {
                 this.editors
@@ -1855,17 +1868,51 @@ impl Render for SelectionEditor {
                 content = content.child(Alert::error("bookmark-card-error", error.clone()).small());
             }
         }
+        if self.choosing_card
+            && let Some(snapshot) = &self.session.read(cx).snapshot
+            && let Some(media) = snapshot
+                .media
+                .iter()
+                .find(|m| m.id == self.bookmark.data.media_id)
+        {
+            let editor = cx.entity().downgrade();
+            content = content.child(crate::ui::cards::destination_picker(
+                &self.card_search,
+                &snapshot.cards,
+                &media.learning_language,
+                None,
+                frozen || !confirmed || !ready,
+                self.session.read(cx).text("ja", "en") == "ja",
+                cx,
+                move |id, _, cx| {
+                    let _ = editor.update(cx, |this, cx| {
+                        this.save_card(surtitle_core::CardDestination::Existing(id), cx);
+                    });
+                },
+            ));
+        }
         content = content.child(model_form).child(
             row()
                 .child(
                     Button::new("save-bookmark-card")
                         .primary()
+                        .label(localized(cx, "新しいカードにする / Create new card"))
+                        .disabled(frozen || !confirmed || !ready)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.save_card(surtitle_core::CardDestination::New, cx)
+                        })),
+                )
+                .child(
+                    Button::new("attach-bookmark-example")
                         .label(localized(
                             cx,
-                            "カードと選択範囲の音声を保存 / Save card and excerpt audio",
+                            "既存カードに用例を追加 / Add example to existing card",
                         ))
                         .disabled(frozen || !confirmed || !ready)
-                        .on_click(cx.listener(|this, _, _, cx| this.save_card(cx))),
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.choosing_card = !this.choosing_card;
+                            cx.notify();
+                        })),
                 )
                 .child(
                     Button::new("estimate-bookmark-ai")

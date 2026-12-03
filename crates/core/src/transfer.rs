@@ -8,6 +8,8 @@ use std::{
 };
 use zip::{ZipArchive, ZipWriter, write::SimpleFileOptions};
 
+pub const ARCHIVE_VERSION: u32 = 4;
+const MAX_EXAMPLES: usize = 1_000_000;
 const MAX_JSON: u64 = 256 * 1024 * 1024;
 const MAX_AUDIO: u64 = 64 * 1024 * 1024;
 const MAX_TOTAL: u64 = 8 * 1024 * 1024 * 1024;
@@ -94,7 +96,7 @@ impl Drop for PendingExport {
 
 pub fn validate(a: &LearningArchive) -> Result<()> {
     ensure!(
-        a.format == "surtitle.learning" && matches!(a.schema_version, 1..=3),
+        a.format == "surtitle.learning" && a.schema_version == ARCHIVE_VERSION,
         "unsupported backup format"
     );
     ensure!(
@@ -204,38 +206,30 @@ pub fn validate(a: &LearningArchive) -> Result<()> {
         crate::store::validate_segment(s)?;
         ensure!(media.contains(&s.media_id), "orphan subtitle");
     }
+    let mut example_ids = HashSet::new();
+    let mut capture_keys = HashSet::new();
     for c in &a.cards {
-        if let Some(range) = c.audio_clip_range {
-            range.validate_source(c.start_ms, c.end_ms)?;
-        }
-        ensure!(c.source_cues.len() <= 64, "too many card source subtitles");
-        unique(c.source_cues.iter().map(|s| s.id.as_str()).collect())?;
-        for source in &c.source_cues {
-            crate::store::validate_segment(source)?;
+        for example in &c.examples {
             ensure!(
-                source.media_id == c.media_id && crate::is_usable_subtitle_status(&source.status),
-                "invalid card source subtitle"
+                example_ids.len() < MAX_EXAMPLES
+                    && !example.id.is_empty()
+                    && example.id.len() < 256
+                    && example_ids.insert(&example.id),
+                "Too many examples or duplicate example ID"
             );
-        }
-        if let Some(first) = c.source_cues.first() {
-            let source_start_ms = c.source_cues.iter().map(|s| s.start_ms).min().unwrap();
-            let source_end_ms = c.source_cues.iter().map(|s| s.end_ms).max().unwrap();
-            let block_subset = c.source_cues.len() == 1
-                && first.timing_precision == "source_block"
-                && c.start_ms >= first.start_ms
-                && c.end_ms <= first.end_ms
-                && c.start_ms < c.end_ms
-                && c.end_ms - c.start_ms <= 180_000;
+            let key = &example.capture_key;
             ensure!(
-                first.id == c.segment_id
-                    && (block_subset
-                        || ((source_start_ms == c.start_ms || first.start_ms == c.start_ms)
-                            && source_end_ms == c.end_ms
-                            && c.start_ms < c.end_ms
-                            && c.end_ms - c.start_ms <= 180_000)),
-                "card source range mismatch"
+                !key.is_empty() && key.len() <= 4096 && capture_keys.insert(key),
+                "Invalid or duplicate captured example"
             );
+            validate_example(example)?;
         }
+        ensure!(
+            c.last_reviewed_example_id
+                .as_ref()
+                .is_none_or(|id| c.examples.iter().any(|e| &e.id == id)),
+            "Review cursor references an example outside its card"
+        );
         ensure!(
             !c.term.trim().is_empty() && c.term.len() < 4096 && c.meaning.len() < 64 * 1024,
             "invalid card"
@@ -266,6 +260,57 @@ pub fn validate(a: &LearningArchive) -> Result<()> {
     Ok(())
 }
 
+fn validate_example(example: &CardExample) -> Result<()> {
+    crate::datetime::parse_rfc3339(&example.saved_at)?;
+    ensure!(
+        !example.media_id.is_empty()
+            && example.media_id.len() < 256
+            && (1..=64).contains(&example.source_cues.len()),
+        "Invalid example source"
+    );
+    if let Some(range) = example.audio_clip_range {
+        range.validate_source(example.start_ms, example.end_ms)?;
+    }
+    let mut ids = HashSet::new();
+    for cue in &example.source_cues {
+        crate::store::validate_segment(cue)?;
+        ensure!(
+            !cue.id.is_empty()
+                && cue.id.len() < 256
+                && ids.insert(&cue.id)
+                && cue.media_id == example.media_id
+                && crate::is_usable_subtitle_status(&cue.status),
+            "Invalid example source subtitle"
+        );
+    }
+    let first = &example.source_cues[0];
+    let start = example
+        .source_cues
+        .iter()
+        .map(|cue| cue.start_ms)
+        .min()
+        .unwrap();
+    let end = example
+        .source_cues
+        .iter()
+        .map(|cue| cue.end_ms)
+        .max()
+        .unwrap();
+    let contained = if example.source_cues.len() == 1 && first.timing_precision == "source_block" {
+        example.start_ms >= start && example.end_ms <= end
+    } else {
+        example.start_ms == start && example.end_ms == end
+    };
+    ensure!(
+        contained
+            && first.id == example.segment_id
+            && example.start_ms < example.end_ms
+            && example.end_ms - example.start_ms <= 180_000,
+        "Example source range mismatch"
+    );
+    Ok(())
+}
+
 pub fn export_json(archive: &LearningArchive, path: &Path) -> Result<()> {
     export_json_with_limits(archive, path, EXPORT_LIMITS)
 }
@@ -276,7 +321,6 @@ fn export_json_with_limits(
 ) -> Result<()> {
     validate(archive)?;
     let mut portable = archive.clone();
-    portable.schema_version = 3;
     portable.editor_drafts = portable
         .editor_drafts
         .iter()
@@ -288,8 +332,8 @@ fn export_json_with_limits(
         .map(DraftStudySelection::detached)
         .collect();
     // No arbitrary machine-local file can be reactivated through a backup.
-    for card in &mut portable.cards {
-        card.audio_path = None;
+    for example in portable.cards.iter_mut().flat_map(|c| &mut c.examples) {
+        example.audio_path = None;
     }
     let mut pending = PendingExport::create(path)?;
     serde_json::to_writer_pretty(
@@ -315,7 +359,6 @@ fn export_zip_with_limits(
 ) -> Result<()> {
     validate(archive)?;
     let mut portable = archive.clone();
-    portable.schema_version = 3;
     portable.editor_drafts = portable
         .editor_drafts
         .iter()
@@ -326,22 +369,12 @@ fn export_zip_with_limits(
         .iter()
         .map(DraftStudySelection::detached)
         .collect();
-    let audio_context = |card: &StudyCard| {
+    let audio_context = |term: &str, card_id: &str, example_id: &str| {
         format!(
-            "Saved audio for card '{}' ({}) is unavailable or invalid; restore its clip before creating an audio backup",
-            card.term, card.id,
+            "Saved audio for example {example_id} of card '{term}' ({card_id}) is unavailable or invalid; restore its clip before creating an audio backup",
         )
     };
-    let root = portable
-        .cards
-        .iter()
-        .find(|card| card.audio_path.is_some())
-        .map(|card| {
-            audio_root
-                .canonicalize()
-                .with_context(|| audio_context(card))
-        })
-        .transpose()?;
+    let mut root = None;
     let mut pending = PendingExport::create(path)?;
     let mut zip = ZipWriter::new(pending.file.as_mut().context("export file is closed")?);
     let options = SimpleFileOptions::default()
@@ -349,9 +382,14 @@ fn export_zip_with_limits(
         .unix_permissions(0o600);
     let mut total = 0u64;
     for card in &mut portable.cards {
-        let source = card.audio_path.take();
-        if let Some(source) = source {
-            let context = audio_context(card);
+        for example in &mut card.examples {
+            let Some(source) = example.audio_path.take() else {
+                continue;
+            };
+            let context = audio_context(&card.term, &card.id, &example.id);
+            if root.is_none() {
+                root = Some(audio_root.canonicalize().with_context(|| context.clone())?);
+            }
             let source = Path::new(&source)
                 .canonicalize()
                 .with_context(|| context.clone())?;
@@ -400,7 +438,7 @@ fn export_zip_with_limits(
                 "{context}: size changed during export"
             );
             total = total.checked_add(copied).context("archive size overflow")?;
-            card.audio_path = Some(name);
+            example.audio_path = Some(name);
         }
     }
     zip.start_file("learning.json", options)?;
@@ -429,7 +467,7 @@ pub fn read_archive(path: &Path) -> Result<LearningArchive> {
         .is_some_and(|e| e.eq_ignore_ascii_case("zip"));
     let mut archive: LearningArchive = if is_zip {
         let mut zip = ZipArchive::new(File::open(path)?)?;
-        ensure!(zip.len() <= 1_000_001, "too many archive entries");
+        ensure!(zip.len() <= MAX_EXAMPLES + 1, "too many archive entries");
         let mut total = 0u64;
         let mut names = HashSet::new();
         for i in 0..zip.len() {
@@ -462,23 +500,23 @@ pub fn read_archive(path: &Path) -> Result<LearningArchive> {
             ensure!(total <= MAX_TOTAL, "archive exceeds size limit");
         }
         let entry = zip.by_name("learning.json")?;
-        let parsed: LearningArchive = serde_json::from_reader(entry.take(MAX_JSON + 1))?;
-        for card in &parsed.cards {
-            if let Some(audio) = &card.audio_path {
+        let parsed: LearningArchive = decode_archive(entry)?;
+        for example in parsed.cards.iter().flat_map(|c| &c.examples) {
+            if let Some(audio) = &example.audio_path {
                 ensure!(
-                    valid_audio_name(audio) && names.contains(audio),
-                    "missing or invalid card audio"
+                    valid_audio_name(audio) && names.remove(audio),
+                    "Missing, shared or invalid example audio"
                 );
             }
         }
+        ensure!(names.len() == 1, "Unreferenced audio in learning backup");
         parsed
     } else {
         ensure!(path.metadata()?.len() <= MAX_JSON, "backup too large");
-        let mut parsed: LearningArchive =
-            serde_json::from_reader(File::open(path)?.take(MAX_JSON + 1))?;
+        let mut parsed: LearningArchive = decode_archive(File::open(path)?)?;
         // JSON contains no audio payload: never trust an arbitrary path from another machine.
-        for card in &mut parsed.cards {
-            card.audio_path = None;
+        for example in parsed.cards.iter_mut().flat_map(|c| &mut c.examples) {
+            example.audio_path = None;
         }
         parsed
     };
@@ -496,10 +534,16 @@ pub fn read_archive(path: &Path) -> Result<LearningArchive> {
     Ok(archive)
 }
 
+fn decode_archive(reader: impl Read) -> Result<LearningArchive> {
+    serde_json::from_reader(reader.take(MAX_JSON + 1)).with_context(|| {
+        format!("Invalid learning backup; expected surtitle.learning version {ARCHIVE_VERSION}")
+    })
+}
+
 fn valid_audio_name(name: &str) -> bool {
     name.strip_prefix("audio/")
         .and_then(|s| s.strip_suffix(".wav"))
-        .is_some_and(|s| uuid::Uuid::parse_str(s).is_ok())
+        .is_some_and(|s| uuid::Uuid::parse_str(s).is_ok_and(|id| id.to_string() == s))
 }
 
 /// Extracts to a new independent directory. Caller restores DB only after this succeeds.
@@ -510,12 +554,17 @@ pub fn materialize_audio(
 ) -> Result<PathBuf> {
     let target = audio_root.join(format!("restore-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&target)?;
-    if !archive.cards.iter().any(|c| c.audio_path.is_some()) {
+    if !archive
+        .cards
+        .iter()
+        .flat_map(|c| &c.examples)
+        .any(|e| e.audio_path.is_some())
+    {
         return Ok(target);
     }
     let mut zip = ZipArchive::new(File::open(path)?)?;
-    for card in &mut archive.cards {
-        if let Some(name) = card.audio_path.take() {
+    for example in archive.cards.iter_mut().flat_map(|c| &mut c.examples) {
+        if let Some(name) = example.audio_path.take() {
             ensure!(valid_audio_name(&name), "unsafe audio path");
             let destination =
                 target.join(Path::new(&name).file_name().context("missing filename")?);
@@ -528,7 +577,7 @@ pub fn materialize_audio(
                 "card audio too large"
             );
             output.sync_all()?;
-            card.audio_path = Some(destination.to_string_lossy().into_owned());
+            example.audio_path = Some(destination.to_string_lossy().into_owned());
         }
     }
     Ok(target)
@@ -537,9 +586,8 @@ pub fn materialize_audio(
 pub fn export_delimited(cards: &[StudyCard], separator: char) -> String {
     fn field(value: &str) -> String {
         // Spreadsheet consumers must not interpret user or model text as formulas.
-        let value = if value
-            .trim_start()
-            .starts_with(['=', '+', '-', '@', '\t', '\r'])
+        let value = if value.starts_with(['\t', '\r'])
+            || value.trim_start().starts_with(['=', '+', '-', '@'])
         {
             format!("'{value}")
         } else {
@@ -560,28 +608,45 @@ pub fn export_delimited(cards: &[StudyCard], separator: char) -> String {
             "start_ms",
             "end_ms",
             "due_at",
+            "card_id",
+            "example_id",
+            "source_text",
         ]
         .join(&sep),
     ];
     for c in cards {
-        out.push(
-            [
-                c.term.clone(),
-                c.meaning.clone(),
-                c.example.clone(),
-                c.translation.clone().unwrap_or_default(),
-                c.explanation.clone().unwrap_or_default(),
-                c.language.clone(),
-                c.source_title.clone(),
-                c.start_ms.to_string(),
-                c.end_ms.to_string(),
-                c.due_at.clone(),
-            ]
-            .iter()
-            .map(|s| field(s))
-            .collect::<Vec<_>>()
-            .join(&sep),
-        );
+        let mut write_row = |example: Option<&CardExample>| {
+            out.push(
+                [
+                    c.term.clone(),
+                    c.meaning.clone(),
+                    c.example.clone(),
+                    c.translation.clone().unwrap_or_default(),
+                    c.explanation.clone().unwrap_or_default(),
+                    c.language.clone(),
+                    example.map(|e| e.source_title.clone()).unwrap_or_default(),
+                    example.map(|e| e.start_ms.to_string()).unwrap_or_default(),
+                    example.map(|e| e.end_ms.to_string()).unwrap_or_default(),
+                    c.due_at.clone(),
+                    c.id.clone(),
+                    example.map(|e| e.id.clone()).unwrap_or_default(),
+                    example
+                        .and_then(CardExample::original_text)
+                        .unwrap_or_default(),
+                ]
+                .iter()
+                .map(|s| field(s))
+                .collect::<Vec<_>>()
+                .join(&sep),
+            );
+        };
+        if c.examples.is_empty() {
+            write_row(None);
+        } else {
+            for example in &c.examples {
+                write_row(Some(example));
+            }
+        }
     }
     out.join("\r\n") + "\r\n"
 }
@@ -665,7 +730,7 @@ mod tests {
     fn clip_context_roundtrips_without_changing_source_and_invalid_ranges_fail() {
         let (dir, db) = setup();
         let mut archive = db.archive().unwrap();
-        archive.cards[0].audio_clip_range = Some(crate::AudioClipRange {
+        archive.cards[0].examples[0].audio_clip_range = Some(crate::AudioClipRange {
             start_ms: 850,
             end_ms: 2150,
         });
@@ -673,18 +738,25 @@ mod tests {
         export_json(&archive, &destination).unwrap();
         let restored = read_archive(&destination).unwrap();
         assert_eq!(
-            restored.cards[0].audio_clip_range,
-            archive.cards[0].audio_clip_range
+            restored.cards[0].examples[0].audio_clip_range,
+            archive.cards[0].examples[0].audio_clip_range
         );
         assert_eq!(
-            (restored.cards[0].start_ms, restored.cards[0].end_ms),
+            (
+                restored.cards[0].examples[0].start_ms,
+                restored.cards[0].examples[0].end_ms
+            ),
             (1000, 2000)
         );
         assert_eq!(
-            serde_json::to_value(&restored.cards[0].source_cues).unwrap(),
-            serde_json::to_value(&archive.cards[0].source_cues).unwrap()
+            serde_json::to_value(&restored.cards[0].examples[0].source_cues).unwrap(),
+            serde_json::to_value(&archive.cards[0].examples[0].source_cues).unwrap()
         );
-        archive.cards[0].audio_clip_range.as_mut().unwrap().start_ms = 1001;
+        archive.cards[0].examples[0]
+            .audio_clip_range
+            .as_mut()
+            .unwrap()
+            .start_ms = 1001;
         assert!(validate(&archive).is_err());
     }
 
@@ -716,7 +788,7 @@ mod tests {
         std::fs::write(&outside, b"owned source clip").unwrap();
         for path in [audio.join("missing.wav"), audio.clone(), outside.clone()] {
             let mut archive = db.archive().unwrap();
-            archive.cards[0].audio_path = Some(path.to_string_lossy().into_owned());
+            archive.cards[0].examples[0].audio_path = Some(path.to_string_lossy().into_owned());
             let original = serde_json::to_vec(&archive).unwrap();
             let error = failed_export_preserves_destinations(dir.path(), "zip", |destination| {
                 export_zip(&archive, &audio, destination)
@@ -772,7 +844,7 @@ mod tests {
         let samples = vec![0u8; 1024];
         std::fs::write(&clip, &samples).unwrap();
         let mut archive = db.archive().unwrap();
-        archive.cards[0].audio_path = Some(clip.to_string_lossy().into_owned());
+        archive.cards[0].examples[0].audio_path = Some(clip.to_string_lossy().into_owned());
         let reference = dir.path().join("reference.zip");
         export_zip(&archive, &audio, &reference).unwrap();
         let mut zip = ZipArchive::new(File::open(&reference).unwrap()).unwrap();
@@ -811,7 +883,7 @@ mod tests {
         assert_eq!(restored.cards.len(), 1);
         let mut zip = ZipArchive::new(File::open(destination).unwrap()).unwrap();
         let mut actual = Vec::new();
-        zip.by_name(restored.cards[0].audio_path.as_ref().unwrap())
+        zip.by_name(restored.cards[0].examples[0].audio_path.as_ref().unwrap())
             .unwrap()
             .read_to_end(&mut actual)
             .unwrap();
@@ -1123,6 +1195,181 @@ mod tests {
         );
     }
     #[test]
+    fn restores_and_exports_all_examples_with_independent_audio_and_shared_history() {
+        let (dir, mut db) = setup();
+        let audio = dir.path().join("audio");
+        std::fs::create_dir(&audio).unwrap();
+        let first_clip = audio.join("first.wav");
+        let second_clip = audio.join("second.wav");
+        std::fs::write(&first_clip, b"first audio").unwrap();
+        std::fs::write(&second_clip, b"second audio").unwrap();
+        let mut card = db.list_cards().unwrap().remove(0);
+        card.example = "Edited example.".into();
+        card.examples[0].audio_path = Some(first_clip.to_string_lossy().into_owned());
+        db.put_card(&card).unwrap();
+
+        let mut media = db.media("m").unwrap();
+        media.id = "other".into();
+        media.title = "Second work".into();
+        db.put_media(&media).unwrap();
+        let cues = crate::subtitles::parse(
+            "1\n00:00:03,000 --> 00:00:04,000\nSecond original.",
+            "other",
+        )
+        .unwrap();
+        db.set_segments("other", &cues).unwrap();
+        let request = SaveCard {
+            media_id: media.id.clone(),
+            segment_id: cues[0].id.clone(),
+            source_cue_ids: vec![],
+            source_range: None,
+            term: card.term.clone(),
+            meaning: card.meaning.clone(),
+            example: String::new(),
+            translation: None,
+            explanation: None,
+        };
+        db.promote_card_with_source_snapshot(
+            &request,
+            &db.card_source_snapshot(&request).unwrap(),
+            Some(second_clip.to_string_lossy().into_owned()),
+            None,
+            None,
+            &CardDestination::Existing(card.id.clone()),
+        )
+        .unwrap();
+        db.rate_card(&card.id, "good", 0.9, time::OffsetDateTime::now_utc())
+            .unwrap();
+        db.remove_media("other").unwrap();
+        let archive = db.archive().unwrap();
+        let card = &archive.cards[0];
+        let examples = &card.examples;
+        assert_eq!(examples.len(), 2);
+        let json = dir.path().join("portable.json");
+        export_json(&archive, &json).unwrap();
+        let restored = read_archive(&json).unwrap();
+        assert!(
+            restored.cards[0]
+                .examples
+                .iter()
+                .all(|e| e.audio_path.is_none())
+        );
+        assert_eq!(
+            restored.cards[0].examples[1].original_text().as_deref(),
+            Some("Second original.")
+        );
+        assert_eq!(
+            restored.cards[0].last_reviewed_example_id,
+            card.last_reviewed_example_id
+        );
+        assert_eq!(restored.reviews[0].card_id, card.id);
+        let zip = dir.path().join("portable.zip");
+        export_zip(&archive, &audio, &zip).unwrap();
+        let mut restored = read_archive(&zip).unwrap();
+        materialize_audio(&zip, &mut restored, &audio).unwrap();
+        db.restore(&restored, &dir.path().join("before.sqlite"))
+            .unwrap();
+        let restored = db.card(&card.id).unwrap();
+        assert_eq!(restored.review_count, 1);
+        assert_eq!(
+            restored.last_reviewed_example_id,
+            card.last_reviewed_example_id
+        );
+        for ((actual, expected), bytes) in restored
+            .examples
+            .iter()
+            .zip(examples)
+            .zip([b"first audio".as_slice(), b"second audio"])
+        {
+            assert_eq!(actual.id, expected.id);
+            assert_eq!(actual.original_text(), expected.original_text());
+            assert_eq!(
+                std::fs::read(actual.audio_path.as_ref().unwrap()).unwrap(),
+                bytes
+            );
+        }
+        for separator in [',', '\t'] {
+            let csv = export_delimited(&archive.cards, separator);
+            let lines: Vec<_> = csv.lines().collect();
+            assert_eq!(lines.len(), 3);
+            assert!(
+                lines[0].ends_with(
+                    &["card_id", "example_id", "source_text"].join(&separator.to_string())
+                )
+            );
+            for (row, example) in lines[1..].iter().zip(examples) {
+                assert!(row.contains(&format!("\"{}\"", card.id)));
+                assert!(row.contains(&format!("\"{}\"", example.id)));
+                assert!(row.contains("\"Edited example.\""));
+                assert!(row.ends_with(&format!("\"{}\"", example.original_text().unwrap())));
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_development_archives_without_changing_the_archive_or_store() {
+        let (dir, mut db) = setup();
+        let before = stored_rows(&db);
+        let mut archive = db.archive().unwrap();
+        for version in [1, 2, 3, ARCHIVE_VERSION + 1] {
+            archive.schema_version = version;
+            let backup = dir.path().join("untouched.sqlite");
+            assert!(db.restore(&archive, &backup).is_err());
+            assert!(!backup.exists());
+            let mut document = serde_json::to_value(&archive).unwrap();
+            let card = document["cards"][0].as_object_mut().unwrap();
+            card.remove("examples");
+            card.insert("sourceCues".into(), serde_json::json!([]));
+            let json = dir.path().join("development.json");
+            let zip = dir.path().join("development.zip");
+            let content = serde_json::to_vec(&document).unwrap();
+            std::fs::write(&json, &content).unwrap();
+            let mut writer = ZipWriter::new(File::create(&zip).unwrap());
+            writer
+                .start_file("learning.json", SimpleFileOptions::default())
+                .unwrap();
+            writer.write_all(&content).unwrap();
+            writer.finish().unwrap();
+            for path in [json, zip] {
+                let original = std::fs::read(&path).unwrap();
+                assert!(read_archive(&path).is_err());
+                assert_eq!(std::fs::read(&path).unwrap(), original);
+            }
+        }
+        assert_retained_after_reopen(db, &before);
+    }
+
+    #[test]
+    fn archive_requires_explicit_example_bounds_and_unambiguous_identity() {
+        let (dir, db) = setup();
+        let mut archive = db.archive().unwrap();
+        let example = &mut archive.cards[0].examples[0];
+        example.start_ms = 0;
+        example.source_cues[0].start_ms = 0;
+        example.source_cues[0].timing_precision = "source_block".into();
+        let path = dir.path().join("example.json");
+        export_json(&archive, &path).unwrap();
+        for field in ["startMs", "endMs", "captureKey"] {
+            let mut malformed = serde_json::to_value(&archive).unwrap();
+            malformed["cards"][0]["examples"][0]
+                .as_object_mut()
+                .unwrap()
+                .remove(field);
+            std::fs::write(&path, serde_json::to_vec(&malformed).unwrap()).unwrap();
+            assert!(read_archive(&path).is_err());
+        }
+        let mut other = archive.cards[0].clone();
+        other.id = id();
+        archive.cards.push(other);
+        assert!(validate(&archive).is_err());
+        archive.cards[1].examples[0].id = id();
+        assert!(validate(&archive).is_err());
+        archive.cards.pop();
+        archive.cards[0].last_reviewed_example_id = Some("other-card-example".into());
+        assert!(validate(&archive).is_err());
+    }
+
+    #[test]
     fn zip_roundtrip_and_path_traversal() {
         let (dir, mut db) = setup();
         let audio = dir.path().join("audio");
@@ -1131,21 +1378,21 @@ mod tests {
         let samples = b"RIFF\x28\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x80\x3e\0\0\0\x7d\0\0\x02\0\x10\0data\x04\0\0\0\x01\0\x02\0";
         std::fs::write(&original_audio, samples).unwrap();
         let mut card = db.list_cards().unwrap().remove(0);
-        card.audio_path = Some(original_audio.to_string_lossy().into_owned());
+        card.examples[0].audio_path = Some(original_audio.to_string_lossy().into_owned());
         db.put_card(&card).unwrap();
         let path = dir.path().join("backup.zip");
         export_zip(&db.archive().unwrap(), &audio, &path).unwrap();
         let mut restored = read_archive(&path).unwrap();
         assert_eq!(restored.cards.len(), 1);
         assert!(
-            restored.cards[0]
+            restored.cards[0].examples[0]
                 .audio_path
                 .as_deref()
                 .unwrap()
                 .starts_with("audio/")
         );
         let extraction = materialize_audio(&path, &mut restored, &audio).unwrap();
-        let restored_audio = Path::new(restored.cards[0].audio_path.as_ref().unwrap());
+        let restored_audio = Path::new(restored.cards[0].examples[0].audio_path.as_ref().unwrap());
         assert!(restored_audio.starts_with(&extraction));
         assert_eq!(std::fs::read(restored_audio).unwrap(), samples);
         db.restore(&restored, &dir.path().join("before-audio-restore.sqlite"))
@@ -1154,7 +1401,11 @@ mod tests {
         assert_eq!(std::fs::read(original_audio).unwrap(), samples);
         let json = dir.path().join("learning.json");
         export_json(&db.archive().unwrap(), &json).unwrap();
-        assert!(read_archive(&json).unwrap().cards[0].audio_path.is_none());
+        assert!(
+            read_archive(&json).unwrap().cards[0].examples[0]
+                .audio_path
+                .is_none()
+        );
         let mut zip = ZipWriter::new(File::create(&path).unwrap());
         zip.start_file("../evil.exe", SimpleFileOptions::default())
             .unwrap();

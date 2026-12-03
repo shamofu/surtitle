@@ -19,7 +19,14 @@ impl Store {
                 [&item.id],
                 |r| r.get::<_, i64>(0),
             )? as usize;
-            item.card_count = cards.iter().filter(|c| c.media_id == item.id).count();
+            item.card_count = cards
+                .iter()
+                .filter(|card| {
+                    card.examples
+                        .iter()
+                        .any(|example| example.media_id == item.id)
+                })
+                .count();
             if !Path::new(&item.path).is_file() {
                 item.status = "missing".into();
             }

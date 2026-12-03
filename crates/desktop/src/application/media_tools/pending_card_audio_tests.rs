@@ -41,9 +41,11 @@ impl Fixture {
         let source = db.card_source_snapshot(&request).unwrap();
         let existing_audio = directory.path().join("existing.wav");
         std::fs::write(&existing_audio, b"existing saved audio").unwrap();
+        let mut previous_request = request.clone();
+        previous_request.term = "excerpt".into();
         let existing = db
             .save_card(
-                &request,
+                &previous_request,
                 Some(existing_audio.to_string_lossy().into_owned()),
             )
             .unwrap();
@@ -91,15 +93,18 @@ impl Fixture {
     }
 
     fn save(&self, audio: PendingCardAudio, draft: &EditorDraftVersion) -> Result<StudyCard> {
-        audio.commit_with(|path| {
-            self.db.save_card_with_source_snapshot(
-                &self.request,
-                &self.source,
-                Some(path.to_string_lossy().into_owned()),
-                Some(self.source.range()),
-                Some(draft),
-            )
-        })
+        audio
+            .commit_with(|path| {
+                self.db.promote_card_with_source_snapshot(
+                    &self.request,
+                    &self.source,
+                    Some(path.to_string_lossy().into_owned()),
+                    Some(self.source.range()),
+                    Some(draft),
+                    &surtitle_core::CardDestination::New,
+                )
+            })
+            .map(|result| result.card)
     }
 
     fn assert_existing_audio(&self) {
@@ -108,8 +113,8 @@ impl Fixture {
             b"existing saved audio"
         );
         assert_eq!(
-            self.db.card(&self.existing.id).unwrap().audio_path,
-            self.existing.audio_path
+            self.db.card(&self.existing.id).unwrap().examples[0].audio_path,
+            self.existing.examples[0].audio_path
         );
     }
 }
@@ -169,8 +174,11 @@ fn committed_card_keeps_audio_and_consumes_its_draft_after_reopening() {
     drop(fixture.db);
     let reopened = Store::open(database_path).unwrap();
     assert_eq!(std::fs::read(&path).unwrap(), b"new extracted audio");
-    assert_eq!(reopened.card(&card.id).unwrap().audio_path, card.audio_path);
-    assert_eq!(card.audio_path.as_deref(), path.to_str());
+    assert_eq!(
+        reopened.card(&card.id).unwrap().examples[0].audio_path,
+        card.examples[0].audio_path
+    );
+    assert_eq!(card.examples[0].audio_path.as_deref(), path.to_str());
     assert!(reopened.list_editor_drafts("media").unwrap().is_empty());
     assert_eq!(reopened.list_cards().unwrap().len(), 2);
 }
@@ -208,15 +216,18 @@ fn draft_selection_save_rolls_back_failed_insert_and_keeps_committed_audio() {
         translation: None,
     };
     let save = |audio: PendingCardAudio| {
-        audio.commit_with(|path| {
-            fixture.db.save_draft_selection_card(
-                &selected.id,
-                selected.version,
-                &fields,
-                Some(path.to_string_lossy().into_owned()),
-                Some(fixture.source.range()),
-            )
-        })
+        audio
+            .commit_with(|path| {
+                fixture.db.promote_draft_selection_card(
+                    &selected.id,
+                    selected.version,
+                    &fields,
+                    Some(path.to_string_lossy().into_owned()),
+                    Some(fixture.source.range()),
+                    &surtitle_core::CardDestination::New,
+                )
+            })
+            .map(|result| result.card)
     };
     let connection = rusqlite::Connection::open(&fixture.db.path).unwrap();
     connection.execute_batch("CREATE TRIGGER reject_card BEFORE INSERT ON cards BEGIN SELECT RAISE(ABORT,'fixture rejects selected card'); END;").unwrap();
@@ -238,6 +249,12 @@ fn draft_selection_save_rolls_back_failed_insert_and_keeps_committed_audio() {
         .unwrap();
     let (path, audio) = fixture.pending("committed-selection.wav");
     let card = save(audio).unwrap();
+    let (retry_path, retry_audio) = fixture.pending("retried-selection.wav");
+    let retried = save(retry_audio).unwrap();
+    assert_eq!(retried.id, card.id);
+    assert_eq!(retried.examples.len(), 1);
+    assert_eq!(retried.examples[0].id, card.examples[0].id);
+    assert!(!retry_path.exists());
     fixture.assert_existing_audio();
     let database_path = fixture.db.path.clone();
     drop(connection);
@@ -245,7 +262,9 @@ fn draft_selection_save_rolls_back_failed_insert_and_keeps_committed_audio() {
     let reopened = Store::open(database_path).unwrap();
     assert_eq!(std::fs::read(&path).unwrap(), b"new extracted audio");
     assert_eq!(
-        reopened.card(&card.id).unwrap().audio_path.as_deref(),
+        reopened.card(&card.id).unwrap().examples[0]
+            .audio_path
+            .as_deref(),
         path.to_str()
     );
     assert_eq!(
@@ -268,16 +287,17 @@ fn unfinished_saves_clean_up_on_return_and_unwind_without_masking_errors() {
     assert!(!path.exists());
     let (path, audio) = fixture.pending("unwinding.wav");
     assert!(
-        std::panic::catch_unwind(|| audio.commit_with(|_| -> Result<()> {
-            panic!("save unwound")
-        }))
+        std::panic::catch_unwind(|| audio
+            .commit_with(|_| -> Result<surtitle_core::CardPromotion> { panic!("save unwound") }))
         .is_err()
     );
     assert!(!path.exists());
     let directory_path = fixture.directory.path().join("cannot-remove-as-file");
     std::fs::create_dir(&directory_path).unwrap();
     let error = PendingCardAudio::new(directory_path.clone())
-        .commit_with(|_| -> Result<()> { anyhow::bail!("save failed first") })
+        .commit_with(|_| -> Result<surtitle_core::CardPromotion> {
+            anyhow::bail!("save failed first")
+        })
         .unwrap_err();
     assert_eq!(error.to_string(), "save failed first");
     assert!(directory_path.is_dir());

@@ -91,7 +91,12 @@ impl Fixture {
             self.cues.clone(),
             self.signature(),
         )
-        .map(|(draft, _)| draft)
+        .map(|outcome| match outcome {
+            surtitle_core::CaptureResult::Candidate { view, .. } => view,
+            surtitle_core::CaptureResult::AlreadySaved { .. } => {
+                panic!("unexpected promoted example")
+            }
+        })
     }
     fn assert_empty(&self) {
         assert!(

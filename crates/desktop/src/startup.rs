@@ -116,20 +116,45 @@ mod tests {
         )
         .unwrap();
         assert_eq!(root, isolated);
-        for filename in ["learning", "workspace", "ai-usage"] {
+        for (filename, expected_version) in [("learning", 2), ("workspace", 1), ("ai-usage", 1)] {
             let db =
                 rusqlite::Connection::open(isolated.join(format!("data-v1/{filename}.sqlite")))
                     .unwrap();
             let version: u32 = db
                 .query_row("PRAGMA user_version", [], |row| row.get(0))
                 .unwrap();
-            assert_eq!(version, 1);
+            assert_eq!(version, expected_version);
         }
         for filename in ["learning.sqlite", "workspace.sqlite", "charges.sqlite"] {
             assert_eq!(
                 std::fs::read(isolated.join(filename)).unwrap(),
                 b"original profile database"
             );
+        }
+    }
+
+    #[test]
+    fn startup_preserves_unsupported_learning_databases() {
+        for version in [0, 1, 3] {
+            let temporary = tempfile::tempdir().unwrap();
+            let directory = temporary.path().join("data-v1");
+            std::fs::create_dir(&directory).unwrap();
+            let path = directory.join("learning.sqlite");
+            let previous = rusqlite::Connection::open(&path).unwrap();
+            previous
+                .execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE cards(id TEXT PRIMARY KEY, data TEXT NOT NULL); INSERT INTO cards VALUES('original','saved development data');")
+                .unwrap();
+            previous
+                .pragma_update(None, "user_version", version)
+                .unwrap();
+            drop(previous);
+            let before = std::fs::read(&path).unwrap();
+
+            let error = crate::application::Services::open(temporary.path().to_owned())
+                .err()
+                .expect("Unsupported learning data must prevent startup");
+            assert!(format!("{error:#}").contains("Unsupported learning database version"));
+            assert_eq!(std::fs::read(&path).unwrap(), before);
         }
     }
 

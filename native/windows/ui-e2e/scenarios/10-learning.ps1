@@ -128,11 +128,12 @@ Click-Ui -Element $review
 # restore the same card, and the second rating must advance to completion.
 foreach ($attempt in 1, 2) {
     $null = Wait-Ui -Id review-reveal -Enabled
-    $null = Wait-Ui -Name 'practice phrase'
-    if ((Find-Ui -Name $answer) -or (Find-Ui -Id review-rate-good)) {
+    $null = Wait-Ui -Id review-audio -Enabled
+    if ((Find-Ui -Name 'practice phrase') -or (Find-Ui -Name $answer) -or (Find-Ui -Id review-rate-good)) {
         throw 'A concealed answer or its rating controls were exposed to UI Automation.'
     }
     Click-Ui -Id review-reveal -Enabled
+    $null = Wait-Ui -Name 'practice phrase'
     $null = Wait-Ui -Name $answer
     $null = Wait-Ui -Id review-rate-again -Name '1 Again (*' -LikeName
     $null = Wait-Ui -Id review-rate-good -Name '3 Good (*' -LikeName

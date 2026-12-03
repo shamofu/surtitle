@@ -1,72 +1,52 @@
 # Surtitle
 
-A Windows 11 x64 desktop app for learning languages from video and audio. Read and edit subtitles, replay selected ranges, save expressions with their source audio, and review cards with spaced repetition. Built with Rust, GPUI Kit and SQLite, with Japanese/English interfaces and light/dark themes.
+Surtitle は動画・音声で出会った表現を、その場面の音声と一緒に復習できる Windows 11 x64 向けの学習アプリです。Rust、GPUI Kit、SQLite を使用し、日本語・英語表示とライト・ダークテーマに対応します。
 
-Import local video and audio files, SRT/VTT (cleaning inline markup automatically on import), and embedded text subtitles. Playback uses bundled libmpv; extraction and conversion use independently managed or external [command-line tools](docs/tools.md). Study keeps video, subtitles and learning controls together. Settings and existing-card edits save automatically. The study notebook keeps candidate edits as drafts. Its editor and the subtitle correction dialog offer source audio preview and an explicit save action.
+## 作品から復習まで
 
-In Study, scroll up/down over the video to seek ±5 seconds, and over the volume icon, slider or percentage to adjust volume ±5 percentage points while preserving keyboard focus. When a page surface has focus, Study supports `Space` (play/pause), `Left`/`Right` (seek ±5 s), `R` (replay cue), `P`/`N` (previous/next cue), `L` (loop), `T` (translation), `M` (Meaning), `S` (save candidate), `B` (open study notebook), `[`/`]` (speed ±0.05×), `F` (fullscreen), and `Esc` (exit fullscreen or return focus from child controls).
+1. 動画または音声を登録します。一本を開くと一時停止で始まります。「教材の管理」から SRT・WebVTT や埋め込みのテキスト字幕を取り込めます。字幕のインライン装飾は取り込み時に整理されます。
+2. 学習画面で気になった字幕または語句を選び、「候補に保存」を押します。同じ選択を再び保存しても、それまでの編集を保持します。
+3. 学習ノートで場面を聞き直し、**新しいカードにする**を選びます。すでに覚えている語義に場面を加えるときは、**既存カードに用例を追加**から見出しや意味を検索し、自分で一枚を選びます。後から用例だけを別のカードへ移せます。
+4. 復習では場面の音声を聞いて意味を思い出し、答えを開いて自己評価します。音声が使えないときは見出しと原文で出題します。同じカードの用例は FSRS の予定を共有し、作品別の復習にも使えます。[学習用語](GLOSSARY.md)・[画面別の仕様と受け入れ例](docs/product-spec.md)
 
-Review schedules phrases with FSRS, shows predicted intervals on rating buttons, supports language and media filtering (including from the study notebook), optional audio autoplay in Settings, single-step undo, and `Space` (reveal), `1`–`4` (rate), `R` (listen), `E` (edit), and `Z` (undo) shortcuts.
+学習画面では動画上のホイールで ±5 秒、音量表示上では ±5 ポイントずつ調整できます。ページ本体にフォーカスがあるときのキー操作は次のとおりです。
 
-Adding a single video or audio file opens it paused. Press **Play** to watch, or **Prepare audio for transcription** to create subtitles while it stays paused. Review the source range, provider, model and send limit before approving the request. Save the current subtitle or a selected phrase as a candidate. In the study notebook, listen to its source, edit it and choose **Make review card**. Review reveals each answer before you grade it and advances to the next card.
+| 画面 | キー |
+| --- | --- |
+| 学習 | `Space` 再生・停止、`←` `→` 5秒移動、`R` 現在の字幕を再生、`P` `N` 前後の字幕、`L` リピート、`T` 訳、`M` 意味、`S` 候補を保存、`B` 学習ノート、`[` `]` 速度を0.05倍ずつ調整、`F` 全画面、`Esc` 全画面解除・ページへフォーカスを戻す |
+| 復習 | `Space` 答えを開く、`1`〜`4` 評価、`R` 聞き直す、`E` カードを編集、`Z` 直前の評価を取り消す |
 
-Optional Vertex AI and OpenAI requests use your own credentials. In Study, review the source, service, model and maximum number of sends before approving. Audio preparation runs locally. Progress and received results have separate pages. Service history records started sends and provider-reported token or audio usage. [AI behavior](docs/ai.md)
+文字起こし用の音声準備は端末内で行います。任意の Vertex AI・OpenAI 機能を使う場合は、自分の認証情報を登録し、対象の作品・範囲・サービス・モデル・最大送信回数を確認して承認します。再生には同梱の libmpv、抽出・変換には選択した FFmpeg と ffprobe を使用します。[AI の利用](docs/ai.md)・[ツールの選択](docs/tools.md)
 
-Data lives under `%LOCALAPPDATA%\app.surtitle.desktop`. Local media is referenced; removing a library item preserves its original file, saved cards and review history. [Learning backups](docs/data-transfer.md) retain portable learning data and saved audio, while credentials, paid jobs, approvals, provider usage records and device-local workspace state stay separate.
+通常の学習データの保存先は `%LOCALAPPDATA%\app.surtitle.desktop` です。ライブラリから作品を除外しても元ファイルと保存済みカードは保持されます。別の端末へ音声ごと移す場合は ZIP バックアップを使用します。[データの入出力](docs/data-transfer.md)
 
-## Development
+## 開発と検証
 
-Windows requires Visual Studio C++ Build Tools, Rust from [rust-toolchain.toml](rust-toolchain.toml), PowerShell 7, and 7-Zip. From the repository root:
+Windows では Visual Studio C++ Build Tools、指定版の Rust、PowerShell 7、7-Zip を用意します。`work/native-ci-artifact` にネイティブビルドの成果物を準備し、リポジトリ直下で以下を実行します。[Rust ツールチェーン](rust-toolchain.toml)・[ネイティブビルド手順](docs/native-runtime.md)
 
 ```powershell
-# First build or obtain native output at work/native-ci-artifact (see the native guide).
 pwsh -File native/windows/native-prepare.ps1
 pwsh -File native/windows/native-smoke.ps1
 cargo run --locked --package surtitle
 ```
 
-The [native guide](docs/native-runtime.md) covers building dependencies with wslc or Docker Buildx, preparing Windows resources, and packaging the NSIS installer. The optional [Dev Container](.devcontainer/README.md) supports Linux development; Windows is the supported desktop platform.
-
-| Command | Purpose |
+| 目的 | コマンド |
 | --- | --- |
-| `cargo run --locked --package surtitle` | Run the native GPUI desktop |
-| `cargo build --locked --package surtitle` | Build the native desktop |
-| `cargo nextest run --workspace --all-features --locked --profile ci` | Rust workspace tests with all features |
-| `cargo nextest run -p surtitle-ai --no-default-features --locked --profile ci-no-default` | AI tests without development features |
-| `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings` | Rust lint |
-| `cargo fmt --all -- --check` | Rust formatting check |
-| `cargo deny check licenses bans sources` | Dependency license and source audit |
-| `pwsh -File native/windows/package.ps1` | Locked Cargo release and NSIS installer |
+| デスクトップをビルド | `cargo build --locked --package surtitle` |
+| 全クレートのテスト | `cargo nextest run --workspace --all-features --locked --profile ci` |
+| 開発機能を外した AI テスト | `cargo nextest run -p surtitle-ai --no-default-features --locked --profile ci-no-default` |
+| 静的検査 | `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings` |
+| 書式・ライセンス | `cargo fmt --all -- --check`、`cargo deny check licenses bans sources` |
+| Windows インストーラーを作成 | `pwsh -File native/windows/package.ps1` |
 
-Build output and staged resources live under `work/` (`CARGO_TARGET_DIR = "work/target"` is configured in `.cargo/config.toml`; prepared resources use `work/resources`). See [testing](docs/testing.md) for preparation and native integration suites.
+出力は `work/target`、ネイティブ資源は `work/resources` に置きます。開発時は隔離プロファイルを使用します。[検証と実機テスト](docs/testing.md)・[Linux Dev Container](.devcontainer/README.md)・[設計とデータの責務](docs/architecture.md)・[Vertex 検証 CLI](docs/vertex-verification.md)・[リポジトリの作業規則](AGENTS.md)
 
-## Documentation
+## CI とリリース
 
-| Topic | Guide |
-| --- | --- |
-| Application structure and editing | [Architecture](docs/architecture.md) |
-| AI requests, usage and recovery | [AI behavior](docs/ai.md) |
-| Vertex application and CLI setup | [Vertex verification](docs/vertex-verification.md) |
-| Backups and portable learning data | [Export and restore](docs/data-transfer.md) |
-| External and managed command-line tools | [Tool management](docs/tools.md) |
-| Development checks | [Testing](docs/testing.md) |
-| Native dependencies and distribution | [Build and packaging](docs/native-runtime.md) |
-| Repository rules and agent guardrails | [Repository instructions](AGENTS.md) |
+`main` への push と PR、`v*` タグで **Test and release** が走ります。Linux とネイティブ依存のビルドを並列実行し、DLL と対応ソースの準備後に Windows で Rust・ネイティブ統合・UI の順に検証します。パッケージ作成は別の release ビルドを使います。集約チェック `ci` は四つのジョブすべての成功を要求します。
 
-## CI and releases
+1. `Cargo.toml` の `[workspace.package].version` を安定版番号に設定し、`cargo update --workspace --offline` でロックファイルに反映します。
+2. リポジトリの個別承認規則に従って変更を `main` に取り込みます。CI を通過したコミットに、版と一致する `vX.Y.Z` タグを付けて push します。
+3. タグのワークフローが `main` 履歴・リモートタグと検証済みコミットの一致を確認し、同じ実行の成果物から公開します。一時的な障害は同じ実行を再試行します。未完成の下書きリリースが残った場合はその下書きだけを削除します。コード修正やタグの対象の訂正には新しい版・タグを使います。
 
-The **Test and release** workflow runs for pushes and PRs to `main` and pushes of `v*` tags. Linux checks and the native dependency build start in parallel. Once the native DLL and source archive are ready, one Windows runner runs the Rust checks, native integration tests, and desktop UI tests in sequence so Cargo can reuse builds in `work/target`. Installer packaging runs alongside the Windows tests with its own release build. The aggregate `ci` check requires all four jobs to succeed.
-
-Only a stable `vX.Y.Z` tag matching the application version and a commit in `main` history can publish, after that tag's required CI jobs succeed. Publication uses artifacts from the same workflow run and verifies the remote tag still identifies the tested commit. Release notes use GitHub CLI's standard generated notes. Published versions and assets are not replaced; Windows installers are unsigned.
-
-To release:
-
-1. Set the stable version in `[workspace.package].version` in `Cargo.toml`; installer and release metadata derive from it. Run `cargo update --workspace --offline` and commit the `Cargo.toml` / `Cargo.lock` changes.
-2. Follow the repository's approval rules for commits, tags and PRs. Put the version change on `main` and wait for its CI to pass, then create and push the matching version tag at that tested commit.
-3. The tag workflow validates, builds and publishes. Rerun the same workflow for a transient failure. If an incomplete draft release remains, remove only that draft before rerunning. Code fixes or a tag pointing to the wrong version/commit require a new version and tag.
-
-Each release contains the Windows installer, `libmpv-source.tar.gz`, and `SHA256SUMS.txt`. See the [native guide](docs/native-runtime.md) for distribution requirements.
-
-## License
-
-Surtitle is GPL-3.0-or-later. Third-party components retain their own terms. Distribution includes required notices and libmpv corresponding source.
+GitHub CLI がリリースノートを生成します。公開物は未署名の Windows インストーラー、`libmpv-source.tar.gz`、`SHA256SUMS.txt` です。公開済みの版・資産は置き換えません。Surtitle は GPL-3.0-or-later で配布します。同梱物には各コンポーネントのライセンスと必要な告知、libmpv の対応ソースを添えます。

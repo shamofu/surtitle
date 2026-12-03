@@ -813,9 +813,9 @@ impl StudyView {
             let _ = view.update(cx, |this, cx| {
                 this.candidate_busy = false;
                 match result {
-                    Ok((view, created)) => {
+                    Ok(capture) => {
                         this.candidates_error = None;
-                        this.candidate_saved(view, created);
+                        this.candidate_saved(capture);
                     }
                     Err(error) => this.candidates_error = Some(error),
                 }

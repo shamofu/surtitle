@@ -1,6 +1,153 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::*;
 
+const SHORT_WAVE: &[u8] = b"RIFF\x28\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x80\x3e\0\0\0\x7d\0\0\x02\0\x10\0data\x04\0\0\0\x01\0\x02\0";
+
+#[gpui_kit::test]
+fn truncated_audio_and_missing_original_show_a_headword_only_prompt(cx: &mut TestAppContext) {
+    let harness = Harness::open(cx);
+    let path = harness.root.path().join("truncated.wav");
+    std::fs::write(&path, &SHORT_WAVE[..SHORT_WAVE.len() - 2]).unwrap();
+    let card = harness.replace_card(cx, |card| {
+        card.meaning = "Legacy sense".into();
+        card.example = "Edited illustration, not recorded speech.".into();
+        card.examples[0].source_cues.clear();
+        card.examples[0].audio_path = Some(path.to_string_lossy().into_owned());
+    });
+    harness.route(cx, "review");
+    cx.update_window(harness.window, |_, window, app| {
+        window.render_frame(app);
+        assert!(window.find("review-audio-unavailable").visible());
+        assert_eq!(
+            window.find("review-prompt").label(),
+            Some(card.term.as_str())
+        );
+        assert_eq!(
+            window.find("review-original").value(),
+            Some("No original text was recorded")
+        );
+        assert!(window.try_find("review-audio").is_none());
+        assert!(window.try_find("review-meaning").is_none());
+    })
+    .unwrap();
+    harness.close(cx);
+}
+
+#[gpui_kit::test]
+fn review_filters_examples_and_grades_only_the_revealed_scene(cx: &mut TestAppContext) {
+    let harness = Harness::open(cx);
+    let audio = harness.root.path().join("review.wav");
+    std::fs::write(&audio, SHORT_WAVE).unwrap();
+    let initial = harness.replace_card(cx, |card| {
+        card.meaning = "Test meaning".into();
+        card.example = "An editable teaching example.".into();
+        card.examples[0].source_cues[0].text = "Saved scene A.".into();
+        card.examples[0].audio_path = Some(audio.to_string_lossy().into_owned());
+        let mut second = card.examples[0].clone();
+        second.id = "example-b".into();
+        second.capture_key = "test:example-b".into();
+        second.capture_key = "test:example-b".into();
+        second.media_id = "other-media".into();
+        second.source_title = "Other media".into();
+        second.source_cues[0].media_id = second.media_id.clone();
+        second.source_cues[0].text = "Saved scene B.".into();
+        second.audio_path = Some(
+            harness
+                .root
+                .path()
+                .join("missing.wav")
+                .to_string_lossy()
+                .into_owned(),
+        );
+        card.examples.push(second);
+    });
+    harness.route(cx, "review");
+    cx.update_window(harness.window, |_, window, app| {
+        window.render_frame(app);
+        assert_ne!(
+            window.find("review-prompt").label(),
+            Some(initial.term.as_str())
+        );
+        assert!(window.try_find("review-original").is_none());
+        assert!(window.try_find("review-meaning").is_none());
+        assert!(window.find("review-audio").visible());
+        window.click("review-reveal", app);
+        window.render_frame(app);
+        assert_eq!(
+            window.find("review-original").value(),
+            Some("Saved scene A.")
+        );
+    })
+    .unwrap();
+    harness.route(cx, "library");
+    harness.route(cx, "review");
+    cx.update_window(harness.window, |_, window, app| {
+        window.render_frame(app);
+        assert!(window.try_find("review-meaning").is_none());
+        assert!(window.try_find("review-original").is_none());
+    })
+    .unwrap();
+    let view = cx.read(|app| harness.view.read(app).review.clone());
+    cx.update(|app| {
+        view.update(app, |v, cx| {
+            v.set_scope(Some("en".into()), Some("other-media".into()), cx)
+        })
+    });
+    cx.update_window(harness.window, |_, window, app| {
+        window.render_frame(app);
+        assert!(window.find("review-audio-unavailable").visible());
+        assert_eq!(
+            window.find("review-prompt").label(),
+            Some(initial.term.as_str())
+        );
+        assert_eq!(
+            window.find("review-original").value(),
+            Some("Saved scene B.")
+        );
+        assert!(window.try_find("review-meaning").is_none());
+        window.click("review-reveal", app);
+        window.render_frame(app);
+        window.click("good", app);
+    })
+    .unwrap();
+    wait_for_review_count(&harness, cx, 1);
+    let store = Store::open(harness.root.path().join("data-v1/learning.sqlite")).unwrap();
+    assert_eq!(
+        store
+            .card(&initial.id)
+            .unwrap()
+            .last_reviewed_example_id
+            .as_deref(),
+        Some("example-b")
+    );
+    harness.wait_window(cx, harness.window, "scoped grade can be undone", |window| {
+        window.try_find("review-undo").is_some()
+    });
+    cx.update_window(harness.window, |_, window, app| {
+        window.click("review-undo", app)
+    })
+    .unwrap();
+    wait_for_review_count(&harness, cx, 0);
+    assert_eq!(store.card(&initial.id).unwrap().due_at, initial.due_at);
+    assert!(
+        store
+            .card(&initial.id)
+            .unwrap()
+            .last_reviewed_example_id
+            .is_none()
+    );
+    cx.update_window(harness.window, |_, window, app| {
+        window.render_frame(app);
+        assert_eq!(
+            window.find("review-original").value(),
+            Some("Saved scene B.")
+        );
+        assert!(window.try_find("review-meaning").is_none());
+    })
+    .unwrap();
+    harness.close(cx);
+}
+
 #[gpui_kit::test]
 fn review_concealed_answers_mount_only_on_reveal_and_take_focus(cx: &mut TestAppContext) {
     let harness = Harness::open(cx);
@@ -34,6 +181,58 @@ fn review_concealed_answers_mount_only_on_reveal_and_take_focus(cx: &mut TestApp
     })
     .unwrap();
     wait_for_review_count(&harness, cx, 1);
+    harness.close(cx);
+}
+
+#[gpui_kit::test]
+fn grading_rotates_playable_examples_in_saved_order_and_wraps(cx: &mut TestAppContext) {
+    let harness = Harness::open(cx);
+    let audio = harness.root.path().join("cycle.wav");
+    std::fs::write(&audio, SHORT_WAVE).unwrap();
+    let card = harness.replace_card(cx, |card| {
+        card.meaning = "Shared sense".into();
+        let first = &mut card.examples[0];
+        first.source_cues[0].text = "First saved scene".into();
+        first.audio_path = Some(audio.to_string_lossy().into_owned());
+        let mut silent = first.clone();
+        silent.id = "silent".into();
+        silent.capture_key = "test:silent".into();
+        silent.audio_path = None;
+        let mut second = first.clone();
+        second.id = "second".into();
+        second.capture_key = "test:second".into();
+        second.source_cues[0].text = "Second playable scene".into();
+        card.examples.extend([silent, second]);
+    });
+    let backend = cx.read(|app| harness.view.read(app).session.read(app).backend.clone());
+    let path = harness.root.path().join("data-v1/learning.sqlite");
+    for (index, original) in [
+        "First saved scene",
+        "Second playable scene",
+        "First saved scene",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        harness.route(cx, "review");
+        cx.update_window(harness.window, |_, window, app| {
+            window.render_frame(app);
+            assert!(window.find("review-audio").visible());
+            assert!(window.try_find("review-original").is_none());
+            window.click("review-reveal", app);
+            window.render_frame(app);
+            assert_eq!(window.find("review-original").value(), Some(original));
+            window.click("again", app);
+        })
+        .unwrap();
+        wait_for_review_count(&harness, cx, index as u32 + 1);
+        let stored = Store::open(&path).unwrap().card(&card.id).unwrap();
+        let due = surtitle_core::datetime::parse_rfc3339(&stored.due_at).unwrap();
+        harness.route(cx, "library");
+        // The test clock has millisecond resolution; persisted due dates can contain nanoseconds.
+        backend.set_test_utc(due.datetime() + time::Duration::MILLISECOND);
+    }
+    assert_eq!(Store::open(&path).unwrap().list_reviews().unwrap().len(), 3);
     harness.close(cx);
 }
 
@@ -134,6 +333,8 @@ fn grading_during_reveal_unmounts_the_answer_before_the_next_prompt(cx: &mut Tes
     let first = harness.replace_card(cx, long_answer);
     let mut next = first.clone();
     next.id = "early-grade-next".into();
+    next.examples[0].id = "early-grade-example".into();
+    next.examples[0].capture_key = "test:early-grade-example".into();
     next.term = "Next concealed prompt".into();
     next.due_at = "2001-01-01T00:00:00Z".into();
     Store::open(harness.root.path().join("data-v1/learning.sqlite"))
@@ -183,10 +384,14 @@ fn review_reveal_reserves_answer_geometry_and_rapid_grades_keep_one_active_card(
         .unwrap()
         .card;
     next.id = "motion-next".into();
+    next.examples[0].id = "motion-next-example".into();
+    next.examples[0].capture_key = "test:motion-next-example".into();
     next.term = "Next prompt".into();
     next.due_at = "2001-01-01T00:00:00Z".into();
     store.put_card(&next).unwrap();
     next.id = "motion-third".into();
+    next.examples[0].id = "motion-third-example".into();
+    next.examples[0].capture_key = "test:motion-third-example".into();
     next.term = "Third prompt".into();
     store.put_card(&next).unwrap();
     harness
@@ -300,6 +505,8 @@ fn review_undo_restores_a_single_focused_prompt_mid_session_and_after_completion
         .unwrap()
         .card;
     second.id = "undo-wipe-second".into();
+    second.examples[0].id = "undo-wipe-example".into();
+    second.examples[0].capture_key = "test:undo-wipe-example".into();
     second.term = "Second undo prompt".into();
     second.due_at = "2001-01-01T00:00:00Z".into();
     store.put_card(&second).unwrap();

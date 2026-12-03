@@ -1169,7 +1169,7 @@ impl StudyView {
             |this, result, cx| {
                 this.capturing = false;
                 match result {
-                    Ok((view, created)) => this.candidate_saved(view, created),
+                    Ok(result) => this.candidate_saved(result),
                     Err(error) => this.error = Some(error),
                 }
                 cx.notify();
@@ -1177,7 +1177,13 @@ impl StudyView {
         );
     }
 
-    fn candidate_saved(&mut self, view: surtitle_core::EditorDraftView, created: bool) {
+    fn candidate_saved(&mut self, result: surtitle_core::CaptureResult) {
+        let surtitle_core::CaptureResult::Candidate { view, created } = result else {
+            self.already_captured = true;
+            self.captured = None;
+            self.error = None;
+            return;
+        };
         self.already_captured = !created;
         self.captured = created.then_some(surtitle_core::EditorDraftVersion {
             id: view.draft.id,
@@ -3090,7 +3096,7 @@ impl Render for StudyView {
             .when(!short, |body| body.child(heading.take().unwrap()))
             .when(self.captured.is_some() || self.already_captured, |body| body.child(row().flex_none().flex_wrap().gap_2()
                 .when(scroll_watch, |row| reveal_focused_controls(row, "watch-focus-feedback", &self.watch_scroll, window, cx))
-                .child(muted(if self.already_captured {t("候補に保存済み", "Already saved as a candidate")} else {t("候補に残しました", "Candidate saved")}))
+                .child(muted(if self.already_captured {t("保存済み", "Already saved")} else {t("候補に残しました", "Candidate saved")}))
                 .child(compact_button("open-candidate-notebook").ghost().label(t("学習ノートを開く (B)", "Open notebook (B)"))
                     .on_click(cx.listener(|this,_,_,cx|this.session.update(cx,|session,cx|session.navigate(super::session::Route::Cards,cx)))))
                 .when(self.captured.is_some(), |actions| actions.child(compact_button("undo-save-candidate").label(t("取り消す", "Undo"))

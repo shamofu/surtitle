@@ -462,6 +462,22 @@ impl DesktopView {
             self.ai.update(cx, |view, cx| view.entered(cx));
         }
         if self.route == Route::Review {
+            // Files can be removed or restored while another page is open.
+            if self
+                .session
+                .read(cx)
+                .snapshot
+                .as_ref()
+                .is_some_and(|snapshot| {
+                    snapshot
+                        .cards
+                        .iter()
+                        .flat_map(|card| &card.examples)
+                        .any(|example| example.audio_path.is_some())
+                })
+            {
+                self.session.update(cx, |session, cx| session.refresh(cx));
+            }
             self.review.update(cx, |review, cx| {
                 review.set_active(true);
                 review.focus(window, cx);
@@ -1128,6 +1144,7 @@ impl Render for DesktopView {
                 .iter()
                 .filter(|card| {
                     !card.suspended
+                        && !card.examples.is_empty()
                         && surtitle_core::datetime::parse_rfc3339(&card.due_at)
                             .is_ok_and(|time| time <= now)
                 })

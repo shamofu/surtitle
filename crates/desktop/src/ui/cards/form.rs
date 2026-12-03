@@ -269,7 +269,13 @@ impl Render for CardForm {
             .snapshot
             .as_ref()
             .and_then(|snapshot| snapshot.cards.iter().find(|card| card.id == self.card_id));
-        let has_audio = card.is_some_and(|card| card.audio_path.is_some());
+        let audio_key = card.and_then(|card| {
+            let snapshot = self.session.read(cx).snapshot.as_ref()?;
+            card.examples
+                .iter()
+                .find(|example| snapshot.available_card_audio.contains(&example.id))
+                .map(|example| ExampleKey::new(card, example, &snapshot.learning_generation))
+        });
         let suspended = card.is_some_and(|card| card.suspended);
         let suspend_labels = [
             t("復習を休止する", "Suspend review"),
@@ -380,18 +386,22 @@ impl Render for CardForm {
                             .icon(IconName::Volume2)
                             .accessibility_id("card-form-audio")
                             .label(t("原音を聴く", "Listen"))
-                            .disabled(disabled || !has_audio)
-                            .on_click(cx.listener(|this, _, _, cx| {
+                            .disabled(disabled || audio_key.is_none())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let Some(key) = audio_key.clone() else { return };
                                 let backend = this.session.read(cx).backend.clone();
                                 let state = backend.state.clone();
                                 let host = backend.host.clone();
-                                let id = this.card_id.clone();
                                 run(
                                     &backend,
                                     cx,
-                                    async move {
-                                        commands::playback::play_card_audio(host, &state, id).await
-                                    },
+                                    commands::playback::play_card_audio(
+                                        host,
+                                        &state,
+                                        key.card,
+                                        key.example,
+                                        key.generation,
+                                    ),
                                     |this, result, _| this.error = result.err(),
                                 );
                             })),

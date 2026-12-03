@@ -242,13 +242,13 @@ impl Render for TransferDialog {
                     ),
                     (
                         "csv",
-                        t("CSV · フレーズ一覧", "CSV · Phrases for spreadsheets"),
+                        t("CSV · カードと用例の一覧", "CSV · Cards and examples for spreadsheets"),
                     ),
                     (
                         "tsv",
                         t(
-                            "TSV · フレーズ一覧",
-                            "TSV · Phrases for other learning tools",
+                            "TSV · カードと用例の一覧",
+                            "TSV · Cards and examples for other learning tools",
                         ),
                     ),
                 ];
@@ -356,11 +356,13 @@ impl Render for TransferDialog {
                 )
                 .when_some(self.preview.as_ref(), |body, preview| {
                     body.child(div().child(format!(
-                        "{}: {} · {}: {} · {}: {} · {}: {}",
-                        t("教材", "Media"),
+                        "{}: {} · {}: {} · {}: {} · {}: {} · {}: {}",
+                        t("作品", "Media"),
                         preview.media_count,
-                        t("フレーズ", "Phrases"),
+                        t("復習カード", "Cards"),
                         preview.card_count,
+                        t("用例", "Examples"),
+                        preview.example_count,
                         t("復習", "Reviews"),
                         preview.review_count,
                         t("音声", "Audio"),

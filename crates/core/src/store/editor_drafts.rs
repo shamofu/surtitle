@@ -202,15 +202,8 @@ impl Store {
         &self,
         cues: &[SubtitleSegment],
         selection: Option<&str>,
-    ) -> Result<(EditorDraftView, bool)> {
+    ) -> Result<CaptureResult> {
         let first = cues.first().context("Select subtitles first")?;
-        let ids: Vec<_> = cues.iter().map(|cue| cue.id.clone()).collect();
-        let segments = self.list_segments(&first.media_id)?;
-        let current = crate::confirmed_cue_range(&segments, &first.media_id, &ids)?;
-        ensure!(
-            serde_json::to_value(current.cues)? == serde_json::to_value(cues)?,
-            "The selected subtitles have changed"
-        );
         let example = cues
             .iter()
             .map(|cue| cue.text.as_str())
@@ -247,22 +240,37 @@ impl Store {
         &self,
         cues: &[SubtitleSegment],
         fields: std::collections::BTreeMap<String, String>,
-    ) -> Result<(EditorDraftView, bool)> {
-        use sha2::{Digest, Sha256};
+    ) -> Result<CaptureResult> {
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
         let first = cues.first().context("Select subtitles first")?;
         let term = fields.get("term").context("Missing candidate phrase")?;
-        let source = signature(&self.media(&first.media_id)?)?;
-        let key = format!(
-            "capture:{:x}",
-            Sha256::digest(serde_json::to_vec(&(source, cues, term))?)
+        let ids: Vec<_> = cues.iter().map(|cue| cue.id.clone()).collect();
+        let segments = self.list_segments(&first.media_id)?;
+        let current = crate::confirmed_cue_range(&segments, &first.media_id, &ids)?;
+        ensure!(
+            serde_json::to_value(current.cues)? == serde_json::to_value(cues)?,
+            "The selected subtitles have changed"
         );
-        if let Some(existing) = self.conn.query_row(
-            "SELECT data FROM editor_drafts WHERE media_id=? AND kind='phrase' AND source_key=?",
-            params![first.media_id, key], |row| row.get::<_, String>(0)
-        ).optional()? {
-            return Ok((self.editor_draft_view(serde_json::from_str(&existing)?)?, false));
+        let track = self.media(&first.media_id)?.audio_stream_index;
+        let anchors: Vec<_> = ids.iter().map(String::as_str).collect();
+        let key = super::cards::subtitle_capture_key(&first.media_id, track, &anchors, term)?;
+        if let Some((card_id, example_id)) = self.saved_capture(&key)? {
+            tx.commit()?;
+            return Ok(CaptureResult::AlreadySaved {
+                card_id,
+                example_id,
+            });
         }
-        let saved = self.save_editor_draft(&SaveEditorDraft {
+        let unresolved = super::cards::subtitle_capture_key(&first.media_id, None, &anchors, term)?;
+        if let Some(existing) = self.conn.query_row(
+            "SELECT data FROM editor_drafts WHERE media_id=?1 AND kind='phrase' AND source_key IN (?2,?3) ORDER BY source_key=?2 DESC LIMIT 1",
+            params![first.media_id, key, unresolved], |row| row.get::<_, String>(0)
+        ).optional()? {
+            let view = self.editor_draft_view(serde_json::from_str(&existing)?)?;
+            tx.commit()?;
+            return Ok(CaptureResult::Candidate { view, created: false });
+        }
+        let saved = self.write_editor_draft(&SaveEditorDraft {
             id: id(),
             media_id: first.media_id.clone(),
             kind: "phrase".into(),
@@ -271,7 +279,11 @@ impl Store {
             fields,
             source_cues: cues.to_vec(),
         })?;
-        Ok((saved, true))
+        tx.commit()?;
+        Ok(CaptureResult::Candidate {
+            view: saved,
+            created: true,
+        })
     }
 
     pub fn list_editor_drafts(&self, media_id: &str) -> Result<Vec<EditorDraftView>> {
@@ -292,6 +304,12 @@ impl Store {
 
     pub fn save_editor_draft(&self, request: &SaveEditorDraft) -> Result<EditorDraftView> {
         let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let saved = self.write_editor_draft(request)?;
+        tx.commit()?;
+        Ok(saved)
+    }
+
+    fn write_editor_draft(&self, request: &SaveEditorDraft) -> Result<EditorDraftView> {
         let mut draft = if request.expected_version == 0 {
             EditorDraft {
                 id: request.id.clone(),
@@ -328,10 +346,10 @@ impl Store {
         draft.updated_at = now().max(draft.updated_at.clone());
         validate(&draft)?;
         if request.expected_version == 0 {
-            tx.execute("INSERT INTO editor_drafts(id,media_id,kind,source_key,version,data) VALUES(?,?,?,?,?,?)",
+            self.conn.execute("INSERT INTO editor_drafts(id,media_id,kind,source_key,version,data) VALUES(?,?,?,?,?,?)",
                 params![draft.id, draft.media_id, draft.kind, draft.source_key, draft.version as i64, serde_json::to_string(&draft)?])?;
         } else {
-            tx.execute(
+            self.conn.execute(
                 "UPDATE editor_drafts SET version=?,data=? WHERE id=?",
                 params![
                     draft.version as i64,
@@ -340,7 +358,6 @@ impl Store {
                 ],
             )?;
         }
-        tx.commit()?;
         self.editor_draft_view(draft)
     }
 
@@ -357,7 +374,22 @@ impl Store {
         );
         draft.source_cues = source_cues.to_vec();
         draft.fields.remove("confirmedNoSpeech");
-        if !draft.source_key.starts_with("capture:") {
+        if let Some(term_digest) = draft
+            .source_key
+            .strip_prefix("capture:")
+            .and_then(|key| key.split_once(':'))
+            .map(|(_, term)| term)
+        {
+            draft.source_key = super::cards::capture_key_for_term(
+                &draft.media_id,
+                self.media(&draft.media_id)?.audio_stream_index,
+                &source_cues
+                    .iter()
+                    .map(|cue| cue.id.as_str())
+                    .collect::<Vec<_>>(),
+                term_digest,
+            )?;
+        } else {
             draft.source_key =
                 serde_json::to_string(&source_cues.iter().map(|cue| &cue.id).collect::<Vec<_>>())?;
         }
@@ -473,20 +505,15 @@ impl Store {
         audio_path: Option<String>,
         range: Option<AudioClipRange>,
     ) -> Result<StudyCard> {
-        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
-        self.check_phrase_editor_draft(reference, request)?;
-        super::cards::validate_card_fields(request)?;
-        let card = self.insert_card_with_audio_range(request, audio_path, range)?;
-        self.delete_editor_draft(reference)?;
-        tx.commit()?;
-        Ok(card)
+        let source = self.card_source_snapshot(request)?;
+        self.save_card_with_source_snapshot(request, &source, audio_path, range, Some(reference))
     }
 
     pub(super) fn check_phrase_editor_draft(
         &self,
         reference: &EditorDraftVersion,
         request: &SaveCard,
-    ) -> Result<()> {
+    ) -> Result<EditorDraft> {
         let draft = self.checked_editor_draft(reference, "phrase")?;
         let ids = if request.source_cue_ids.is_empty() {
             vec![request.segment_id.clone()]
@@ -508,7 +535,7 @@ impl Store {
                 "Card audio range changed; save the current draft before creating the card"
             );
         }
-        Ok(())
+        Ok(draft)
     }
 }
 
@@ -541,9 +568,21 @@ mod tests {
     fn repeated_capture_keeps_edits_and_each_selected_phrase_has_its_own_identity() {
         let (_directory, mut db, cue) = fixture();
         let cues = std::slice::from_ref(&cue);
-        let (first, created) = db.capture_candidate(cues, Some("Original")).unwrap();
+        let CaptureResult::Candidate {
+            view: first,
+            created,
+        } = db.capture_candidate(cues, Some("Original")).unwrap()
+        else {
+            panic!("expected candidate")
+        };
         assert!(created);
-        let (second, created) = db.capture_candidate(cues, Some("text")).unwrap();
+        let CaptureResult::Candidate {
+            view: second,
+            created,
+        } = db.capture_candidate(cues, Some("text")).unwrap()
+        else {
+            panic!("expected candidate")
+        };
         assert!(created);
         assert_ne!(first.draft.id, second.draft.id);
         let mut fields = first.draft.fields.clone();
@@ -558,7 +597,13 @@ mod tests {
             source_cues: cues.to_vec(),
         })
         .unwrap();
-        let (again, created) = db.capture_candidate(cues, Some("Original")).unwrap();
+        let CaptureResult::Candidate {
+            view: again,
+            created,
+        } = db.capture_candidate(cues, Some("Original")).unwrap()
+        else {
+            panic!("expected candidate")
+        };
         assert!(!created);
         assert_eq!(again.draft.fields["meaning"], "My explanation");
         assert!(
@@ -726,7 +771,7 @@ mod tests {
         let (directory, mut db, cue) = fixture();
         db.save_editor_draft(&request(&cue)).unwrap();
         let archive = db.archive().unwrap();
-        assert_eq!(archive.schema_version, 3);
+        assert_eq!(archive.schema_version, crate::transfer::ARCHIVE_VERSION);
         assert!(!archive.editor_drafts[0].binding_verified);
         for extension in ["json", "zip"] {
             let path = directory.path().join(format!("learning.{extension}"));
@@ -745,12 +790,6 @@ mod tests {
             .unwrap();
             assert!(db.list_editor_drafts("media").unwrap()[0].stale);
         }
-        let mut legacy = serde_json::to_value(&archive).unwrap();
-        legacy["schemaVersion"] = 1.into();
-        legacy.as_object_mut().unwrap().remove("editorDrafts");
-        let legacy: LearningArchive = serde_json::from_value(legacy).unwrap();
-        crate::transfer::validate(&legacy).unwrap();
-        assert!(legacy.editor_drafts.is_empty());
     }
 
     #[test]

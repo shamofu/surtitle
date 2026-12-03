@@ -117,6 +117,13 @@ fn watch_capture_promote_review_and_return(cx: &mut TestAppContext) {
             cx.update_window(harness.window, |_, w, app| {
                 if keyboard {
                     w.press("enter", app);
+                } else if remaining == 2 {
+                    w.click("choose-example-card", app);
+                    w.render_frame(app);
+                    let cards = store.list_cards().unwrap();
+                    assert_eq!(cards.len(), 1);
+                    assert_eq!(store.study_candidates().unwrap().len(), 2);
+                    w.click(("choose-card", 0_usize), app);
                 } else {
                     w.click("save-source", app);
                 }
@@ -150,9 +157,16 @@ fn watch_capture_promote_review_and_return(cx: &mut TestAppContext) {
                     .is_some_and(|s| s.candidates.len() == remaining - 1)
             });
         }
-        assert_eq!(store.list_cards().unwrap().len(), 3);
-        assert!(store.list_cards().unwrap().iter().all(|card| {
-            card.audio_path
+        let cards = store.list_cards().unwrap();
+        let expected_cards = if keyboard { 3 } else { 2 };
+        assert_eq!(cards.len(), expected_cards);
+        assert_eq!(
+            cards.iter().map(|card| card.examples.len()).sum::<usize>(),
+            3
+        );
+        assert!(cards.iter().flat_map(|card| &card.examples).all(|example| {
+            example
+                .audio_path
                 .as_ref()
                 .is_some_and(|p| std::path::Path::new(p).exists())
         }));
@@ -167,7 +181,7 @@ fn watch_capture_promote_review_and_return(cx: &mut TestAppContext) {
             }
         })
         .unwrap();
-        for _ in 0..3 {
+        for _ in 0..expected_cards {
             harness.wait_window(cx, harness.window, "recall prompt", |w| {
                 w.try_find("review-reveal")
                     .is_some_and(|n| n.disabled() != Some(true))

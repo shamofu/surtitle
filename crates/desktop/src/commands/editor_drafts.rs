@@ -8,13 +8,13 @@ pub fn capture_candidate(
     state: &AppState,
     cues: Vec<SubtitleSegment>,
     term: Option<String>,
-) -> IpcResult<(EditorDraftView, bool)> {
+) -> IpcResult<surtitle_core::CaptureResult> {
+    let media_id = cues.first().map(|cue| cue.media_id.clone());
     let candidate =
         crate::application::editor_drafts::capture_candidate(state, &cues, term.as_deref())?;
-    state.changes.publish(
-        crate::application::changes::ChangeDomain::Cards,
-        Some(candidate.0.draft.media_id.clone()),
-    );
+    state
+        .changes
+        .publish(crate::application::changes::ChangeDomain::Cards, media_id);
     Ok(candidate)
 }
 
@@ -23,7 +23,7 @@ pub fn prepare_candidate_editor_draft(
     candidate: &crate::application::ai::VocabularyCandidate,
     source_cues: Vec<SubtitleSegment>,
     expected_media_signature: String,
-) -> IpcResult<(EditorDraftView, bool)> {
+) -> IpcResult<surtitle_core::CaptureResult> {
     let draft = crate::application::editor_drafts::prepare_candidate_editor_draft(
         state,
         candidate,
@@ -86,6 +86,7 @@ pub async fn save_phrase_editor_draft(
     state: &AppState,
     reference: EditorDraftVersion,
     request: SaveCard,
+    destination: surtitle_core::CardDestination,
     operation_id: Option<String>,
 ) -> IpcResult<()> {
     let committed_changes = state.changes.clone();
@@ -94,6 +95,7 @@ pub async fn save_phrase_editor_draft(
         state.clone(),
         reference,
         request,
+        destination,
         operation_id,
     )
     .await;

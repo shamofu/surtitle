@@ -242,10 +242,11 @@ fn zip_preview_tokens_are_single_use_and_restore_independent_audio_and_reviews()
         (
             stale.media_count,
             stale.card_count,
+            stale.example_count,
             stale.review_count,
             stale.audio_count
         ),
-        (1, 1, 1, 1)
+        (1, 1, 1, 1, 1)
     );
     let mut changed = original_zip.clone();
     changed.push(0);
@@ -287,7 +288,13 @@ fn zip_preview_tokens_are_single_use_and_restore_independent_audio_and_reviews()
         let mut writer = zip::ZipWriter::new(std::fs::File::create(&replacement_zip).unwrap());
         let options = zip::write::SimpleFileOptions::default();
         writer
-            .start_file(replacement.cards[0].audio_path.as_ref().unwrap(), options)
+            .start_file(
+                replacement.cards[0].examples[0]
+                    .audio_path
+                    .as_ref()
+                    .unwrap(),
+                options,
+            )
             .unwrap();
         writer.write_all(&replacement_wave).unwrap();
         writer.start_file("learning.json", options).unwrap();
@@ -313,10 +320,11 @@ fn zip_preview_tokens_are_single_use_and_restore_independent_audio_and_reviews()
         serde_json::to_value(&archived.reviews).unwrap()
     );
     let mut restored_card = restored.cards[0].clone();
-    let restored_audio = std::path::PathBuf::from(restored_card.audio_path.take().unwrap());
+    let restored_audio =
+        std::path::PathBuf::from(restored_card.examples[0].audio_path.take().unwrap());
     assert!(restored_audio.starts_with(state.root.join("card-audio")) && restored_audio != audio);
     let mut original_card = archived.cards[0].clone();
-    original_card.audio_path = None;
+    original_card.examples[0].audio_path = None;
     assert_eq!(
         serde_json::to_value(restored_card).unwrap(),
         serde_json::to_value(original_card).unwrap()

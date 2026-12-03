@@ -1,144 +1,177 @@
-# AI, audio preparation, and provider usage
+<a id="ai-audio-preparation-and-provider-usage"></a>
 
-Rust services own credentials, immutable requests, usage accounting and transcript review. UI-facing methods never return saved API keys, service-account JSON or access tokens. Generated content is labeled for comparison with the source. [Vertex setup](vertex-verification.md) covers Vertex application and development CLI configuration.
+# AI 依頼・音声準備・利用量
 
-## Selecting a service and OpenAI setup
+学習者は、送る作品・範囲・サービス・モデル・最大送信回数を確認してから承認する。Rust 側が認証情報、確定した依頼、送信・利用履歴を管理する。画面に渡すのは認証状態と生成結果で、生成内容には原文と照合できる表示を付ける。Vertex の設定と検証手順は [Vertex 検証](vertex-verification.md)を参照。
 
-Settings selects **Vertex AI** or **OpenAI API** for new transcription, translation, explanation and vocabulary jobs. Vertex AI is the initial selection. Switching retains both profiles and refreshes prepared requests; approved jobs, retries and saved results keep their original service. Each prepared request and history entry names that service.
+<a id="selecting-a-service-and-openai-setup"></a>
 
-For OpenAI, register an API key in Settings. Rust encrypts it with Windows DPAPI; the password input clears after saving. Keys can be replaced or removed, cannot be read back, and are excluded from settings files, logs and learning backups. Changing the same service's credential stops its later sends; changing the other service does not.
+## サービスの選択と OpenAI の設定
 
-OpenAI text models start unset. Fetch model IDs or enter an ID for each purpose; availability in the inventory does not prove Structured Outputs support. The transcription setup candidate is `gpt-transcribe`. Text requests use Responses with strict Structured Outputs and `store: false`. Streaming previews cannot be applied until the complete response passes existing content and source-reference checks.
+「設定」で、新しい文字起こし・翻訳・解説・語彙抽出に使うサービスを **Vertex AI** または **OpenAI API** から選ぶ。初期値は Vertex AI。切り替えると両方の設定を保持したまま、準備中の依頼を更新する。承認済みの依頼、その再試行、保存済みの結果には当初のサービスを使う。依頼の確認画面と履歴にもサービス名が残る。
 
-OpenAI uploads prepared FLAC files to `/v1/audio/transcriptions`. The whole selected range is sent as one file when it fits the upload limit; progress advances after each request. Untimed text is divided into individually selectable reading passages. Each keeps the submitted audio range as its source. Only passages with confirmed or authored timing appear in synchronized captions and SRT/VTT. Local evidence reanalysis and result application require no additional API request. See the [transcription specification](https://developers.openai.com/api/docs/guides/transcription).
+OpenAI の API キーは設定画面から登録する。Rust が Windows DPAPI で暗号化し、保存後は入力欄をクリアする。キーは交換・削除できる。登録済みキーの再表示、設定ファイル・ログ・学習バックアップへの出力は行わない。認証情報を変更したサービスの後続送信は停止する。他方のサービスの送信は継続できる。
 
-`gpt-transcribe` requests send a selected language through `languages[]` and omit the hint for automatic language detection, freezing that format in the plan.
+OpenAI のテキストモデルの初期値は未設定。用途ごとにモデル一覧から ID を取得するか直接入力する。一覧への掲載だけでは Structured Outputs 対応を確認できない。テキスト依頼には Responses の strict Structured Outputs と `store: false` を使う。ストリーミング中はプレビューでき、完了応答が本文・引用元の検証に通ると結果を適用できる。
 
-An audio plan can explicitly freeze OpenAI's server chunking option or recording-context prompt; ordinary jobs omit both. Requests retain their saved presence, absence and exact prompt after restart; changing these options requires preparing a new request. A prompt or server option does not prove complete recognition or replace local sample coverage checks.
+文字起こしの設定候補は `gpt-transcribe`。送信先は `/v1/audio/transcriptions` で、準備した FLAC が上限内なら選択範囲全体を一ファイルで送る。進捗は応答ごとに進む。明示した言語は `languages[]` に保存し、自動判定ならこの項目を省く。サーバー側の分割設定と録音文脈のプロンプトは明示した場合だけ依頼に含める。設定の有無とプロンプトの全文を再起動後も保持し、変更時には再準備する。音声のサンプル範囲は端末で検証する。これらの指定が認識の完全性を保証することはない。
 
-When OpenAI reports an exhausted account quota, the job stops. Inspect the attempt and review a fresh approval before retrying.
+発話時刻が不明な文字起こしは、個別に選べる本文へ分け、各部分に送信した音声範囲を保持する。同期字幕・SRT/VTT に含める条件は発話時刻の確認または本人による入力。保存応答の端末内での再解析・適用には追加送信を伴わない。アカウントの利用枠を使い切った場合は停止し、試行結果と新しい承認を確認して再試行する。[OpenAI の文字起こし仕様](https://developers.openai.com/api/docs/guides/transcription)
 
-## Model selection
+<a id="model-selection"></a>
 
-Each service has separate model preferences for transcription, vocabulary, explanations and translation. Vertex's **Set up recommended Gemini 4 combination** assigns `gemini-3.5-transcribe` to transcription, `gemini-4-hydrogen` (`LOW` thinking) to translation, `gemini-4-neon` (`MEDIUM` thinking) to vocabulary extraction, and `gemini-4-argon` (`HIGH` thinking) to explanations; replacing existing settings requires explicit selection. Vertex quick-select presets also include `gemini-4-carbon`. Gemini 4 models support `thinkingLevel` (`LOW`, `MEDIUM`, `HIGH`, `XHIGH`) and reject `MINIMAL` and `thinkingBudget` during request preparation. Publisher suggestions and manually entered Gemini IDs do not prove project access. Provider, model, location and credential changes invalidate pending suggestions and prepared requests, including switching away and back.
+## 用途別モデル
 
-A prepared request freezes the model, location, output limit, thinking/response settings, credential identity, source and request bodies. Changes to these inputs require fresh preparation and review. New model settings use the recommended output limit for the model and transport. Vertex Transcribe uses 32,768 tokens. Supported Gemini 4 streaming calls use 65,536, and non-streaming Argon and Carbon use 32,768. Other model IDs use a 16,384-token fallback. Switching to a numeric override freezes that value, including numbers saved by earlier versions. “Model recommended” restores automatic selection. Truncated responses remain ineligible for automatic publication. Existing approved jobs retain their original response and failure policies. Running jobs never switch models automatically.
+各サービスに文字起こし・語彙抽出・解説・翻訳の設定を別々に保存する。Vertex の「おすすめのGemini 4構成を設定」は次の組み合わせを設定する。既存の設定を置き換える操作は本人が選ぶ。
 
-**How to create subtitles** selects the transcription mode. The standard Transcribe path (`gemini-3.5-transcribe`) makes one VERBATIM request with word timestamps per prepared chunk through `generateContent`. General Gemini audio jobs (`gemini-4-*`) automatically default to subtitle mode and generate timed cues through `streamGenerateContent`. Unsupported combinations fail visibly. Timing failure or VAD disagreement never starts a second paid request or model fallback.
+| 用途 | モデル | 思考設定 |
+| --- | --- | --- |
+| 文字起こし | `gemini-3.5-transcribe` | Transcribe 専用 |
+| 翻訳 | `gemini-4-hydrogen` | `LOW` |
+| 語彙抽出 | `gemini-4-neon` | `MEDIUM` |
+| 解説 | `gemini-4-argon` | `HIGH` |
 
-## Application workflow
+候補には `gemini-4-carbon` もある。Gemini 4 で指定できる `thinkingLevel` は `LOW`、`MEDIUM`、`HIGH`、`XHIGH`。`MINIMAL` と `thinkingBudget` は準備時に拒否する。公開モデルの候補や手入力した ID へのアクセス可否はプロジェクトに依存する。サービス・モデル・ロケーション・認証情報を変更すると、元の設定に戻した場合も保留中の候補と準備済み依頼を無効にする。
 
-Open the transcription action for the whole recording or a selected range. Preparation verifies the source, prepares or reuses compatible FLAC blocks locally, and shows processed audio time and completed blocks. Ranges expand to include the complete subtitles they intersect. Text preparation freezes the selected material and model settings. Neither preparation path starts generation.
+依頼の準備時にモデル、ロケーション、出力上限、思考・応答設定、認証情報の識別子、出典と送信本文を確定する。入力を変更した場合は再準備・再確認する。出力トークンの推奨上限は Vertex Transcribe が 32,768、対応する Gemini 4 のストリーミングが 65,536、非ストリーミングの Argon・Carbon が 32,768、その他のモデル ID が 16,384。数値を手動指定した場合は、以前に保存した数値も含め、その値を固定する。「モデル推奨値を使用」で自動選択に戻す。途中で切れた応答は自動公開の対象外。承認済み依頼には当初の応答・失敗時ポリシーを適用し、実行中のモデルは自動で切り替えない。
 
-Before sending, review the service, model, selected material, prepared blocks, supported output limits and maximum sends including approved retries. Review the actual submitted audio duration where applicable. Changes to the source or settings require fresh review. Acknowledgement of an earlier unknown attempt and consent to send the newly reviewed request are separate actions.
+字幕の作成方法で文字起こしのモードを選ぶ。標準の `gemini-3.5-transcribe` は準備したブロックごとに `generateContent` へ一度、単語時刻を含む VERBATIM を依頼する。汎用の `gemini-4-*` は字幕モードが初期値で、`streamGenerateContent` から時刻付き字幕を受け取る。非対応の組み合わせはエラーを表示する。時刻の検証失敗や VAD との不一致を理由に追加送信したりモデルを変更したりすることはない。
 
-Study and Activity follow a job through the queue, execution and local application. Received subtitles appear in the ordinary list while later blocks run. Resume prepares a new approval for remaining work. Retrying local application reuses received results. Both the media history and Activity can reopen the job.
+<a id="application-workflow"></a>
 
-## Runtime progress and independent text batches
+## 依頼から結果の適用まで
 
-Study and Activity show live progress, structured runtime logs and history. Vocabulary, explanation, translation and general Gemini audio jobs stream SSE updates: reasoning/thought chunks emit only a privacy-preserving thinking status without storing or displaying thought text, while non-thought JSON answer fields are incrementally projected into readable provisional previews; provisional text cannot be saved or applied. Transcribe's synchronous API progresses by completed chunk, without token streaming or automatic Transcribe Live substitution. Opening or closing a view never restarts a request.
+1. 学習画面で作品全体または範囲を選ぶ。音声の準備では元ファイルを確認し、互換性のある FLAC を再利用するか端末内で作成する。画面には処理済みの音声時間とブロック数を表示する。選択範囲と交差する字幕は行全体を含める。テキスト依頼では対象本文とモデル設定を確定する。準備だけで生成は始まらない。
+2. サービス、モデル、対象の本文・音声、準備済みブロック、出力上限、承認する再試行を含む最大送信回数を確認する。音声では実際に送信する長さも表示する。出典や設定が変わったときは新たに確認する。以前の結果不明な試行の確認と、新しい送信の承認は別々の操作にする。
+3. 学習画面と「処理状況」で待機・実行・端末内適用の進捗を確認する。受信した字幕は後続ブロックの処理中にも通常の字幕一覧へ反映する。残作業の再開には新たな承認が必要。端末内の適用を再試行するときは受信済みの結果を使う。作品の履歴と「処理状況」のどちらからも依頼を開き直せる。
 
-Progress stays in existing panels without opening them or covering/resizing playback. History persists separately from learning backups; provisional text stays in memory. Missed UI updates can recover without accepting an old attempt's output.
+<a id="runtime-progress-and-independent-text-batches"></a>
 
-Choosing a reading passage targets its own subtitle ID, including when several passages share the same audio range. Text jobs split selected usable subtitles into context-aware blocks along sentence and pause boundaries bounded by cue count, character length, and estimated token budget (focusing broad explanation ranges around the matching sentence unit and attaching bounded surrounding context without context IDs). Request bodies map target subtitles to short per-block IDs (`S1`, `S2`, …) and map them back to original cue IDs during validation; vocabulary extraction deduplicates citations, trims to the block item cap, and preserves valid items when individual items in a batch fail validation. Vocabulary, explanation and translation jobs can continue untouched batches after a fully received, usage-settled output rejection (`SkipRejected`). They report succeeded/rejected counts and complete, partial or all-failed outcomes. Source changes, authentication or storage failures, ambiguous responses and cancellation still stop dispatch. Retrying failed batches requires a new approval. Successful results and reported usage remain available.
+## 進捗表示とテキスト依頼の分割
 
-## Credentials and dispatch
+学習画面と「処理状況」に進捗、構造化した実行ログ、履歴を表示する。進捗は既存パネルを自動で開かず、再生領域の寸法も変えない。履歴は学習バックアップと別に保存する。画面の更新が抜けても現在の試行に追従でき、画面の開閉で依頼が再開することはない。
 
-1. A native file dialog supplies the service-account JSON path. Rust validates the credential and fixed OAuth endpoint and protects it with per-user Windows DPAPI; there is no plaintext fallback. Import takes effect immediately, while cancellation leaves the credential unchanged. The project ID is read-only; changing projects requires another key.
-2. An exclusive data-directory lock prevents concurrent application processes. Startup records interrupted dispatches as unknown outcomes and revokes stale execution approval. Remaining work needs renewed approval after restart.
-3. The prepared scope binds immutable inputs and request templates. Preparing identical inputs reuses a matching `prepared` job. After that job finishes or is cancelled, the same range can be prepared again. The scope stays open for approval for 30 minutes. Work approved within this window can finish later.
-4. SQLite claims each request in the single shared dispatch lane. Authentication and the final dispatch checks revalidate the approval, source, request digest, cancellation and retry scope. The worker then records the start of dispatch before handing the request to transport.
-5. A valid response is saved and settled once. Pause and cancel stop later requests. Completed requests cannot be resent.
-6. Timeouts, interrupted connections, 3xx/5xx, malformed usage reports and incomplete response bodies stop the job with an unknown outcome. Definitive pre-generation HTTP client rejections (`400`, `401`, `403`, `404`, `409`, `422`) move the job to review without blocking the provider. Acknowledgement records that an unknown outcome was reviewed. A subsequent send requires separate approval.
+語彙・解説・翻訳と汎用 Gemini の音声依頼では SSE を受ける。思考部分は「思考中」の状態だけを表示し、思考本文は表示・保存しない。回答の JSON 項目から読みやすい暫定プレビューを組み立て、メモリ上だけに置く。この段階では保存・適用できない。Transcribe の同期 API はブロック完了単位で進捗を示し、トークン単位の配信や Transcribe Live への自動切り替えは行わない。
 
-The native scheduler shares a single HTTP lane between both services and between interactive and bulk work. A known in-flight request queues other work; an unknown outcome blocks only its own service. Waiting for pacing releases the lane, but never bypasses approval or accounting checks.
+同じ音声範囲を持つ本文が複数あっても、選択した字幕 ID の部分を対象とする。テキスト依頼は対象字幕を文と休止の境界で分け、字幕数・文字数・推定トークン数に上限を設ける。解説の対象が広い場合は該当する文を中心にし、前後の文脈は上限を設けて引用用 ID を付けずに渡す。対象字幕にブロック内の短い ID（`S1`、`S2` など）を割り当て、検証時に元の字幕 ID に戻す。語彙では引用の重複を除き、件数を上限内に収め、個々の提案が不正でも有効なものを保持する。
 
-Production transport uses fixed Google or OpenAI HTTPS endpoints, bounded responses, no redirects and no hidden transport retries. Approved jobs perform the bounded transient HTTP 429 retries below; the development validation CLI keeps single-attempt approval behavior.
+語彙・解説・翻訳で応答をすべて受信し利用量を確定できた場合、内容の検証で落ちたブロックを記録し、未着手のブロックを続けられる（`SkipRejected`）。成功・棄却件数と全件成功・一部成功・全件失敗を表示する。出典の変更、認証・ストレージの失敗、結果不明、キャンセルでは送信を止める。失敗分の再送には新たな承認が必要で、成功した結果と報告済み利用量は保持する。
 
-### Rate limits and HTTP 429 retries
+<a id="credentials-and-dispatch"></a>
 
-Approved jobs permit at most two automatic retries per request for HTTP 429: three sends total. They reuse the same prepared input and context, never resend completed requests, and recheck approval, source and limits before each send. Timeouts, disconnections, invalid usage and other HTTP errors are never automatically retried.
+## 認証情報と送信
 
-All ordinary AI tasks share a configurable minimum interval per service/project/model/location, initially 15 seconds (0–60 seconds in Settings). The first eligible request starts immediately. Consecutive 429 responses add independent congestion intervals of 20, 40 and 60 seconds. Pacing persists across reapproval and restart. The latest retry-backoff, cooldown or valid `Retry-After` deadline controls sending; server waits are never shortened. A wait longer than five minutes or a third 429 stops for review. Progress shows request ordinal, retry count and wait, with pause/cancel available. Restart needs fresh approval; UI countdowns do not dispatch requests.
+1. Vertex のサービスアカウント JSON はネイティブのファイル選択で指定する。Rust が内容と固定 OAuth エンドポイントを検証し、Windows ユーザー単位の DPAPI で保護する。平文での代替保存はしない。インポート成功時は即時反映し、キャンセル時は現在の認証情報を維持する。プロジェクト ID は読み取り専用で、変更には別のキーをインポートする。
+2. データディレクトリを排他ロックし、同じデータを使う二重起動を防ぐ。起動時は中断した送信を結果不明にし、以前の実行承認を失効させる。残りを再開する前に改めて承認する。
+3. 準備時に入力と依頼テンプレートを固定する。同一入力に対応する `prepared` 状態の依頼があれば再利用し、完了・取り消し後は同じ範囲を再準備できる。承認可能な期間は準備から 30 分。期限内に承認した処理はその後も完了できる。
+4. SQLite で個々の送信を確保する。認証時と送信直前に承認・出典・依頼のダイジェスト・取り消し・再試行範囲を確認し、送信開始を記録してから通信層に渡す。
+5. 有効な応答は一度だけ保存・精算する。一時停止・取り消しは後続送信を止める。完了した依頼は再送しない。
+6. タイムアウト、接続中断、HTTP 3xx/5xx、利用量報告の不正、応答本文の欠落は結果不明として停止する。生成前の明確な HTTP 拒否（`400`、`401`、`403`、`404`、`409`、`422`）は個別の依頼を要確認にし、そのサービスの他の依頼まで止めない。結果不明を確認済みにする操作は記録のみで、次の送信には別の承認を求める。
 
-Each rate-limited dispatch counts as a started send. Unacknowledged unknown attempts block fresh approval for their service. No retry changes the model or restores revoked approval.
+両サービスの対話的な処理と一括処理は一つの HTTP 送信枠を共有する。進行中の送信がある間は他の依頼を待機させる。結果不明で保留するのは該当サービスだけ。送信間隔を待つ間は共有枠を解放し、実際に送るときに承認・計上条件を再確認する。
 
-## Provider usage
+本番は Google・OpenAI の固定 HTTPS エンドポイントを使い、応答サイズを制限する。リダイレクトと通信層の暗黙の再試行は無効。承認済みの依頼だけが次節の一時的な HTTP 429 の再試行を利用できる。開発用検証 CLI の承認は一試行単位とする。
 
-The local AI database records each started send, including rejected requests and HTTP 429 retries. Preparing input, waiting for the lane, or stopping before dispatch does not increment this count. A recorded start does not establish delivery. An interrupted dispatch remains unknown until reviewed.
+<a id="rate-limits-and-http-429-retries"></a>
 
-Per-job and per-service histories sum the usage the provider reported. Valid token reports contribute input and output tokens, including reported reasoning tokens. Providers may report only audio duration. A complete, validated response with no usage metadata is saved once and completes that request. History counts it as a settled send with unreported usage. Reported zeros count toward the corresponding token or duration reports. In-flight and unknown outcomes do not count as settled sends with unreported usage. The submitted audio duration in the consent panel describes the input, independently of reported usage. Valid usage remains available when generated content is rejected or the result is deleted.
+### 送信間隔と HTTP 429
 
-## Local audio preparation
+一時的な HTTP 429 に対する自動再試行は、承認した一依頼につき最大 2 回（初回と合わせて 3 送信）。準備済みの入力と文脈を再利用し、送信ごとに承認・出典・上限を確認する。完了済みの依頼、タイムアウト、切断、利用量異常、その他の HTTP エラーを自動再送することはない。
 
-Preparation downloads the pinned streaming Silero model on first use, verifies size and SHA-256, and uses bundled CPU ONNX Runtime. This sends no media to either provider. The selected FFmpeg/ffprobe pair is retained for the operation and verified before use.
+通常の全用途は、サービス・プロジェクト・モデル・ロケーションの組み合わせごとに最短送信間隔を共有する。初期値は 15 秒、設定範囲は 0〜60 秒。条件を満たす最初の依頼は直ちに開始する。429 が連続すると輻輳間隔を段階的に 20・40・60 秒とし、再承認・再起動後も待機状態を保持する。再試行待ち、クールダウン、有効な `Retry-After` のうち最も遅い時刻まで待つ。サーバー指定の待ち時間は短縮しない。待ちが 5 分を超えた場合、または 3 回目の 429 で確認のため停止する。画面には依頼の順番、再試行数、待ち時間を表示し、一時停止・取り消しができる。カウントダウン表示が送信を開始することはない。
 
-FFmpeg decodes the selected stream/range once to mono 16 kHz PCM. Streaming VAD and bounded encoders produce exact FLAC ranges without memory growth proportional to recording length. Complete coverage is verified before a receipt; an early file is not a complete preparation or approval. Cancellation, source changes and errors stop owned processes and remove incomplete output; success removes temporary PCM.
+429 の応答を受けた送信も開始回数に含める。未確認の結果不明な試行があれば、そのサービスの新規承認を止める。再試行でモデルを変更したり、失効した承認を再有効化したりすることはない。
 
-OpenAI audio preparation encodes the entire selection first and measures the FLAC file. A file of at most 25,000,000 bytes remains one request, including recordings longer than four minutes. Oversized files use sustained low-speech-probability intervals of at least two seconds, with cuts at least 250 ms inside their edges. Candidates are sought across the available range near a size-based estimate, then encoded and measured; oversized candidates move back to earlier pauses. Only an actual file within the byte limit is accepted. If no sufficiently long pause fits, a forced cut within the limit remains marked for review. VAD indicates non-speech probability, not literal silence or a sentence boundary. No silence is removed and no overlapping context is added: submitted intervals cover the selected samples exactly once.
+<a id="provider-usage"></a>
 
-Vertex audio preparation follows the same whole-selection and sustained-pause policy. The selected transcription mode determines the duration bound: 15 minutes for [Vertex Transcribe with word timestamps](https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/gemini/3-5-transcribe), or 30,240 seconds (about 8.4 hours) for supported [Gemini audio-understanding models](https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/capabilities/audio-understanding) in subtitle mode. These are request bounds, not quality-based chunk targets. Model IDs remain user-selected; a custom model may impose stricter limits. If duration or measured size exceeds the bound, use a guarded sustained pause within both bounds, or a marked forced cut when none fits. There is no overlap or silence removal.
+## 利用量の記録
 
-Vertex inline audio uses a conservative application transport ceiling of 20,000,000 bytes for the serialized JSON request, including Base64. Preparation reserves 64 KiB for JSON and derives the FLAC allowance from the remainder. Request preparation and dispatch both check the complete expanded body. This is an application limit, not a claimed universal Standard PayGo or Transcribe API file limit: the explicit [20 MB documentation](https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/flex-paygo) concerns Flex PayGo. This application uses inline Standard PayGo transport.
+端末内の AI データベースに、拒否・429 の再試行を含めてすべての送信開始を記録する。準備、送信枠待ち、送信前の停止は開始回数に含まない。開始記録だけで相手に届いたかは判断できず、中断した送信は確認まで結果不明として扱う。
 
-OpenAI file transcription accepts no output-token setting. OpenAI selections are bounded to 24 hours by the application's usage-validation limit. Both services enforce a 300-second HTTP timeout; Vertex also enforces the configured output-token bound and rejects truncated results. Whole-file input does not guarantee complete recognition or sufficient output capacity. Boundary repair remains a separately approved request of at most 30 seconds.
+依頼別・サービス別の履歴に、相手が報告した入力・出力トークン（報告された推論トークンを含む）や音声時間を集計する。音声時間だけを報告する場合もある。利用量のない完全な有効応答は一度保存して処理を終え、精算済みの「利用量未報告」に数える。明示されたゼロは報告値として集計する。実行中・結果不明の送信は「利用量未報告」の精算済み件数から除く。承認時の音声時間は実際に送る入力の長さで、利用報告とは別に表示する。内容が検証で落ちた場合や結果を削除した後も、有効な報告は残る。
 
-Whole-file recognition can still omit or misrecognize speech, including repetitions. The application preserves the received text and evidence without filling gaps from guesses. Prepared requests show the actual submitted duration and approved sends, and no quality check starts an unapproved request.
+<a id="local-audio-preparation"></a>
 
-Receipts bind source/stream identity, tools, VAD model, generated audio and the selected profile. The sustained-pause profiles are `openai_file_silence`, `vertex_transcribe_file_silence` and `vertex_audio_file_silence`. New requests require a current preparation profile. Receipts also record the service and AI configuration generation captured before preparation. A new request can reuse audio when the saved context matches the current settings and the selected mode accepts the profile. Changing these settings during preparation invalidates the result for approval. Approved jobs and explicit resumes retain their frozen audio and execution plan. Source, stream or byte changes still invalidate reuse.
+## 端末内での音声準備
 
-## Transcript review and learning content
+初回に固定版のストリーミング Silero VAD を取得し、サイズと SHA-256 を検証する。推論には同梱の CPU 用 ONNX Runtime を使う。処理に使う FFmpeg と ffprobe の組を固定し、実行前に検証する。この準備でプロバイダーへのメディア送信は発生しない。
 
-Text validity and word timing are independent. Usable word anchors produce timed cues. Text with missing or unreliable anchors is kept in reading order as individually selectable passages. Sentence and length boundaries also split long unpunctuated passages. Each untimed passage keeps the exact submitted interval including context. Neighboring verified timings can guide replay. These bounds identify source audio, not sentence/word timing. Source blocks support reading, translation, explanations and cards; synchronized captions, caption-group pause and SRT/VTT omit them. A card may use an explicit audio subrange of at most 180 seconds within the block.
+FFmpeg で選択ストリーム・範囲を一度だけモノラル 16 kHz PCM に復号する。VAD とエンコーダーはストリーミング処理し、録音長に比例してメモリを増やさず正確な範囲の FLAC を作る。全サンプルの範囲を検証してから準備記録を発行する。途中のファイルに送信権限はない。取り消し・出典の変更・エラーでは起動したプロセスを止めて未完成の出力を削除し、成功時も一時 PCM を削除する。
 
-Very long source blocks remain subject to the existing text limits: transcription text is bounded near 1 MiB, AI source requests to 100 KB, and editor/draft fields to 64 KiB. Accepting a long audio file does not remove these learning-action limits. Word alignment, if added separately, would locate supplied text in audio; it would not recover words omitted by recognition.
+OpenAI はまず選択範囲全体の FLAC を作成・実測する。25,000,000 バイト以下なら、4 分を超えても一ファイルで送る。超過時は推定サイズに近い範囲から、発話確率の低い状態が 2 秒以上続く区間を探し、その両端から 250 ms 以上内側を分割候補とする。符号化して実測し、大きければ手前の休止へ戻る。上限内の実ファイルだけを採用し、適切な休止がなければ上限内で強制分割して要確認とする。VAD は非発話の確率を示すため、無音や文の境界が確定したとは扱わない。休止を削除せず、重なりも追加せず、選んだサンプルを一度ずつ送信範囲に含める。
 
-Only shared word anchors inside overlapping submissions are deduplicated; repetitions elsewhere remain. Conflicts choose a deterministic candidate while retaining alternatives in history. Missing responses remain pending; a valid empty response counts as received coverage without a no-speech confirmation. VAD observations remain inspectable, but neither suppress provider text nor block learning. Normal corrections use the subtitle editor; **Retranscribe** prepares a new request for review.
+Vertex も先に全体を試し、必要な場合に同じ休止条件で分割する。単語時刻付きの Vertex Transcribe は一依頼 15 分、対応する Gemini の字幕モードは 30,240 秒（約 8.4 時間）が上限。音質の目安とは別の、送信できる長さの制限である。本人が選んだカスタムモデルにさらに低い上限がある場合もある。長さ・実測サイズの両方に収まる休止を選び、見つからないときは強制分割として記録する。[Vertex Transcribe](https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/gemini/3-5-transcribe)・[Gemini の音声理解](https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/capabilities/audio-understanding)
 
-Quality-profile receipts retain exact boundary samples, kind and supporting pause through review. A forced boundary offers playback around the cut and an explicit review acknowledgement, even when requests have no overlap. It marks a possible split utterance, not a claim of silence, and never deletes the original response. Sample coordinates determine whether acoustic overlap exists; millisecond rounding alone cannot create a conflict or justify removing repeated text.
+Vertex のインライン音声は、Base64 を含むシリアライズ済み JSON 全体に対し、アプリ側で 20,000,000 バイトの上限を設ける。JSON 用に 64 KiB を確保し、残りから FLAC の上限を計算する。準備時と送信時の両方で展開済み本文を確認する。アプリが使うのはインラインの Standard PayGo。公開資料の「20 MB」は Flex PayGo の条件で、Standard PayGo や Transcribe 全般のファイル上限を示すものではない。[Flex PayGo の条件](https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/flex-paygo)
 
-Preparing a request captures the current subtitle rows, and approval activates a device-local publication session. Subtitle changes and the session record commit together. Only unchanged rows in fully received coverage can be replaced; cues crossing an unreceived boundary stay whole. Text/translation edits, added or deleted rows and moved-cue intervals are protected from later results, which remain available in the session. A newer approved request claims its interval from an older job. The previous complete edition is saved once; job completion does not replace the whole list again.
+OpenAI のファイル文字起こしは出力トークン数の指定を受け付けない。利用量検証のため、アプリで選べる長さは 24 時間まで。両サービスの HTTP タイムアウトは 300 秒。Vertex では指定した出力上限も適用し、打ち切られた結果は受理しない。長いファイルでは語句の欠落や誤認識、反復の聞き落とし、出力容量の不足があり得る。受信した本文と根拠を保持し、不明な部分を補わない。準備画面に実際の送信時間と承認回数を表示し、品質確認から追加送信を始めることはない。境界の修復は最大 30 秒の別依頼として承認する。
 
-Subtitle edits do not invalidate frozen audio or stop later audio requests. Source, track and language checks remain separate, and selections beyond the current media duration cannot publish. Restoring an edition or importing another subtitle source detaches automatic publication and stops remaining requests before dispatch. Learning restore clears publication authority. Reopening settled results or retrying local application never resends completed requests or changes saved cards.
+準備記録は出典・音声ストリーム・ツール・VAD モデル・生成音声・選択プロファイルと、準備開始時のサービスおよび AI 設定世代を結び付ける。休止で分割するプロファイルは `openai_file_silence`、`vertex_transcribe_file_silence`、`vertex_audio_file_silence`。新規依頼では現行プロファイルを要求し、保存時の設定が現在と一致しモードが対応する場合に再利用する。準備中の設定変更は承認を無効にする。承認済み依頼と明示的な再開では固定した音声・実行計画を保持し、元ファイル・ストリーム・バイト列が変われば再利用を拒否する。
 
-Vocabulary/explanations validate cited IDs and selected text; dictionary forms preserve the lexeme and semantic roles, and A2/B1/C1 affects the frozen request. Translation rechecks text, timing, language and status before application; quoted instructions remain data and structured content is preserved. Cards retain source/translation snapshots and independent audio; alternative examples are labeled and later transcript/cache edits do not change saved sources.
+<a id="transcript-review-and-learning-content"></a>
 
-## Saved responses and local recovery
+## 文字起こしの確認と学習への利用
 
-Audio responses retain bounded, allowlisted evidence in the device-local AI database before settlement, bound to the immutable request and parser revision. Evidence includes usable non-thought text, timing/completion information and usage; it excludes credentials, authorization, thought text, tool calls and arbitrary diagnostics. Provider text is rendered as plain text. Oversized values are omitted whole, and malformed JSON retains only a fixed rejection state; incomplete evidence cannot be reparsed. Persistence failure prevents settlement and provider-derived publication. Settlement failure leaves evidence inspectable and the attempt unresolved.
+本文の妥当性と単語時刻の確かさを別々に扱う。信頼できる単語時刻からは同期可能な字幕を作る。時刻が欠けている、または信頼できない本文は、読み順を保った個別に選べる段落として保存する。句読点の少ない長文も文・長さの境界で分割する。各段落は文脈を含む実際の送信範囲を持ち、近くの確認済み時刻を聞き直しの目安にできる。送信範囲や再生の目安から発話時刻を作らない。「音声範囲」（`source_block`）の本文は読む・翻訳する・解説を得る・候補に保存する操作に使える。同期表示、字幕グループ末尾での一時停止、SRT/VTT 出力には確認済みまたは本人が入力した字幕時刻を使う。用例のカード音声にはブロック内で明示した最大 180 秒の範囲を使える。
 
-**Transcription history** can locally reparse complete evidence and recover usable settled text, including source blocks. **Use saved results** explicitly applies an eligible complete result; opening history does not replace subtitles. In the result panel, choose **Reparse and compare** on an audio block to see the original and candidate row counts, read either full text and inspect word-timing diagnostics. Choose **Select this parser candidate**, then apply it to the material. Raw response JSON is available separately in the block details. Previously published results can be reviewed against the saved evidence. Replacement checks the source and current rows to protect subsequent edits. Reparse is idempotent for a parser revision and neither reads audio, uses credentials, sends HTTP nor changes original responses, approvals or usage. Invalid/incomplete candidates and unresolved attempts cannot supply a selected provider reparse result.
+長い音声を受け付けた場合も、文字起こし本文は約 1 MiB、AI に渡す出典本文は 100 KB、エディターや下書きの各入力欄は 64 KiB が上限。単語アラインメントを別途実装した場合に推定できるのは、既知の本文が音声のどこにあるかまでで、認識されなかった語は復元できない。
 
-The advanced range editor permits manual recovery after pausing the old job and waiting for its in-flight request. Listen to the prepared audio, enter text with positive-width times within its submitted interval, and explicitly confirm no speech if deleting every row. Copied provider text still needs authored times; invalid anchors are never clamped, interpolated or relabeled as valid. Manual revisions remain separate from original evidence, survive later provider responses and reject stale or competing edits.
+送信した音声が実際に重なり、単語時刻を共有する場合だけ、その重複を除く。別の箇所での反復は残す。競合時は一定の規則で候補を選び、別案を履歴に残す。未受信は保留し、有効な空応答は「受信済み」にする。空応答と本人による「発話なし」の確認を区別する。VAD の観測は確認できるが、受信した本文を削除したり学習を妨げたりする判断には使わない。通常の訂正は字幕エディターで行い、再文字起こしは新しい依頼として準備・確認する。
 
-An unknown attempt permits local authored correction. Saving or applying a correction leaves the attempt open for separate review. Applying a complete older result requires a validated effective result or manual revision for every range and rechecks the source and current revision. VAD/boundary reviews are optional; a valid empty provider response needs no extra no-speech decision. Application uses the publication mechanism, records adoption and blocks further sending from that old job. Saved cards and original accounting remain unchanged.
+準備記録には境界の正確なサンプル位置、境界の種類、根拠となる休止を保持する。強制分割の前後は再生して確認済みにできる。送信範囲に重なりがなくても、発話が途中で分かれた可能性の目印として表示する。元の応答は保持する。音声の重なりはサンプル座標で判定し、ミリ秒への丸めだけで競合としたり反復を削除したりしない。
 
-Advanced boundary repair remains a separate request for at most 30 seconds of audio. The user reviews its scope before sending and can compare the result with the original. It never runs as an automatic fallback.
+準備時に現在の字幕行を記録し、承認時に端末内で字幕の公開状態を管理し始める。字幕の変更と公開記録は同じトランザクションで保存する。完全に受信した範囲のうち、準備後に変更されていない行だけを置き換える。未受信の境界にまたがる字幕はそのまま残す。手編集した本文・訳、追加・削除した行、移動した字幕の範囲を後着の結果が上書きすることはなく、その結果は依頼内で確認できる。同じ範囲を含む新しい承認があれば、新しい依頼に公開権を移す。以前の字幕版全体は一度だけ保存し、依頼の完了時に字幕一覧全体を再度置き換えることはない。
 
-Activity lists prepared requests and unfinished inputs. Discarding a prepared request also removes its unused audio, including when its original editor has been closed. Deleting a saved result removes its response and makes it ineligible for recovery, reapproval and publication. A running request or an unacknowledged unknown outcome must be handled first. Shared audio stays available to its other jobs. Learning records, edited subtitle drafts and saved excerpts remain accessible from the media. Attempt-level accounting continues to record service, started sends, reported usage and unresolved outcomes after removal. Interrupted cleanup resumes at startup.
+字幕の編集後も準備済み音声を使って後続の依頼を実行できる。元ファイル・トラック・言語は別に照合し、現在の作品の再生時間を超える範囲は公開できない。以前の字幕版への復帰や別字幕の取り込みでは自動公開を解除し、未送信分を止める。学習データの復元では公開権を消去する。精算済み結果の再表示・端末内適用は、完了分の再送や保存済み用例の書き換えを起こさない。
 
-## Earlier draft bookmarks
+語彙・解説は引用 ID と選択本文を検証する。提案する見出しは同じ語彙の辞書形にし、誰が何をするかなどの意味役割を保つ。A2・B1・C1 などの習熟度は準備時の依頼に反映する。翻訳は適用前に本文・時刻・言語・状態を照合し、引用中の指示も本文として扱って構造を保持する。AI の提案は学習者が保存した時点で候補になる。カードにする際は本人が新規作成または同じ学習言語の既存カードを選ぶ。用例には場面の原文と出典、カード音声を保存する。説明用の別例文は区別して表示し、字幕・キャッシュ・カードの編集後も保存時の出典を保持する。
 
-Earlier excerpt bookmarks remain available through **Transcription history → Saved excerpts for this media**:
+<a id="saved-responses-and-local-recovery"></a>
 
-1. Select contiguous received cues, or open the original source block when timing or a response is unavailable.
-2. Save a bookmark, edit its text and positive audio range within the source bounds, listen and explicitly confirm the excerpt. Editing text or time requires confirmation again.
-3. Enter a term and meaning to save a card with independent text, audio and provenance. Optional explanation requests require separate preparation and approval; suggestions open a reviewable card form and never save automatically.
+## 保存応答の再解析と端末内での復旧
 
-Confirmation records a local authored excerpt, not approval of the original timestamps or full track. Warnings remain visible, and untimed text retains only its submitted audio bounds. Replay is marked accepted only after native playback accepts it; the user still must listen and confirm. Caption-group pause is disabled during draft study so unrelated adopted cues do not stop replay.
+音声応答は精算前に、依頼と解析器の版に結び付けたサイズ制限付きの根拠を端末内 AI データベースに保存する。対象は許可した項目だけで、思考部分以外の生成本文・時刻・完了状態・利用量を含む。認証情報、Authorization、思考本文、ツール呼び出し、任意の診断は除く。生成本文はプレーンテキストとして表示する。大きすぎる値は丸ごと省き、不正 JSON は固定の棄却状態のみ残す。根拠が不完全なら再解析できない。保存に失敗したら精算・公開を止め、精算に失敗したら根拠を参照できるまま試行を未解決にする。
 
-Source identity/revisions are rechecked, including full hashes at confirmation, card extraction and cloud preparation/approval. Stale editors cannot authorize cards or requests. Editing an excerpt invalidates the prepared scope for that excerpt. Received output remains available if the source disappears. Bookmark editing, confirmation, card creation and export are local and leave API outcomes and usage unchanged.
+「文字起こし履歴」では完全な保存応答を端末内で再解析し、精算済みの利用可能な本文や音声範囲を復旧できる。履歴を開くと内容を確認でき、採用可能な結果を明示的に適用したときに字幕が変わる。結果パネルで対象の音声ブロックの「保存応答を再解析して比較」を選ぶと、元と候補の行数、全文、単語時刻の診断を確認できる。「この解析候補を選択」してから教材に適用する。元の JSON はブロックの詳細で個別に確認でき、公開済み結果とも比較できる。置換時には出典と現行の字幕行を再確認する。同じ解析器の版で再解析を繰り返しても結果は同じ。再解析に音声の読み込み、認証、HTTP は不要で、原応答・承認・利用量は保持する。検証不能・不完全な候補や未解決の試行から、プロバイダー応答の再解析結果を採用することはできない。
 
-Excerpt JSON identifies selected-range-only coverage. SRT/VTT requires current confirmed cues or authored timing and adds a uniquely named coverage receipt. Enclosing source-block bounds are not exported as synchronized cues, and missing ranges never acquire invented speech.
+詳細な範囲エディターで手動復旧する場合は、古い依頼を一時停止し、実行中の送信が終わるまで待つ。準備音声を聞き、送信範囲内に正の長さを持つ時刻と本文を入力する。全行を削除するときは「発話なし」を明示的に確認する。コピーした生成本文にも本人が付けた時刻を必要とし、不正な時刻の丸め・補間・付け替えは行わない。手動版は元の根拠と別に保存し、後着の応答から守る。古い編集・競合する編集は拒否する。
 
-## Device-local AI storage
+結果不明の試行でも本人の訂正を保存・適用できる。試行の結果不明状態は残り、別途確認する。完了済みの古い結果を適用するには、全範囲に有効な検証済み結果または手動版が必要で、出典と現在の版を再確認する。VAD・境界の確認は任意。有効な空応答に別途「発話なし」の判断は求めない。適用には通常の公開処理を使い、採用を記録してその古い依頼からの追加送信を止める。保存済み用例と元の利用記録を保持する。
 
-New profiles use the version-one schema in `data-v1/ai-usage.sqlite`. Startup leaves prior database files in place and opens only the new store. The new store records the immutable request scope, execution approval, dispatch history, reported usage and bounded evidence. Jobs, credentials and execution permissions cannot be restored from learning backups.
+詳細な境界修復は最大 30 秒の音声を対象に別の依頼を準備する。範囲を確認して送信し、元の結果と比較できる。自動の代替処理には使わない。
 
-## Learning backups and operational state
+「処理状況」には準備済み依頼と未完了の入力を表示する。準備済み依頼を破棄すると、エディターを既に閉じていても未使用の準備音声を削除する。保存結果を削除するには、実行中の送信や未確認の結果不明を先に処理する。削除した応答は復旧・再承認・公開の対象外となる。他の依頼と共有する音声は保持し、学習データ、編集済み字幕下書き、保存した抜粋は作品から開ける。サービス、送信開始数、報告済み利用量、未解決の結果は試行履歴に残す。削除が中断したときは次回起動時に続ける。
 
-Portable learning archives exclude operational AI state (paid jobs, approvals, provider evidence, usage history, publication sessions, and transcript-review operational state) and strip prior source bindings and confirmation authority from drafts and bookmarks. Restoring learning content clears device-local publication and operational review state without reviving job approval or publication authority; see [export and restore](data-transfer.md) for backup scope and restore behavior.
+<a id="earlier-draft-bookmarks"></a>
 
-## Development verification
+## 文字起こしから保存した抜粋
 
-The application supports Vertex and OpenAI; local recognition models and alternate runtimes are not automatically substituted. The development-only [Vertex validation CLI](vertex-verification.md#build-and-initialize-the-cli) uses a separate data root, supports explicitly approved requests and offline saved-response review, and is excluded from application distribution. The [test guide](testing.md) covers offline regressions, isolated live evaluation, and real FFmpeg, libmpv and Silero checks. Ordinary CI sends no paid provider requests.
+「文字起こし履歴」から「教材に保存した抜粋」を開く。
+
+1. 受信済みの連続した字幕を選ぶ。時刻や応答を取得できなかった場合は元の音声範囲を開く。
+2. 抜粋を保存し、原範囲内で本文と正の長さの再生区間を編集する。音声を聞き、本人が抜粋を確認する。本文や時刻を編集したら再確認する。
+3. 新規カードを作る場合は見出し表現と語義を入力する。同じ学習言語の既存カードを選ぶと、そのカードに用例を追加する。用例に残るのは確認した場面の原文・出典と独立したカード音声。解説を追加で依頼する場合は別の準備と承認が必要。提案は確認用フォームに表示し、自動保存しない。
+
+確認は本人がこの抜粋を作成した記録で、元の発話時刻やトラック全体の正しさを示すものではない。元の警告を表示し、時刻未確定の本文には送信した音声範囲を保持する。聞き直しはネイティブ再生が要求を受け付けてから「受け付け済み」にする。本人が実際に聞いてから確認する。抜粋の学習中は、別の採用済み字幕が聞き直しを中断しないようグループ末尾での一時停止を無効にする。
+
+出典の同一性と版は随時照合する。確認時、カード音声の抽出時、クラウド依頼の準備・承認時にはファイル全体のハッシュも確認する。古いエディターから用例の保存や送信を承認することはできない。抜粋の編集で、その抜粋について準備済みの送信範囲は失効する。出典を参照できなくなっても受信済み結果は残る。抜粋の編集・確認、用例の保存、エクスポートは端末内の操作で、API の試行結果と利用量を変更しない。
+
+抜粋の JSON に選択範囲だけを収録したことを明記する。SRT/VTT に出力できるのは現在の確認済み字幕または本人が時刻を付けた字幕で、一意な名前の範囲記録を添える。音声ブロック全体の境界は同期字幕として出力せず、結果のない範囲に発話を補わない。
+
+<a id="device-local-ai-storage"></a>
+
+## 端末内の AI データ
+
+新規プロファイルでは `data-v1/ai-usage.sqlite` のスキーマバージョン 1 を使う。起動時は以前のデータベースファイルをそのまま残し、現行のストアだけを開く。ここに固定した依頼範囲、実行承認、送信履歴、報告済み利用量、制限付きの根拠を記録する。学習バックアップから有料依頼、認証情報、実行許可を復元することはできない。
+
+<a id="learning-backups-and-operational-state"></a>
+
+## 学習バックアップと実行状態
+
+持ち運ぶ学習データから有料依頼・承認・プロバイダーの根拠・利用履歴・公開状態・文字起こし確認作業の実行状態を除く。下書きや抜粋は本文を残し、以前の出典との結び付けや確認権限を取り除く。学習データの復元では端末内の公開・実行状態を消去し、過去の依頼の承認や自動公開を再有効化しない。[エクスポートと復元](data-transfer.md)
+
+<a id="development-verification"></a>
+
+## 開発時の検証
+
+アプリの対応サービスは Vertex と OpenAI。ローカル認識モデルや別のランタイムへの自動切り替えは行わない。開発専用の Vertex 検証 CLI は独立したデータディレクトリで、明示承認付きの送信とオフラインの保存応答確認を行う。製品には同梱しない。通常の CI は有料送信を行わず、オフライン回帰、隔離した実サービス評価、実際の FFmpeg・libmpv・Silero を使う検証の手順を分けている。[Vertex 検証 CLI の初期化](vertex-verification.md#build-and-initialize-the-cli)・[テスト手順](testing.md)

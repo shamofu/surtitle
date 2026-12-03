@@ -127,8 +127,13 @@ fn candidate_creation_waits_for_unsaved_source_input_and_preserves_it(cx: &mut T
     harness.wait(cx, "candidate save completes after raw flush", |root, _| {
         !root.transfer_pending
     });
-    let (candidate, created) = reply.try_recv().unwrap().unwrap();
-    assert!(created);
+    let surtitle_core::CaptureResult::Candidate {
+        view: candidate,
+        created: true,
+    } = reply.try_recv().unwrap().unwrap()
+    else {
+        panic!("expected a new candidate");
+    };
     assert_eq!(
         candidate.draft.fields["term"],
         "Candidate must not replace raw input"
@@ -498,9 +503,21 @@ fn seed(root: &std::path::Path) {
     store
         .put_card(&StudyCard {
             id: "ui-card".into(),
-            media_id: media.id,
-            segment_id: cue.id.clone(),
-            source_cues: vec![cue.clone()],
+            examples: vec![surtitle_core::CardExample {
+                id: "ui-example".into(),
+                capture_key: "test:ui-example".into(),
+                saved_at: surtitle_core::now(),
+                media_id: media.id,
+                segment_id: cue.id.clone(),
+                source_cues: vec![cue.clone()],
+                source_title: media.title,
+                start_ms: 0,
+                end_ms: 900,
+                audio_path: None,
+                audio_clip_range: None,
+                audio_stream_index: None,
+            }],
+            last_reviewed_example_id: None,
             term: "at home".into(),
             meaning: "くつろいで".into(),
             example: cue.text,
@@ -508,15 +525,9 @@ fn seed(root: &std::path::Path) {
             due_at: "2000-01-01T00:00:00Z".into(),
             created_at: surtitle_core::now(),
             review_count: 0,
-            audio_path: None,
-            audio_clip_range: None,
-            audio_stream_index: None,
             suspended: false,
             translation: cue.translation,
             explanation: None,
-            source_title: media.title,
-            start_ms: 0,
-            end_ms: 900,
             memory: None,
             last_review: None,
         })

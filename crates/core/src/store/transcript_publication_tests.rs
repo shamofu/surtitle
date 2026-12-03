@@ -394,7 +394,7 @@ fn invalid_projection_rolls_back_coverage_and_subtitle_version() {
 }
 
 #[test]
-fn block_text_and_selected_card_audio_preserve_original_timing_in_archive_v3() {
+fn block_text_and_selected_card_audio_preserve_original_timing_in_archive() {
     let mut block = cue("block", 0, 300000, "Raw provider text");
     block.timing_precision = "source_block".into();
     let (directory, mut store) = fixture(std::slice::from_ref(&block));
@@ -427,9 +427,15 @@ fn block_text_and_selected_card_audio_preserve_original_timing_in_archive_v3() {
             }),
         )
         .unwrap();
-    assert_eq!((card.start_ms, card.end_ms), (1000, 61000));
-    assert_eq!(card.source_cues[0].end_ms, 300000);
-    assert_eq!(card.source_cues[0].timing_precision, "source_block");
+    assert_eq!(
+        (card.examples[0].start_ms, card.examples[0].end_ms),
+        (1000, 61000)
+    );
+    assert_eq!(card.examples[0].source_cues[0].end_ms, 300000);
+    assert_eq!(
+        card.examples[0].source_cues[0].timing_precision,
+        "source_block"
+    );
     assert!(
         store
             .save_card(
@@ -456,25 +462,20 @@ fn block_text_and_selected_card_audio_preserve_original_timing_in_archive_v3() {
             .is_err()
     );
     let archive = store.archive().unwrap();
-    assert_eq!(archive.schema_version, 3);
+    assert_eq!(archive.schema_version, crate::transfer::ARCHIVE_VERSION);
     crate::transfer::validate(&archive).unwrap();
     let mut forged = archive.clone();
-    forged.cards[0].start_ms = 0;
-    forged.cards[0].end_ms = 300000;
-    forged.cards[0].audio_clip_range = None;
+    forged.cards[0].examples[0].start_ms = 0;
+    forged.cards[0].examples[0].end_ms = 300000;
+    forged.cards[0].examples[0].audio_clip_range = None;
     assert!(crate::transfer::validate(&forged).is_err());
     store
         .restore(&archive, &directory.path().join("before.sqlite"))
         .unwrap();
     assert_eq!(
-        store.card(&card.id).unwrap().source_cues[0].timing_precision,
+        store.card(&card.id).unwrap().examples[0].source_cues[0].timing_precision,
         "source_block"
     );
-    for version in [1, 2, 3] {
-        let mut archive = archive.clone();
-        archive.schema_version = version;
-        crate::transfer::validate(&archive).unwrap();
-    }
 }
 
 #[test]
@@ -682,8 +683,11 @@ fn source_block_card_from_editor_draft_rechecks_the_saved_audio_range() {
     let card = store
         .save_card_from_editor_draft(&reference, &request, None, None)
         .unwrap();
-    assert_eq!((card.start_ms, card.end_ms), (1123, 61456));
-    assert_eq!(card.source_cues[0].end_ms, 300000);
+    assert_eq!(
+        (card.examples[0].start_ms, card.examples[0].end_ms),
+        (1123, 61456)
+    );
+    assert_eq!(card.examples[0].source_cues[0].end_ms, 300000);
     assert!(store.editor_draft("draft").is_err());
 }
 

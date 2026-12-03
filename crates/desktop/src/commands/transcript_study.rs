@@ -71,6 +71,7 @@ pub fn remove_draft_selection(
 pub async fn save_draft_selection_card(
     state: &AppState,
     request: SelectionCard,
+    destination: surtitle_core::CardDestination,
     operation_id: Option<String>,
 ) -> std::result::Result<(), String> {
     let committed_changes = state.changes.clone();
@@ -78,6 +79,7 @@ pub async fn save_draft_selection_card(
     let result = crate::application::transcript::study::save_draft_selection_card(
         state.clone(),
         request,
+        destination,
         operation_id,
     )
     .await;

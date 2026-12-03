@@ -712,33 +712,86 @@ async fn player_control_with_lease(
     }
     Ok(())
 }
-pub async fn play_card_audio(
+pub fn play_card_audio(
     app: crate::runtime::DesktopHost,
     state: AppState,
     card_id: String,
-) -> IpcResult<()> {
-    let state = state.clone();
-    on_main(app, move || {
-        let mut playback = state.playback.operation()?;
-        let card = lock(&state.db)?.card(&card_id)?;
-        let path = card
-            .audio_path
-            .context("card audio is missing; text review is still available")?;
-        let player = playback.player()?;
-        player.load(Path::new(&path))?;
-        player.control(&Control {
-            action: "play".into(),
-            value: None,
-            start_ms: None,
-            end_ms: None,
-            bounds: None,
-            track_kind: None,
-        })?;
-        playback.detach();
-        Ok(())
-    })
-    .await
-    .map_err(err)
+    example_id: String,
+    generation: String,
+) -> impl std::future::Future<Output = IpcResult<()>> + Send + 'static {
+    let reserved = state
+        .playback
+        .operation()
+        .and_then(|mut operation| operation.reserve_load());
+    async move {
+        let reserved = reserved.map_err(err)?;
+        let initial_state = state.clone();
+        let load = on_main(app.clone(), move || {
+            let mut playback = initial_state.playback.operation()?;
+            if playback.session.load_generation != reserved {
+                return Ok(None);
+            }
+            let db = lock(&initial_state.db)?;
+            ensure!(
+                db.learning_generation()? == generation,
+                "Learning data was restored"
+            );
+            let card = db.card(&card_id)?;
+            let path = card
+                .examples
+                .iter()
+                .find(|example| example.id == example_id)
+                .and_then(|example| example.audio_path.as_deref())
+                .context("card audio is missing; text review is still available")?;
+            drop(db);
+            let player = playback.player()?;
+            player.load(Path::new(path))?;
+            player.control(&Control {
+                action: "play".into(),
+                value: None,
+                start_ms: None,
+                end_ms: None,
+                bounds: None,
+                track_kind: None,
+            })?;
+            playback.detach();
+            Ok(Some(playback.session.load_generation))
+        })
+        .await
+        .map_err(err)?;
+        let Some(load) = load else { return Ok(()) };
+        // mpv acknowledges loadfile before it knows whether the clip decodes.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(8);
+        loop {
+            let state = state.clone();
+            let ready = on_main(app.clone(), move || {
+                let mut playback = state.playback.operation()?;
+                if playback.session.load_generation != load {
+                    return Ok(true);
+                }
+                let status = playback.poll();
+                if let Some(error) = status.error {
+                    anyhow::bail!(error);
+                }
+                ensure!(
+                    !status.ready
+                        || status.tracks.is_empty()
+                        || status.tracks.iter().any(|track| track.kind == "audio"),
+                    "The saved clip contains no audio track"
+                );
+                Ok(status.ready)
+            })
+            .await
+            .map_err(err)?;
+            if ready {
+                return Ok(());
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err("The saved clip did not finish loading".into());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        }
+    }
 }
 /// The caller already validated/materialized the portable archive. Neither this
 /// operation nor player reconciliation imports any operational settings or costs.

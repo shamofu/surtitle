@@ -15,10 +15,13 @@ impl PendingCardAudio {
         }
     }
 
-    /// The callback must return success only after committing the card and its audio reference.
-    pub(crate) fn commit_with<T>(mut self, save: impl FnOnce(&Path) -> Result<T>) -> Result<T> {
+    /// Keep this clip only when the committed example adopted it. A duplicate save keeps its original clip.
+    pub(crate) fn commit_with(
+        mut self,
+        save: impl FnOnce(&Path) -> Result<surtitle_core::CardPromotion>,
+    ) -> Result<surtitle_core::CardPromotion> {
         let saved = save(&self.path)?;
-        self.committed = true;
+        self.committed = saved.added;
         Ok(saved)
     }
 }

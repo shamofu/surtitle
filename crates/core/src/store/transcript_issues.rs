@@ -194,7 +194,7 @@ mod tests {
         assert!(store.list_segments("media").unwrap().is_empty());
         assert_eq!(store.list_transcript_issues("media").unwrap().len(), 2);
         let archive = store.archive().unwrap();
-        assert_eq!(archive.schema_version, 3);
+        assert_eq!(archive.schema_version, crate::transfer::ARCHIVE_VERSION);
         for extension in ["json", "zip"] {
             let path = directory.path().join(format!("notes.{extension}"));
             if extension == "json" {
@@ -216,12 +216,6 @@ mod tests {
             assert_eq!(store.list_transcript_issues("media").unwrap().len(), 2);
             assert!(store.list_segments("media").unwrap().is_empty());
         }
-        let mut legacy = serde_json::to_value(&archive).unwrap();
-        legacy["schemaVersion"] = 1.into();
-        legacy.as_object_mut().unwrap().remove("transcriptIssues");
-        let legacy: LearningArchive = serde_json::from_value(legacy).unwrap();
-        crate::transfer::validate(&legacy).unwrap();
-        assert!(legacy.transcript_issues.is_empty());
     }
 
     #[test]

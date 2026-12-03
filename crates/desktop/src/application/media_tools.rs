@@ -9,6 +9,7 @@ use std::{
 };
 use surtitle_tools::*;
 mod card_audio;
+pub(crate) use card_audio::saved_audio_available;
 mod pending_card_audio;
 pub(crate) use pending_card_audio::PendingCardAudio;
 
