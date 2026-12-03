@@ -11,12 +11,12 @@ Click-Ui -Id settings-tab-ai
 Click-Ui -Id vertex-credential-import
 Complete-FileDialog -Cancel
 Click-Ui -Id model-discovery -Enabled
-Click-Ui -Id model-discovery-dismiss -Enabled
+Click-Ui -Id model-discovery-dismiss -Enabled -ViewportId settings-scroll
 Wait-UiGone -Id model-discovery-dismiss
 Click-Ui -Name OpenAI
 $null = Wait-Ui -Id settings-apiKey
 Click-Ui -Id model-discovery -Enabled
-Click-Ui -Id model-discovery-dismiss -Enabled
+Click-Ui -Id model-discovery-dismiss -Enabled -ViewportId settings-scroll
 Wait-UiGone -Id model-discovery-dismiss
 Click-Ui -Name 'Vertex AI'
 $null = Wait-Ui -Id vertex-credential-import -Enabled

@@ -79,80 +79,56 @@ function Restart-UiApp {
 function Invoke-UiCaptureProcess([Diagnostics.ProcessStartInfo]$Info) {
     $info.UseShellExecute = $false
     $info.CreateNoWindow = $true
+    $info.RedirectStandardError = $true
     $capture = [Diagnostics.Process]::Start($info)
     try {
+        $readError = $capture.StandardError.ReadToEndAsync()
         if (!$capture.WaitForExit(10000)) {
             $capture.Kill($true)
-            $capture.WaitForExit()
+            $null = $capture.WaitForExit(1000)
             throw 'Window capture exceeded 10 seconds.'
         }
         if ($capture.ExitCode -ne 0) {
-            throw "Window capture exited with code $($capture.ExitCode)."
+            $detail = $readError.GetAwaiter().GetResult().Trim()
+            throw "Window capture exited with code $($capture.ExitCode). $detail"
         }
     } finally {
         $capture.Dispose()
     }
 }
 
-function Invoke-UiWindowCapture([long]$CandidateWindowHandle = 0) {
+function Invoke-UiWindowCapture {
     if (!$script:UiApp -or $script:UiApp.HasExited) { throw 'The fixture has exited.' }
+    $handle = $script:UiApp.MainWindowHandle
+    if ($handle -ne [IntPtr]::Zero -and ![SurtitleUiDesktop]::RespondsToMessages($handle)) {
+        Write-Warning 'Skipping UIA and PrintWindow failure capture because the fixture is unresponsive.'
+        return
+    }
     # A stalled UIA provider or PrintWindow can block a thread indefinitely.
     $info = [Diagnostics.ProcessStartInfo]::new((Join-Path $PSHOME 'pwsh.exe'))
     foreach ($arg in @('-NoProfile', '-NonInteractive', '-STA', '-File',
         (Join-Path $PSScriptRoot 'ui-e2e/capture-failure.ps1'),
-        $script:UiApp.Id, $script:UiExe, $script:EvidenceDir, $CandidateWindowHandle)) {
+        $script:UiApp.Id, $script:UiExe, $script:EvidenceDir)) {
         $info.ArgumentList.Add([string]$arg)
     }
     Invoke-UiCaptureProcess $info
 }
 
-function Assert-UiCandidatePixels([string]$Path, [int]$Width, [int]$Height) {
-    $image = [Drawing.Bitmap]::new($Path)
+function Save-UiCandidateImage([IntPtr]$Handle, [int]$Width, [int]$Height,
+        [ValidateSet('candidate-before-preview', 'candidate-before-save')][string]$Stem) {
+    $path = Join-Path $script:EvidenceDir "$Stem.png"
+    $info = [Diagnostics.ProcessStartInfo]::new($script:CaptureExe)
+    foreach ($arg in @($Handle.ToInt64(), $script:UiApp.Id, $script:UiExe, $path)) {
+        $info.ArgumentList.Add([string]$arg)
+    }
+    Invoke-UiCaptureProcess $info
+    $image = [Drawing.Bitmap]::new($path)
     try {
         if ($image.Width -ne $Width -or $image.Height -ne $Height) {
             throw "Image size $($image.Width)x$($image.Height) differs from the fixture client size ${Width}x${Height}."
         }
-        # A successful encoder exit can still produce a black or empty surface.
-        $background = $image.GetPixel([int]($image.Width / 2), [int]($image.Height / 2)).ToArgb() -band 0xffffff
-        for ($y = 1; $y -lt 32; $y++) {
-            for ($x = 1; $x -lt 32; $x++) {
-                $color = $image.GetPixel([int]($image.Width * $x / 32), [int]($image.Height * $y / 32))
-                if (($color.ToArgb() -band 0xffffff) -ne $background) { return }
-            }
-        }
-        throw 'Window capture returned a uniformly colored candidate image.'
-    } finally {
-        $image.Dispose()
-    }
-}
-
-function Save-UiCandidateImage([IntPtr]$Handle, [int]$Width, [int]$Height) {
-    $ownerId = 0
-    $null = [SurtitleUiDesktop]::GetWindowThreadProcessId($handle, [ref]$ownerId)
-    if ($handle -eq [IntPtr]::Zero -or $ownerId -ne $script:UiApp.Id -or
-        $script:UiApp.Path -ne $script:UiExe -or ![SurtitleUiDesktop]::IsWindowVisible($handle)) {
-        throw 'The fixture main window is unavailable for candidate capture.'
-    }
-    $path = Join-Path $script:EvidenceDir 'candidate-before-save.png'
-    # Windows Graphics Capture reads the composed client surface of this HWND
-    # directly, without asking the app's UI thread to paint or collecting other windows.
-    $info = [Diagnostics.ProcessStartInfo]::new($script:TestFfmpeg)
-    $filter = "gfxcapture=hwnd=$($handle.ToInt64()):capture_cursor=0,hwdownload,format=bgra,format=rgb24"
-    foreach ($arg in @('-nostdin', '-hide_banner', '-loglevel', 'error', '-y',
-        '-filter_complex', $filter, '-frames:v', '1', '-update', '1', $path)) {
-        $info.ArgumentList.Add($arg)
-    }
-    try {
-        Invoke-UiCaptureProcess $info
-        Assert-UiCandidatePixels $path $Width $Height
-        return 'Windows Graphics Capture'
-    } catch {
-        # Some local FFmpeg builds omit gfxcapture. Keep the fallback window-only.
-        Write-Warning "Windows Graphics Capture failed: $_ Using PrintWindow for the fixture client."
-        Invoke-UiWindowCapture $handle.ToInt64()
-        Assert-UiCandidatePixels $path $Width $Height
-        return 'PrintWindow'
-    }
+    } finally { $image.Dispose() }
+    return 'DXGI Desktop Duplication'
 }
 
 function Save-UiScenarioResults {
@@ -238,6 +214,10 @@ try {
         if (!(Test-Path -LiteralPath (Join-Path $ResourceDir "native/$dll"))) { throw "Missing native dependency $dll. Run native-prepare.ps1 -WithDevModel." }
     }
     & cargo build --locked -p surtitle --features e2e-test
+    if ($Scenario -notin 'core', 'multi', 'faults') {
+        & cargo build --locked -p gpui-pre-windows --example candidate_capture
+        $script:CaptureExe = (Resolve-Path 'work/target/debug/examples/candidate_capture.exe').Path
+    }
     $script:UiExe = Join-Path $runDirectory 'surtitle-ui-test.exe'
     Copy-Item -LiteralPath (Join-Path $repo 'work/target/debug/surtitle.exe') -Destination $script:UiExe
     $embedded = Join-Path $runDirectory 'embedded.srt'

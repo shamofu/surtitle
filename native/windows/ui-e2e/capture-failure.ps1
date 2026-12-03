@@ -2,8 +2,7 @@
 param(
     [Parameter(Mandatory)][int]$AppProcessId,
     [Parameter(Mandatory)][string]$FixtureExe,
-    [Parameter(Mandatory)][string]$EvidenceDir,
-    [long]$CandidateWindowHandle = 0
+    [Parameter(Mandatory)][string]$EvidenceDir
 )
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'driver.ps1')
@@ -67,13 +66,13 @@ function Save-UiWindowSnapshot($Window, [string]$Stem) {
     $null = Save-UiWindowImage ([IntPtr]$window.Current.NativeWindowHandle) $size.Width $size.Height $Stem
 }
 
-function Save-UiWindowImage([IntPtr]$Handle, [int]$Width, [int]$Height, [string]$Stem, [int]$Flags = 2) {
+function Save-UiWindowImage([IntPtr]$Handle, [int]$Width, [int]$Height, [string]$Stem) {
     if ($Width -le 0 -or $Height -le 0 -or $Width -gt 8192 -or $Height -gt 8192) { return $false }
     $bitmap = [Drawing.Bitmap]::new($Width, $Height)
     $graphics = [Drawing.Graphics]::FromImage($bitmap)
     $dc = $graphics.GetHdc()
     try {
-        if ([SurtitleUiDesktop]::PrintWindow($Handle, $dc, $Flags)) {
+        if ([SurtitleUiDesktop]::PrintWindow($Handle, $dc, 2)) {
             $graphics.ReleaseHdc($dc)
             $dc = [IntPtr]::Zero
             $bitmap.Save((Join-Path $script:EvidenceDir "$Stem.png"), [Drawing.Imaging.ImageFormat]::Png)
@@ -87,19 +86,4 @@ function Save-UiWindowImage([IntPtr]$Handle, [int]$Width, [int]$Height, [string]
     }
 }
 
-if ($CandidateWindowHandle) {
-    $handle = [IntPtr]$CandidateWindowHandle
-    $ownerId = 0
-    $null = [SurtitleUiDesktop]::GetWindowThreadProcessId($handle, [ref]$ownerId)
-    $rect = [SurtitleUiDesktop+Rect]::new()
-    if ($ownerId -ne $AppProcessId -or ![SurtitleUiDesktop]::IsWindowVisible($handle) -or
-        ![SurtitleUiDesktop]::GetClientRect($handle, [ref]$rect)) {
-        throw 'The fixture main window is unavailable for candidate capture.'
-    }
-    # PW_RENDERFULLCONTENT | PW_CLIENTONLY matches the WGC client-area image.
-    if (!(Save-UiWindowImage $handle $rect.Right $rect.Bottom 'candidate-before-save' 3)) {
-        throw 'Could not capture the candidate window image.'
-    }
-} else {
-    Save-UiFailureEvidence
-}
+Save-UiFailureEvidence

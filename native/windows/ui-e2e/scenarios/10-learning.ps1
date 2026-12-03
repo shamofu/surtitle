@@ -17,28 +17,38 @@ function Set-CandidateField([string]$Id, [string]$Text) {
 }
 
 function Write-CandidateEvidence($State) {
-    $State | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $script:EvidenceDir 'candidate-before-save.json')
+    $State | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $script:EvidenceDir 'candidate-before-save.json')
 }
 
-function Invoke-CandidateSave($Main, [IntPtr]$Handle, $State) {
+function Save-UiLivenessCheckpoint([IntPtr]$Handle, $State, $Watch, [string]$Stage) {
+    $Watch.stage = $State.stage = $Stage
+    $ownerId = 0
+    $threadId = [SurtitleUiDesktop]::GetWindowThreadProcessId($Handle, [ref]$ownerId)
+    $responsive = if ($threadId -and !$script:UiApp.HasExited -and
+        $ownerId -eq $script:UiApp.Id -and $script:UiApp.Path -eq $script:UiExe) {
+        [SurtitleUiDesktop]::RespondsToMessages($Handle)
+    }
+    if ($responsive -eq $false) { $Watch.probeOnExit = $true }
+    $State.checkpoints.Add([ordered]@{
+        stage = $Stage; utc = [datetime]::UtcNow.ToString('o'); responsive = $responsive
+    })
+    Write-CandidateEvidence $State
+}
+
+function Save-CandidateView([IntPtr]$Handle, $Geometry, [string]$Stem) {
     $origin = [SurtitleUiDesktop+Point]::new()
     if (![SurtitleUiDesktop]::ClientToScreen($Handle, [ref]$origin)) { throw 'Cannot locate the fixture client area.' }
     $client = [SurtitleUiDesktop+Rect]::new()
     if (![SurtitleUiDesktop]::GetClientRect($Handle, [ref]$client)) { throw 'Cannot measure the fixture client area.' }
-    $State.clientOrigin = @($origin.X, $origin.Y)
-    $State.clientSize = @($client.Right, $client.Bottom)
-    $State.workArea = [Windows.Forms.Screen]::FromHandle($Handle).WorkingArea.ToString()
-    $State.dpi = [SurtitleUiDesktop]::GetDpiForWindow($Handle)
-    $State.responsiveBeforeCapture = [SurtitleUiDesktop]::RespondsToMessages($Handle)
-    Write-CandidateEvidence $State
-    try {
-        $State.captureMethod = Save-UiCandidateImage $Handle $client.Right $client.Bottom
-    } catch {
-        $State.captureError = $_.Exception.Message
-        Write-Warning "Candidate capture failed: $($State.captureError)"
-    }
-    $State.stage = 'locating-button'
-    Write-CandidateEvidence $State
+    $Geometry.clientOrigin = @($origin.X, $origin.Y)
+    $Geometry.clientSize = @($client.Right, $client.Bottom)
+    $Geometry.workArea = [Windows.Forms.Screen]::FromHandle($Handle).WorkingArea.ToString()
+    $Geometry.dpi = [SurtitleUiDesktop]::GetDpiForWindow($Handle)
+    Save-UiCandidateImage $Handle $client.Right $client.Bottom $Stem
+}
+
+function Invoke-CandidateSave($Main, [IntPtr]$Handle, $State, $Watch) {
+    Save-UiLivenessCheckpoint $Handle $State $Watch 'locating-button'
     # The save button is pinned outside the form's scroll area. UIA Invoke
     # clicks its center in GPUI. Record that point immediately before dispatch.
     $save = Wait-UiState {
@@ -54,8 +64,7 @@ function Invoke-CandidateSave($Main, [IntPtr]$Handle, $State) {
             if ($State.buttonType -eq 'ControlType.Button' -and $State.enabled) { return $element }
         }
     } 'an enabled save-source button'
-    $State.stage = 'hit-test'
-    Write-CandidateEvidence $State
+    Save-UiLivenessCheckpoint $Handle $State $Watch 'hit-test'
     Set-UiForeground $Main
     $bounds = $save.Current.BoundingRectangle
     $center = $null
@@ -72,11 +81,9 @@ function Invoke-CandidateSave($Main, [IntPtr]$Handle, $State) {
     Write-CandidateEvidence $State
     while ($hit -and $hit.Current.ProcessId -eq $script:UiApp.Id) {
         if ([Windows.Automation.Automation]::Compare($hit, $save)) {
-            $State.stage = 'invoking'
-            Write-CandidateEvidence $State
+            Save-UiLivenessCheckpoint $Handle $State $Watch 'invoking'
             $save.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
-            $State.stage = 'invoked'
-            Write-CandidateEvidence $State
+            Save-UiLivenessCheckpoint $Handle $State $Watch 'invoked'
             return $save
         }
         $hit = [Windows.Automation.TreeWalker]::RawViewWalker.GetParent($hit)
@@ -89,17 +96,42 @@ Click-Ui -Id nav-cards
 Click-Ui -Id notebook-candidates
 $main = Get-AppWindow
 $candidateHandle = [IntPtr]$main.Current.NativeWindowHandle
-Click-Ui -Id source-preview-audio -Enabled
-Set-CandidateField source-term 'practice phrase'
-$answer = 'meaning visible only after reveal'
-Set-CandidateField source-meaning $answer
-$null = Wait-Ui -Id source-preview-audio -Enabled -Seconds 90
-if ($previewError = Find-Ui -Id source-error) {
-    throw "Candidate audio preview failed: $($previewError.Current.Name)"
+$observation = [ordered]@{
+    stage = 'opening-candidate'; buttonFound = $null; saveDisabledAfterInvoke = $null
+    previewWindow = [ordered]@{}; checkpoints = [Collections.Generic.List[object]]::new()
 }
-$observation = [ordered]@{ stage = 'capturing'; buttonFound = $null; saveDisabledAfterInvoke = $null }
+$watch = [hashtable]::Synchronized(@{ stage = $observation.stage; stop = $false; probeOnExit = $false })
+$job = Start-ThreadJob -FilePath (Join-Path $PSScriptRoot '../candidate-watchdog.ps1') -ArgumentList @(
+    $script:UiApp, $script:UiExe, $candidateHandle, $watch, $script:EvidenceDir, (Join-Path $repo 'work/target/debug'))
 try {
-    $save = Invoke-CandidateSave $main $candidateHandle $observation
+    $preview = Wait-Ui -Id source-preview-audio -Enabled
+    Save-UiLivenessCheckpoint $candidateHandle $observation $watch 'capturing-before-preview'
+    try {
+        $observation.previewCaptureMethod = Save-CandidateView $candidateHandle $observation.previewWindow 'candidate-before-preview'
+    } catch {
+        $observation.previewCaptureError = $_.Exception.Message
+        Write-Warning "Before-preview capture failed: $($observation.previewCaptureError)"
+    }
+    Save-UiLivenessCheckpoint $candidateHandle $observation $watch 'invoking-preview'
+    Click-Ui -Element $preview
+    Save-UiLivenessCheckpoint $candidateHandle $observation $watch 'entering-term'
+    Set-CandidateField source-term 'practice phrase'
+    Save-UiLivenessCheckpoint $candidateHandle $observation $watch 'entering-meaning'
+    $answer = 'meaning visible only after reveal'
+    Set-CandidateField source-meaning $answer
+    Save-UiLivenessCheckpoint $candidateHandle $observation $watch 'waiting-for-preview'
+    $null = Wait-Ui -Id source-preview-audio -Enabled -Seconds 90
+    if ($previewError = Find-Ui -Id source-error) {
+        throw "Candidate audio preview failed: $($previewError.Current.Name)"
+    }
+    Save-UiLivenessCheckpoint $candidateHandle $observation $watch 'capturing-before-save'
+    try {
+        $observation.captureMethod = Save-CandidateView $candidateHandle $observation 'candidate-before-save'
+    } catch {
+        $observation.captureError = $_.Exception.Message
+        Write-Warning "Before-save capture failed: $($observation.captureError)"
+    }
+    $save = Invoke-CandidateSave $main $candidateHandle $observation $watch
     $review = Wait-UiState {
         if ($saveError = Find-Ui -Id source-error) {
             throw "Candidate save failed: $($saveError.Current.Name)"
@@ -110,18 +142,22 @@ try {
         }
         $button
     } 'the saved candidate to be available for review' 150
-    $observation.stage = 'review-available'
-    Write-CandidateEvidence $observation
+    Save-UiLivenessCheckpoint $candidateHandle $observation $watch 'review-available'
 } catch {
-    $observation.responsiveOnFailure = [SurtitleUiDesktop]::RespondsToMessages($candidateHandle)
-    try { Write-CandidateEvidence $observation } catch { Write-Warning "Could not write save-button state: $_" }
+    try { Save-UiLivenessCheckpoint $candidateHandle $observation $watch $observation.stage } catch { Write-Warning "Could not write save-button state: $_" }
     Write-Warning "Candidate save stopped at '$($observation.stage)'. See candidate-before-save.json."
     try { Save-CandidateStoreEvidence } catch {
         Write-Warning "Could not read candidate save state: $_"
     }
     throw
+} finally {
+    $watch.stop = $true
+    try {
+        if (!(Wait-Job $job -Timeout 20)) { Write-Warning 'Candidate watchdog exceeded its cleanup deadline.' }
+        else { Receive-Job $job -ErrorAction Stop }
+    } catch { Write-Warning "Candidate watchdog failed: $_" }
+    try { Remove-Job $job -Force } catch { Write-Warning "Could not remove the candidate watchdog: $_" }
 }
-if ($observation.captureError) { throw "Candidate save reached review, but capture failed: $($observation.captureError)" }
 Click-Ui -Element $review
 
 # An answer must be revealed before it can be rated. Undoing the rating must
@@ -186,3 +222,11 @@ $null = Wait-UiState {
     $bounds = $main.Current.BoundingRectangle
     $bounds.Width -eq $windowed.Width -and $bounds.Height -eq $windowed.Height
 } 'Escape to restore the windowed player'
+
+# Both images are required. Complete the study and review assertions first so
+# a capture error cannot replace the scenario's original failure.
+$imageErrors = @(
+    if ($observation.previewCaptureError) { "before preview: $($observation.previewCaptureError)" }
+    if ($observation.captureError) { "before save: $($observation.captureError)" }
+)
+if ($imageErrors.Count) { throw "Candidate window capture failed ($($imageErrors -join ', '))." }

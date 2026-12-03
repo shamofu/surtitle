@@ -81,7 +81,11 @@ pwsh -NoProfile -STA -File native/windows/ui-e2e.ps1
 
 Windows CI ではこのテストでファイル選択ダイアログを開き、生成した動画を登録し、音声準備中も再生位置がゼロに留まることを確かめる。模擬サービスへの送信を承認して返された字幕を利用し、学習、設定、作品管理、データ転送、送信中断後の復旧も操作する。`-Scenario core` は初回登録と文字起こし、`-Scenario multi` は複数ファイル選択、`-Scenario faults` は中断と再起動を対象とする。日本語 IME を使用できる端末では `-JapaneseIme` を付け、カードエディターの未確定入力と Escape を確認できる。別に準備した候補ランタイムは `-ResourceDir` で指定する。使い捨てプロファイルは `work/ui-e2e`、診断資料は `work/test-results/ui-e2e` に残る。
 
-`-Scenario 10-learning` は登録、文字起こし、カード作成、復習を実行する。候補を保存する直前のクライアント領域は `candidate-before-save.png` で確認できる。ドライバーは Windows Graphics Capture を先に試し、必要に応じて PrintWindow を使う。各試行の上限は 10 秒で、成功には単色でない画像が必要である。`candidate-before-save.json` には取得方法、ウィンドウの応答状態、保存ボタンの検出・呼び出し段階と直前のヒット対象を記録する。UI Automation でボタンを検出できた場合は、画面座標から `clientOrigin` を引くと PNG 上の位置が分かる。保存に失敗したときは `candidate-save-state.json` に残りの候補・保存カード・音声を持つカードの件数を記録する。例外は `failure.json`、実行シナリオは `scenarios.json` で確認する。
+`-Scenario 10-learning` は登録、文字起こし、カード作成、復習を実行する。試聴前の `candidate-before-preview.png` と保存直前の `candidate-before-save.png` を比べると、「新しいカードにする」の描画と位置を確認できる。撮影にはプレーヤーの画素テストと共通の DXGI Desktop Duplication を使う。対象ウィンドウが前面にあり、クライアント領域全体が一つのモニターに表示されている状態で実行する。別のウィンドウが重なる場合は、テストウィンドウを一時的に最前面にして再確認する。それでも隠れていれば撮影は失敗する。4 秒待っても単色のフレームしか届かない場合は、最後の画像を残して失敗を報告する。
+
+`candidate-before-save.json` には操作段階ごとの応答、保存ボタンの UI Automation 状態、画面座標とヒット対象が残る。画面座標から `clientOrigin` を引くと PNG 上の位置になる。ウィンドウが応答しなくなると `candidate-hang.json` にその段階と GUI スレッド ID を記録する。Windows SDK の x64 デバッガーが使える環境では `candidate-thread-stacks.txt` にフィクスチャのスレッドスタックも残る。保存失敗時の候補・カード・音声付きカードの件数は `candidate-save-state.json`、例外は `failure.json`、実行シナリオは `scenarios.json` で確認する。
+
+設定画面では、モデル候補を閉じるボタンが固定フッターに隠れることがある。E2E は設定本文をスクロールし、ボタン全体が表示領域に入り、中央がそのボタンに当たることを確かめてから操作する。
 
 手動で試すには、新規の絶対パスを `SURTITLE_E2E_DATA_DIR` に指定し、`SURTITLE_E2E_AI_SCENARIO=success` で同じビルドを起動する。Vertex AI と OpenAI のテストモデルを構成する。ほかに `missing-usage`、`rate-limited-once`、`unknown-outcome`、`hold-response`、複数の依頼を必要とする `partial-failure` を選べる。音声は通常のアプリの経路でローカル準備・承認し、サービスの応答とモデル一覧はフィクスチャで供給する。
 

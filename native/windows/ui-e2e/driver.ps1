@@ -180,25 +180,40 @@ function Set-UiForeground {
 }
 
 function Show-UiTarget {
-    param($Element)
+    param($Element, [string]$ViewportId)
     $walker = [Windows.Automation.TreeWalker]::RawViewWalker
     $window = $Element
     while ($window -and $window.Current.ControlType -ne [Windows.Automation.ControlType]::Window) {
         $window = $walker.GetParent($window)
     }
-    if (!$window -or $window.Current.Name -notmatch '^Surtitle(?:$| · )') { return }
+    if (!$window -or $window.Current.Name -notmatch '^Surtitle(?:$| · )') {
+        if ($ViewportId) { throw "Could not locate the window containing '$ViewportId'." }
+        return
+    }
+    $viewport = if ($ViewportId) { Wait-Ui -Id $ViewportId -Root $window }
+    $scrollRoot = if ($viewport) { $viewport } else { $window }
     $frame = $window.Current.BoundingRectangle
     $name = $Element.Current.Name
     for ($step = 0; $step -le 14; $step++) {
         $bounds = $Element.Current.BoundingRectangle
-        if ($bounds.IsEmpty) { return }
+        if ($bounds.IsEmpty) {
+            if ($viewport) { throw "Control '$name' has no bounds in '$ViewportId'." }
+            return
+        }
         $center = [Windows.Point]::new($bounds.Left + $bounds.Width / 2, $bounds.Top + $bounds.Height / 2)
-        $inside = $center.Y -gt $frame.Top + 32 -and $center.Y -lt $frame.Bottom - 8
+        if ($viewport) {
+            # UIA can hit a clipped child behind a fixed sibling such as the settings footer.
+            $frame = $viewport.Current.BoundingRectangle
+            if ($frame.IsEmpty) { throw "Scroll viewport '$ViewportId' has no bounds." }
+            $inside = $frame.Contains($bounds)
+        } else {
+            $inside = $center.Y -gt $frame.Top + 32 -and $center.Y -lt $frame.Bottom - 8
+        }
         if ($inside) {
             $hit = [Windows.Automation.AutomationElement]::FromPoint($center)
             # UIA can invoke a background control. Its screen point may be
             # covered by another process even though it is within its panel.
-            if (!$hit -or $hit.Current.ProcessId -ne $script:UiApp.Id) { return }
+            if ((!$hit -or $hit.Current.ProcessId -ne $script:UiApp.Id) -and !$viewport) { return }
             while ($hit -and $hit.Current.ProcessId -eq $script:UiApp.Id) {
                 if ([Windows.Automation.Automation]::Compare($hit, $Element)) { return }
                 $hit = $walker.GetParent($hit)
@@ -216,7 +231,7 @@ function Show-UiTarget {
             Set-UiForeground $window
             $under = [Windows.Automation.AutomationElement]::FromPoint($anchor)
         }
-        while ($under -and ![Windows.Automation.Automation]::Compare($window, $under)) {
+        while ($under -and ![Windows.Automation.Automation]::Compare($scrollRoot, $under)) {
             $under = $walker.GetParent($under)
         }
         if (!$under) { throw "Cannot scroll '$name': the panel is covered." }
@@ -228,10 +243,11 @@ function Show-UiTarget {
 }
 
 function Click-Ui {
-    param([string]$Id, [string]$Name, [string]$Type, $Root, $Element, [int]$Seconds = 25, [switch]$LikeName, [switch]$Physical, [switch]$Enabled)
+    param([string]$Id, [string]$Name, [string]$Type, $Root, $Element, [int]$Seconds = 25, [switch]$LikeName, [switch]$Physical, [switch]$Enabled, [string]$ViewportId)
     if (!$Element) {
         $query = @{} + $PSBoundParameters
         $query.Remove('Physical')
+        $query.Remove('ViewportId')
         $query['Enabled'] = $true
         $Element = Wait-Ui @query
     }
@@ -242,7 +258,7 @@ function Click-Ui {
     if ($Element.TryGetCurrentPattern([Windows.Automation.ScrollItemPattern]::Pattern, [ref]$pattern)) {
         $pattern.ScrollIntoView()
     }
-    Show-UiTarget $Element
+    Show-UiTarget $Element $ViewportId
     if (!$Physical -and $Element.TryGetCurrentPattern([Windows.Automation.InvokePattern]::Pattern, [ref]$pattern)) {
         $pattern.Invoke()
         return

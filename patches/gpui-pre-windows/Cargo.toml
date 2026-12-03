@@ -47,6 +47,10 @@ name = "gpui_windows"
 path = "src/gpui_windows.rs"
 doctest = false
 
+[[example]]
+name = "candidate_capture"
+path = "examples/candidate_capture.rs"
+
 [target.'cfg(target_os = "windows")'.dependencies.accesskit]
 version = "0.25.2"
 features = ["enumn"]

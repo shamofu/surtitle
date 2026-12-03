@@ -166,111 +166,33 @@ fn frame(chain: &IDXGISwapChain1, width: i32) -> CompositionVideoFrame {
     }
 }
 
-struct OwnedCapture {
-    duplication: IDXGIOutputDuplication,
-    staging: ID3D11Texture2D,
-    region: D3D11_BOX,
-    devices: DirectXDevices,
-}
+#[path = "desktop_crop.rs"]
+mod desktop_crop;
+
+struct OwnedCapture(desktop_crop::DesktopCrop);
 impl OwnedCapture {
     fn new(devices: &DirectXDevices, output: &IDXGIOutput1, hwnd: HWND) -> Self {
-        let desc = unsafe { output.GetDesc() }.unwrap();
-        assert_eq!(
-            desc.Rotation, DXGI_MODE_ROTATION_IDENTITY,
-            "pixel test requires an unrotated output"
-        );
         let mut origin = POINT::default();
         unsafe { ClientToScreen(hwnd, &mut origin).ok().unwrap() };
-        let x = origin.x - desc.DesktopCoordinates.left;
-        let y = origin.y - desc.DesktopCoordinates.top;
-        assert!(x >= 0 && y >= 0);
-        let region = D3D11_BOX {
-            left: x as u32,
-            top: y as u32,
-            front: 0,
-            right: x as u32 + WIDTH,
-            bottom: y as u32 + HEIGHT,
-            back: 1,
+        let region = RECT {
+            left: origin.x,
+            top: origin.y,
+            right: origin.x + WIDTH as i32,
+            bottom: origin.y + HEIGHT as i32,
         };
-        let duplication = unsafe { output.DuplicateOutput(&devices.device) }.unwrap();
-        let desc = D3D11_TEXTURE2D_DESC {
-            Width: WIDTH,
-            Height: HEIGHT,
-            MipLevels: 1,
-            ArraySize: 1,
-            Format: RENDER_TARGET_FORMAT,
-            SampleDesc: DXGI_SAMPLE_DESC {
-                Count: 1,
-                Quality: 0,
-            },
-            Usage: D3D11_USAGE_STAGING,
-            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
-            ..Default::default()
-        };
-        let mut staging = None;
-        unsafe {
-            devices
-                .device
-                .CreateTexture2D(&desc, None, Some(&mut staging))
-        }
-        .unwrap();
-        Self {
-            duplication,
-            staging: staging.unwrap(),
-            region,
-            devices: devices.clone(),
-        }
+        Self(
+            desktop_crop::DesktopCrop::new(
+                &devices.device,
+                &devices.device_context,
+                output,
+                region,
+            )
+            .unwrap(),
+        )
     }
 
     fn next(&self, timeout: u32) -> Option<image::RgbaImage> {
-        let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
-        let mut resource = None;
-        match unsafe {
-            self.duplication
-                .AcquireNextFrame(timeout, &mut info, &mut resource)
-        } {
-            Ok(()) => {}
-            Err(error) if error.code() == DXGI_ERROR_WAIT_TIMEOUT => return None,
-            Err(error) => panic!("owned output acquisition: {error}"),
-        }
-        // Never map, inspect, save, or log the rest of the desktop. Only the
-        // known test HWND's client pixels are copied into CPU-readable storage.
-        let result = (|| -> Result<image::RgbaImage> {
-            unsafe {
-                let texture: ID3D11Texture2D = resource.unwrap().cast()?;
-                self.devices.device_context.CopySubresourceRegion(
-                    &self.staging,
-                    0,
-                    0,
-                    0,
-                    0,
-                    &texture,
-                    0,
-                    Some(&self.region),
-                );
-                let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-                self.devices.device_context.Map(
-                    &self.staging,
-                    0,
-                    D3D11_MAP_READ,
-                    0,
-                    Some(&mut mapped),
-                )?;
-                let mut pixels = vec![0; (WIDTH * HEIGHT * 4) as usize];
-                for row in 0..HEIGHT as usize {
-                    let src = (mapped.pData as *const u8).add(row * mapped.RowPitch as usize);
-                    let dst = pixels.as_mut_ptr().add(row * WIDTH as usize * 4);
-                    std::ptr::copy_nonoverlapping(src, dst, WIDTH as usize * 4);
-                }
-                self.devices.device_context.Unmap(&self.staging, 0);
-                for pixel in pixels.chunks_exact_mut(4) {
-                    pixel.swap(0, 2);
-                }
-                Ok(image::RgbaImage::from_raw(WIDTH, HEIGHT, pixels).unwrap())
-            }
-        })();
-        unsafe { self.duplication.ReleaseFrame() }.unwrap();
-        Some(result.unwrap())
+        self.0.next(timeout, |_| true).unwrap()
     }
 
     fn wait_owned(&self, expected_center: Option<i32>) -> image::RgbaImage {
