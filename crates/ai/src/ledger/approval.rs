@@ -2,12 +2,43 @@
 use super::accounting::{has_unknown_attempt, read_job};
 use super::{audit, AiStore, JobQuote};
 use crate::{AiError, PreparedJob, Result};
-use rusqlite::{params, OptionalExtension, TransactionBehavior};
+use rusqlite::{params, OptionalExtension, Transaction, TransactionBehavior};
 
 struct ApprovalOptions {
     retry: bool,
     acknowledge_unqualified: bool,
     retry_policy_version: Option<u32>,
+}
+
+pub(super) fn insert_job(
+    tx: &Transaction<'_>,
+    plan: &PreparedJob,
+    digest: &str,
+    at: i64,
+    state: &str,
+) -> Result<String> {
+    let id = uuid::Uuid::new_v4().to_string();
+    tx.execute(
+        "INSERT INTO ai_jobs(id,digest,plan_json,state,created_at_ms,quote_expires_at_ms,provider)
+         VALUES (?,?,?,?,?,?,?)",
+        params![
+            id,
+            digest,
+            serde_json::to_string(plan)?,
+            state,
+            at,
+            at + 30 * 60 * 1000,
+            plan.provider().as_str()
+        ],
+    )?;
+    for ordinal in 0..plan.requests.len() {
+        tx.execute(
+            "INSERT INTO ai_requests(job_id,ordinal) VALUES (?,?)",
+            params![id, ordinal as i64],
+        )?;
+    }
+    audit(tx, at, "prepared", Some(&id), digest)?;
+    Ok(id)
 }
 
 impl AiStore {
@@ -30,17 +61,7 @@ impl AiStore {
         let id = if let Some(id) = existing {
             id
         } else {
-            let id = uuid::Uuid::new_v4().to_string();
-            tx.execute("INSERT INTO ai_jobs(id,digest,plan_json,created_at_ms,quote_expires_at_ms,provider) VALUES (?,?,?,?,?,?)",
-                params![id, digest, serde_json::to_string(&plan)?, at, at + 30 * 60 * 1000, plan.provider().as_str()])?;
-            for ordinal in 0..plan.requests.len() {
-                tx.execute(
-                    "INSERT INTO ai_requests(job_id,ordinal) VALUES (?,?)",
-                    params![id, ordinal as i64],
-                )?;
-            }
-            audit(&tx, at, "prepared", Some(&id), &digest)?;
-            id
+            insert_job(&tx, &plan, &digest, at, "prepared")?
         };
         tx.commit()?;
         self.quote(&id)

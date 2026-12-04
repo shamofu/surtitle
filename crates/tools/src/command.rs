@@ -143,25 +143,11 @@ mod tests {
     use crate::probe::spec;
     use crate::{ToolKind, ffmpeg_extract_audio, probe_and_record};
     use std::path::Path;
-    fn compiled_ffmpeg_fixture(directory: &Path, version: &str) -> PathBuf {
+    fn compile_fixture(directory: &Path, name: &str, program: &str) -> PathBuf {
         std::fs::create_dir_all(directory).unwrap();
         let source = directory.join("fixture.rs");
-        std::fs::write(
-            &source,
-            format!(
-                r#"fn main() {{
-            if std::env::args().any(|arg| arg == "-encoders") {{
-                println!(" A..... flac\n A..... pcm_s16le");
-            }} else {{
-                let executable = std::env::current_exe().unwrap();
-                let name = executable.file_stem().unwrap().to_str().unwrap();
-                println!("{{name}} version {version}");
-            }}
-        }}"#
-            ),
-        )
-        .unwrap();
-        let executable = directory.join(ToolKind::FfmpegPair.executable());
+        std::fs::write(&source, program).unwrap();
+        let executable = directory.join(name);
         let result = std::process::Command::new("rustc")
             .args(["--edition=2024", "--crate-name", "surtitle_tool_fixture"])
             .arg(&source)
@@ -174,6 +160,24 @@ mod tests {
             "{}",
             String::from_utf8_lossy(&result.stderr)
         );
+        executable
+    }
+    fn compiled_ffmpeg_fixture(directory: &Path, version: &str) -> PathBuf {
+        let executable = compile_fixture(
+            directory,
+            ToolKind::FfmpegPair.executable(),
+            &format!(
+                r#"fn main() {{
+            if std::env::args().any(|arg| arg == "-encoders") {{
+                println!(" A..... flac\n A..... pcm_s16le");
+            }} else {{
+                let executable = std::env::current_exe().unwrap();
+                let name = executable.file_stem().unwrap().to_str().unwrap();
+                println!("{{name}} version {version}");
+            }}
+        }}"#
+            ),
+        );
         std::fs::copy(
             &executable,
             directory.join(if cfg!(windows) {
@@ -184,6 +188,44 @@ mod tests {
         )
         .unwrap();
         executable
+    }
+
+    #[tokio::test]
+    async fn command_output_limits_apply_independently_to_stdout_and_stderr() {
+        const LIMIT: usize = 16 * 1024 * 1024;
+        let directory = tempfile::tempdir().unwrap();
+        let program = compile_fixture(
+            directory.path(),
+            &format!("emit-output{}", std::env::consts::EXE_SUFFIX),
+            r#"use std::io::{self, Read};
+fn main() {
+    let mut sizes = std::env::args().skip(1).map(|s| s.parse::<u64>().unwrap());
+    let mut out = io::repeat(b'o').take(sizes.next().unwrap());
+    let mut err = io::repeat(b'e').take(sizes.next().unwrap());
+    io::copy(&mut out, &mut io::stdout().lock()).unwrap();
+    io::copy(&mut err, &mut io::stderr().lock()).unwrap();
+}"#,
+        );
+        for (stdout, stderr) in [(LIMIT, LIMIT), (LIMIT + 1, 0), (0, LIMIT + 1)] {
+            let result = CommandSpec {
+                program: program.clone(),
+                args: vec![stdout.to_string().into(), stderr.to_string().into()],
+                guards: vec![],
+            }
+            .run(Duration::from_secs(30), &CancellationToken::new())
+            .await;
+            if stdout == LIMIT && stderr == LIMIT {
+                let output = result.unwrap();
+                assert_eq!(output.code, Some(0));
+                assert_eq!((output.stdout.len(), output.stderr.len()), (LIMIT, LIMIT));
+            } else {
+                assert_eq!(
+                    result.err().map(|error| error.to_string()).as_deref(),
+                    Some("tool output exceeded limit"),
+                    "stdout={stdout}, stderr={stderr}"
+                );
+            }
+        }
     }
     #[tokio::test]
     async fn new_probes_follow_selected_updates_and_keep_original_job_evidence() {

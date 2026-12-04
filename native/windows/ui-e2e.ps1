@@ -121,6 +121,7 @@ function Invoke-UiWindowCapture {
 
 function Save-UiCandidateImage([IntPtr]$Handle, [int]$Width, [int]$Height,
         [ValidateSet('candidate-before-preview', 'candidate-before-save')][string]$Stem) {
+    Set-UiForeground (Get-AppWindow)
     $path = Join-Path $script:EvidenceDir "$Stem.png"
     $info = [Diagnostics.ProcessStartInfo]::new($script:CaptureExe)
     foreach ($arg in @($Handle.ToInt64(), $script:UiApp.Id, $script:UiExe, $path)) {

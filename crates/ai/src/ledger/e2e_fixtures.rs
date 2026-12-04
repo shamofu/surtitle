@@ -2,21 +2,42 @@
 //! It seeds an already received result; it never impersonates a paid HTTP send.
 use super::*;
 
+const TRANSCRIPT_USAGE: &str =
+    r#"{"offlineFixture":true,"startedSends":0,"fixtureKind":"transcript-review"}"#;
+const TRANSLATION_USAGE: &str = r#"{"offlineFixture":true,"startedSends":0}"#;
+
 impl AiStore {
-    fn prepare_fixture_job(&self, plan: PreparedJob) -> Result<JobQuote> {
+    fn fixture_job_id(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        plan: &PreparedJob,
+        event: &str,
+        usage: &str,
+        state: &str,
+    ) -> Result<String> {
         let digest = plan.digest()?;
-        let existing: Option<String> = self
-            .connect()?
+        // Retirement scrubs the audit log but keeps the settled synthetic attempt.
+        let existing: Option<(String, bool)> = tx
             .query_row(
-                "SELECT id FROM ai_jobs WHERE digest=? ORDER BY created_at_ms ASC, id ASC LIMIT 1",
-                [&digest],
-                |r| r.get(0),
+                "SELECT id, deleted_at_ms IS NOT NULL FROM ai_jobs AS j WHERE digest=?1 AND (
+                 EXISTS (SELECT 1 FROM ai_audit WHERE job_id=j.id AND event=?2)
+                 OR (deleted_at_ms IS NOT NULL AND EXISTS
+                     (SELECT 1 FROM ai_attempts WHERE job_id=j.id AND usage_json=?3)))
+             ORDER BY created_at_ms, id LIMIT 1",
+                params![digest, event, usage],
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?;
-        match existing {
-            Some(id) => self.quote(&id),
-            None => self.prepare(plan),
+        if let Some((id, retired)) = existing {
+            return if retired {
+                Err(AiError::Invalid("Offline fixture was retired".into()))
+            } else {
+                Ok(id)
+            };
         }
+        // Only ordinary quotes enter the unique 'prepared' digest index.
+        // This job and its authored responses become visible in the same commit.
+        super::approval::insert_job(tx, plan, &digest, self.now_ms(), state)
     }
 
     /// Strict authored transcript preset for local review/adoption E2E only.
@@ -93,28 +114,29 @@ impl AiStore {
             },
         ];
         let received = if pending { 1 } else { 2 };
-        let quote = self.prepare_fixture_job(plan)?;
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let state = if pending { "needs_review" } else { "completed" };
+        let event = "offline_transcript_fixture";
+        let id = self.fixture_job_id(&tx, &plan, event, TRANSCRIPT_USAGE, state)?;
         let attempts: i64 = tx.query_row(
             "SELECT COUNT(*) FROM ai_attempts WHERE job_id=?",
-            [&quote.id],
+            [&id],
             |r| r.get(0),
         )?;
         let mut existing = Vec::new();
         for ordinal in 0..2 {
             let row: (String, Option<String>) = tx.query_row(
                 "SELECT state,response_json FROM ai_requests WHERE job_id=? AND ordinal=?",
-                params![quote.id, ordinal],
+                params![id, ordinal],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )?;
             existing.push(row);
         }
-        let usage = r#"{"offlineFixture":true,"startedSends":0,"fixtureKind":"transcript-review"}"#;
         if attempts > 0 {
             let free_attempts: i64 = tx.query_row(
                 "SELECT COUNT(*) FROM ai_attempts WHERE job_id=? AND state='settled' AND usage_json=?",
-                params![quote.id, usage],
+                params![id, TRANSCRIPT_USAGE],
                 |r| r.get(0),
             )?;
             let correct = existing
@@ -135,7 +157,7 @@ impl AiStore {
                 ));
             }
             tx.commit()?;
-            return self.quote(&quote.id);
+            return self.quote(&id);
         }
         if existing
             .iter()
@@ -147,25 +169,22 @@ impl AiStore {
         }
         let at = self.now_ms();
         for (ordinal, output) in outputs.iter().enumerate().take(received) {
-            tx.execute("INSERT INTO ai_attempts(id,job_id,ordinal,state,created_at_ms,settled_at_ms,usage_json) VALUES (?, ?, ?, 'settled', ?, ?, ?)", params![uuid::Uuid::new_v4().to_string(), quote.id, ordinal as i64, at, at, usage])?;
+            tx.execute("INSERT INTO ai_attempts(id,job_id,ordinal,state,created_at_ms,settled_at_ms,usage_json) VALUES (?, ?, ?, 'settled', ?, ?, ?)", params![uuid::Uuid::new_v4().to_string(), id, ordinal as i64, at, at, TRANSCRIPT_USAGE])?;
             tx.execute(
                 "UPDATE ai_requests SET state='completed',response_json=? WHERE job_id=? AND ordinal=?",
-                params![serde_json::to_string(output)?, quote.id, ordinal as i64],
+                params![serde_json::to_string(output)?, id, ordinal as i64],
             )?;
         }
-        tx.execute(
-            "UPDATE ai_jobs SET state=? WHERE id=?",
-            params![if pending { "needs_review" } else { "completed" }, quote.id],
-        )?;
+        tx.execute("UPDATE ai_jobs SET state=? WHERE id=?", params![state, id])?;
         audit(
             &tx,
             at,
-            "offline_transcript_fixture",
-            Some(&quote.id),
+            event,
+            Some(&id),
             "Authored variants for local review only; no credential, network or approval",
         )?;
         tx.commit()?;
-        self.quote(&quote.id)
+        self.quote(&id)
     }
 
     pub fn seed_translation_recovery_fixture(&self, plan: PreparedJob) -> Result<JobQuote> {
@@ -198,21 +217,22 @@ impl AiStore {
                 "Only the fixed offline translation recovery fixture is allowed".into(),
             ));
         }
-        let quote = self.prepare_fixture_job(plan)?;
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let event = "offline_recovery_fixture";
+        let id = self.fixture_job_id(&tx, &plan, event, TRANSLATION_USAGE, "completed")?;
         let state: String = tx.query_row(
             "SELECT state FROM ai_requests WHERE job_id=? AND ordinal=0",
-            [&quote.id],
+            [&id],
             |r| r.get(0),
         )?;
         if state == "completed" {
             tx.commit()?;
-            return self.quote(&quote.id);
+            return self.quote(&id);
         }
         let attempts: i64 = tx.query_row(
             "SELECT COUNT(*) FROM ai_attempts WHERE job_id=?",
-            [&quote.id],
+            [&id],
             |r| r.get(0),
         )?;
         if state != "pending" || attempts != 0 {
@@ -233,24 +253,21 @@ impl AiStore {
             ],
         };
         let at = self.now_ms();
-        tx.execute("INSERT INTO ai_attempts(id,job_id,ordinal,state,created_at_ms,settled_at_ms,usage_json) VALUES (?, ?, 0, 'settled', ?, ?, ?)", params![uuid::Uuid::new_v4().to_string(), quote.id, at, at, r#"{"offlineFixture":true,"startedSends":0}"#])?;
+        tx.execute("INSERT INTO ai_attempts(id,job_id,ordinal,state,created_at_ms,settled_at_ms,usage_json) VALUES (?, ?, 0, 'settled', ?, ?, ?)", params![uuid::Uuid::new_v4().to_string(), id, at, at, TRANSLATION_USAGE])?;
         tx.execute(
             "UPDATE ai_requests SET state='completed',response_json=? WHERE job_id=? AND ordinal=0",
-            params![serde_json::to_string(&output)?, quote.id],
+            params![serde_json::to_string(&output)?, id],
         )?;
-        tx.execute(
-            "UPDATE ai_jobs SET state='completed' WHERE id=?",
-            [&quote.id],
-        )?;
+        tx.execute("UPDATE ai_jobs SET state='completed' WHERE id=?", [&id])?;
         audit(
             &tx,
             at,
-            "offline_recovery_fixture",
-            Some(&quote.id),
+            event,
+            Some(&id),
             "No network request or credential",
         )?;
         tx.commit()?;
-        self.quote(&quote.id)
+        self.quote(&id)
     }
 }
 
@@ -413,6 +430,49 @@ mod tests {
         assert!(store.response(&q.id, 0).unwrap().is_some());
         assert_eq!(store.summary().unwrap().totals.started_sends, 0);
         assert!(store.reserve_next(&q.id).is_err());
+        store.delete_job(&q.id).unwrap();
+        assert!(store.seed_translation_recovery_fixture(plan()).is_err());
+    }
+
+    #[test]
+    fn seeding_a_fixture_preserves_an_existing_unapproved_quote_with_the_same_plan() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ai-usage.sqlite");
+        for pending in [None, Some(false), Some(true)] {
+            let plan = pending.map_or_else(plan, |p| transcript_plan(dir.path(), p));
+            let seed = |store: &AiStore| match pending {
+                Some(p) => store.seed_transcript_review_fixture(plan.clone(), p),
+                None => store.seed_translation_recovery_fixture(plan.clone()),
+            };
+            let store = AiStore::open(&path).unwrap();
+            let ordinary = store.prepare(plan.clone()).unwrap();
+            let fixture = seed(&store).unwrap();
+            assert_ne!(fixture.id, ordinary.id);
+            assert!(store.response(&fixture.id, 0).unwrap().is_some());
+            drop(store);
+
+            let store = AiStore::open(&path).unwrap();
+            assert_eq!(seed(&store).unwrap().id, fixture.id);
+            let quote = store.prepare(plan).unwrap();
+            assert_eq!(quote.id, ordinary.id);
+            assert_eq!(quote.state, "prepared");
+            assert_eq!(quote.digest, ordinary.digest);
+            for ordinal in 0..quote.requests.len() {
+                assert!(store.response(&quote.id, ordinal as u32).unwrap().is_none());
+            }
+            let attempts: u32 = store
+                .connect()
+                .unwrap()
+                .query_row(
+                    "SELECT COUNT(*) FROM ai_attempts WHERE job_id=?",
+                    [&quote.id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(attempts, 0);
+            assert!(store.reserve_next(&quote.id).is_err());
+            assert_eq!(store.summary().unwrap().totals.started_sends, 0);
+        }
     }
 
     #[test]

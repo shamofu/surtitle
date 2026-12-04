@@ -79,7 +79,7 @@ Section "Surtitle"
     Abort "Close Surtitle and run Setup again."
   ${EndIf}
   SetOutPath "$INSTDIR\native"
-  File /r "${APP_RESOURCES}\native\*"
+  !include "${APP_NATIVE_FILES}"
   SetOutPath "$INSTDIR\notices"
   File /r "${APP_RESOURCES}\notices\*"
   ${If} ${Errors}

@@ -31,6 +31,17 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+      - name: Check AI dispatch ledger model
+        working-directory: .agents/skills/ai-dispatch-ledger/spec
+        run: |
+          jar="$RUNNER_TEMP/tla2tools.jar"
+          curl --fail --silent --show-error --location --retry 3 \
+            https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar --output "$jar"
+          echo "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88  $jar" | sha256sum --check
+          for config in AiDispatchLedger{,_chart,_multi,_same_provider}.cfg; do
+            "$JAVA_HOME_21_X64/bin/java" -XX:+UseParallelGC -Xmx512m -jar "$jar" \
+              -workers 1 -metadir "$RUNNER_TEMP/${config%.cfg}" -config "$config" AiDispatchLedger.tla
+          done
       - name: Validate version and release tag
         run: |
           python3 - <<'PY'
@@ -84,26 +95,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends build-essential cmake perl pkg-config clang libfontconfig1-dev libfreetype6-dev libmp3lame0 libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev libxcb-shape0-dev libxcb-xfixes0-dev libvulkan-dev mesa-vulkan-drivers libssl-dev xvfb dbus-x11 libmpv-dev fonts-noto-cjk
       - name: Production feature contract
-        run: |
-          python3 - <<'PY'
-          import re, subprocess
-          lines = subprocess.check_output(
-              ["cargo", "tree", "--locked", "--package", "surtitle", "--no-default-features",
-               "--edges", "normal,build", "--prefix", "none", "--format", "{p}|{f}"],
-              text=True,
-          ).splitlines()
-          for line in lines:
-              if re.match(r'^(?:tauri(?:-\S+)?|wry|webview2(?:-\S+)?|webkit2gtk(?:-\S+)?) v', line):
-                  raise SystemExit(f"Browser runtime dependency in production graph: {line}")
-          rows = [l for l in lines if re.match(r'^surtitle(?:-ai)? v', l)]
-          if not any(l.startswith("surtitle v") for l in rows) or not any(l.startswith("surtitle-ai v") for l in rows):
-              raise SystemExit("Production dependency graph is missing surtitle or surtitle-ai.")
-          banned = {"development-validation", "e2e-fixtures", "e2e-test", "test-support"}
-          for row in rows:
-              feats = re.sub(r'\s*\(\*\)$', '', row.split('|', 1)[1]).split(',')
-              if any(f.strip() in banned for f in feats):
-                  raise SystemExit(f"Development-only feature in production graph: {row}")
-          PY
+        run: python3 packaging/check-production.py
       - name: Build the native GPUI desktop
         run: cargo build --locked --package surtitle
       - name: Rust formatting
@@ -214,15 +206,7 @@ jobs:
           key: windows-2025-debug
           workspaces: . -> work/target
       - name: Production feature contract
-        run: |
-          $lines = cargo tree --locked --package surtitle --no-default-features --edges normal,build --prefix none --format '{p}|{f}'
-          if ($lines | Where-Object { $_ -match '^(?:tauri(?:-\S+)?|wry|webview2(?:-\S+)?|webkit2gtk(?:-\S+)?) v' }) { throw 'Browser runtime dependency in production graph.' }
-          $rows = @($lines | Where-Object { $_ -match '^surtitle(?:-ai)? v' })
-          if (-not ($rows | Where-Object { $_ -match '^surtitle v' }) -or -not ($rows | Where-Object { $_ -match '^surtitle-ai v' })) { throw 'Production dependency graph is incomplete.' }
-          foreach ($row in $rows) {
-            $feats = (($row -split '\|', 2)[1] -replace '\s*\(\*\)$', '') -split ','
-            if ($feats | Where-Object { $_.Trim() -in @('development-validation', 'e2e-fixtures', 'e2e-test', 'test-support') }) { throw "Development-only feature in production graph: $row" }
-          }
+        run: python packaging/check-production.py
       - name: Build the native GPUI desktop
         run: cargo build --locked --package surtitle
       - name: Rust workspace tests

@@ -112,23 +112,8 @@ $noticesDir = [IO.Path]::GetFullPath((Join-Path $resourcesDir 'notices'))
 
 Push-Location $repoRoot
 try {
-    $treeLines = & cargo tree --locked --package surtitle --no-default-features --edges normal,build --prefix none --format '{p}|{f}'
-    if ($LASTEXITCODE -ne 0) { throw 'cargo tree failed.' }
-    if ($treeLines | Where-Object { $_ -match '^(?:tauri(?:-\S+)?|wry|webview2(?:-\S+)?|webkit2gtk(?:-\S+)?) v' }) {
-        throw 'Browser runtime dependency detected in production desktop graph.'
-    }
-    $appRows = @($treeLines | Where-Object { $_ -match '^surtitle(?:-ai)? v' })
-    if (-not ($appRows | Where-Object { $_ -match '^surtitle v' }) -or -not ($appRows | Where-Object { $_ -match '^surtitle-ai v' })) {
-        throw 'Production dependency graph is missing surtitle or surtitle-ai.'
-    }
-    foreach ($row in $appRows) {
-        $featuresText = ($row -split '\|', 2)[1] -replace '\s*\(\*\)$', ''
-        foreach ($feature in ($featuresText -split ',')) {
-            if ($feature.Trim() -in @('development-validation', 'e2e-fixtures', 'e2e-test', 'test-support')) {
-                throw "Development-only feature in production graph: $row"
-            }
-        }
-    }
+    & python (Join-Path $repoRoot 'packaging/check-production.py')
+    if ($LASTEXITCODE -ne 0) { throw 'Production dependency check failed.' }
 
     $cargoAbout = Resolve-CargoAbout $repoRoot
     $makensis = Resolve-Makensis
@@ -207,6 +192,11 @@ try {
     $nsisScript = [IO.Path]::GetFullPath((Join-Path $repoRoot 'packaging/windows.nsi'))
     $appIcon = [IO.Path]::GetFullPath((Join-Path $repoRoot 'packaging/surtitle.ico'))
     Assert-RegularFile $appIcon 'application icon'
+    $nativeInclude = Join-Path $nsisDir 'native-files.nsh'
+    $nativeDirectives = foreach ($file in $expectedNativeFiles) {
+        'File "${APP_RESOURCES}\native\' + (Format-NsisDefine $file) + '"'
+    }
+    Set-Content -LiteralPath $nativeInclude -Value $nativeDirectives -Encoding utf8BOM
 
     & $makensis `
         '/INPUTCHARSET' 'UTF8' `
@@ -218,11 +208,13 @@ try {
         ("/DAPP_BINARY=" + (Format-NsisDefine $binary)) `
         ("/DAPP_ICON=" + (Format-NsisDefine $appIcon)) `
         ("/DAPP_RESOURCES=" + (Format-NsisDefine $resourcesDir)) `
+        ("/DAPP_NATIVE_FILES=" + (Format-NsisDefine $nativeInclude)) `
         ("/DAPP_OUTPUT=" + (Format-NsisDefine $outputExe)) `
         ("/DSURTITLE_VC_MINIMUM_VERSION=" + (Format-NsisDefine $vcMinDisplay)) `
         ("/DSURTITLE_VC_DOWNLOAD_URL=" + (Format-NsisDefine $vcDownloadUrl)) `
         $nsisScript
     if ($LASTEXITCODE -ne 0) { throw 'makensis failed.' }
+    Remove-Item -LiteralPath $nativeInclude
 
     Assert-RegularFile $outputExe 'Windows NSIS installer'
     Write-Output $outputExe

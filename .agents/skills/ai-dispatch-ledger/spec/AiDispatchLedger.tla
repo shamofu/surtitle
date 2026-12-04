@@ -4,7 +4,7 @@
  * bounded HTTP 429 retry, crash-recovery, retirement, and once-only
  * settlement protocol.
  *
- * Covered Rust modules (sync commit recorded in SKILL.md):
+ * Covered Rust modules (sync record: ../../../../docs/testing.md#%E6%9C%89%E6%96%99%E9%80%81%E4%BF%A1%E3%81%AE%E5%8F%B0%E5%B8%B3):
  *   - crates/ai/src/ledger/approval.rs    (approve_retry_scoped_at, pause, cancel)
  *   - crates/ai/src/ledger/dispatch.rs    (reserve_next_inner, defer_unsent_for_pacing, validate_dispatch)
  *   - crates/ai/src/ledger/retries.rs     (handle_429_at, check_generation)

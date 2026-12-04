@@ -707,6 +707,44 @@ mod tests {
     }
 
     #[test]
+    fn delimited_exports_protect_spreadsheet_fields_and_keep_cards_without_examples() {
+        let (_dir, db) = setup();
+        let mut card = db.list_cards().unwrap().remove(0);
+        card.examples.clear();
+        card.meaning = "Say \"yes\", then\tcontinue".into();
+        let header = "term,meaning,example,translation,explanation,language,source,start_ms,end_ms,due_at,card_id,example_id,source_text";
+
+        for separator in [',', '\t'] {
+            let delimiter = separator.to_string();
+            let header = header.replace(',', &delimiter);
+            for prefix in ['=', '+', '-', '@', '\t', '\r'] {
+                card.term = format!("{prefix}sample");
+                let row = [
+                    &format!("\"'{prefix}sample\""),
+                    "\"Say \"\"yes\"\", then\tcontinue\"",
+                    "\"Original\"",
+                    "\"元の文\"",
+                    "\"Saved explanation\"",
+                    "\"en\"",
+                    "\"\"",
+                    "\"\"",
+                    "\"\"",
+                    &format!("\"{}\"", card.due_at),
+                    &format!("\"{}\"", card.id),
+                    "\"\"",
+                    "\"\"",
+                ]
+                .join(&delimiter);
+                assert_eq!(
+                    export_delimited(std::slice::from_ref(&card), separator),
+                    format!("{header}\r\n{row}\r\n"),
+                    "separator {separator:?}, field prefix {prefix:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn archived_card_timestamps_survive_json_and_zip_verbatim() {
         let (dir, db) = setup();
         let mut archive = db.archive().unwrap();
@@ -958,7 +996,6 @@ mod tests {
                 .review_count,
             2
         );
-        assert!(export_delimited(&[card], ',').contains("'=1+1"));
     }
     // Include every learning table and the device-local rows that restore clears.
     // Archive equality alone would miss loss of local review/application history.
