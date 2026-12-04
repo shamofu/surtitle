@@ -226,7 +226,7 @@ impl AiStore {
         )?;
         tx.execute(
             "UPDATE ai_approval_requests SET retry_state=NULL,retry_at_ms=NULL
-            WHERE last_attempt_id IN (SELECT id FROM ai_attempts WHERE state='unknown')",
+            WHERE last_attempt_id IN (SELECT id FROM ai_attempts WHERE state IN ('unknown','released'))",
             [],
         )?;
         tx.execute("UPDATE ai_requests SET state='unknown',error_code='interrupted' WHERE state='reserved'",[])?;

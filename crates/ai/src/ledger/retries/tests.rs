@@ -449,3 +449,85 @@ fn paused_response_retains_server_floor_across_calendar_days() {
         .unwrap();
     assert_eq!(f.reserve(&renewed).ordinal, 0);
 }
+
+#[test]
+fn crash_during_unsent_retry_preflight_clears_retrying_state_and_keeps_retry_floor() {
+    let f = Fixture::new(1);
+    let approval = f.approve(Some(1));
+    let first = f.reserve(&approval);
+    let at = f.store.now_ms();
+    let retry = f.reject(&first, Some("30"));
+    assert_eq!(retry.state, "waiting");
+    let floor = at + 30_000;
+    f.advance_to(retry.next_retry_at.as_deref().unwrap());
+
+    // Reserve retry attempt 2 without calling validate_dispatch (unsent preflight crash).
+    let second = f
+        .store
+        .reserve_next_scoped(&f.quote.id, &approval)
+        .unwrap()
+        .unwrap();
+    assert_eq!(second.ordinal, 0);
+
+    let reopened = AiStore::open(f.directory.path().join("ai.db")).unwrap();
+    reopened.clock.store(f.store.now_ms(), Ordering::SeqCst);
+    assert_eq!(reopened.recover_interrupted().unwrap(), 0);
+
+    let conn = reopened.connect().unwrap();
+    let (attempt_state, retry_state, retry_at, retry_floor, request_state, job_state): (
+        String,
+        Option<String>,
+        Option<i64>,
+        Option<i64>,
+        String,
+        String,
+    ) = conn
+        .query_row(
+            "SELECT a.state, s.retry_state, s.retry_at_ms, s.retry_floor_ms, r.state, j.state
+             FROM ai_approval_requests s
+             JOIN ai_attempts a ON a.id = s.last_attempt_id
+             JOIN ai_requests r ON r.job_id = s.job_id AND r.ordinal = s.ordinal
+             JOIN ai_jobs j ON j.id = s.job_id
+             WHERE s.approval_id = ? AND s.ordinal = 0",
+            [&approval],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                ))
+            },
+        )
+        .unwrap();
+    assert_eq!(attempt_state, "released");
+    assert_eq!(
+        retry_state, None,
+        "released unsent retry must not remain retrying"
+    );
+    assert_eq!(retry_at, None);
+    assert_eq!(retry_floor, Some(floor));
+    assert_eq!(request_state, "pending");
+    assert_eq!(job_state, "needs_review");
+    assert_eq!(reopened.summary().unwrap().totals.started_sends, 1);
+    assert!(reopened.summary().unwrap().unknown_attempts.is_empty());
+    assert!(reopened.retry_status(&f.quote.id).unwrap().is_none());
+
+    let renewed = reopened
+        .reapprove_scope_with_retry(&f.quote.id, &f.quote.digest, true, Some(1))
+        .unwrap();
+    assert!(matches!(
+        reopened.reserve_next_scoped(&f.quote.id, &approval),
+        Err(AiError::Superseded)
+    ));
+    assert_eq!(
+        reopened
+            .reserve_next_scoped(&f.quote.id, &renewed)
+            .unwrap()
+            .unwrap()
+            .ordinal,
+        0
+    );
+}

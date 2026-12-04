@@ -396,3 +396,100 @@ fn reopen_unknown_raw_settlement_is_once_only_and_acknowledged_unknown_is_final(
         assert_eq!(reopened.quote(&h.quote.id).unwrap().state, "needs_review");
     }
 }
+
+// Catches leaving retry_state='retrying' in ai_approval_requests when a process
+// crashes after reserving an unsent HTTP 429 retry and before validate_dispatch.
+#[tokio::test]
+async fn crash_during_unsent_429_retry_preflight_clears_retrying_without_unknown_hold() {
+    let h = Harness::with_approval(
+        vec![task()],
+        vec![
+            Ok(FakeResponse::bytes(429, vec![])),
+            Ok(FakeResponse::json(valid_response())),
+        ],
+        false,
+    );
+    let approval = h
+        .store
+        .approve_scope_with_retry(&h.quote.id, &h.quote.digest, true, Some(1))
+        .unwrap();
+    let retry_at = match execute_scoped_with_io(
+        &h.store,
+        &h.auth,
+        &h.transport,
+        &h.quote.id,
+        Some(&approval),
+        || Ok(()),
+    )
+    .await
+    {
+        Err(AiError::RetryWaiting(at)) => at,
+        other => panic!("Expected RetryWaiting after 429, got {other:?}"),
+    };
+    assert_usage(&h.store, 1, 0, 0);
+    h.store.set_test_time(retry_at);
+
+    // Reserve the retry attempt and stop before validate_dispatch to simulate a preflight crash.
+    let unsent_retry = h
+        .store
+        .reserve_next_scoped(&h.quote.id, &approval)
+        .unwrap()
+        .unwrap();
+    assert_eq!(unsent_retry.ordinal, 0);
+    let reopened = AiStore::open(&h.transport.db_path).unwrap();
+    reopened.set_test_time(retry_at);
+    assert_eq!(reopened.recover_interrupted().unwrap(), 0);
+
+    let (attempt_state, retry_state): (String, Option<String>) =
+        Connection::open(&h.transport.db_path)
+            .unwrap()
+            .query_row(
+                "SELECT a.state, s.retry_state
+                 FROM ai_approval_requests s
+                 JOIN ai_attempts a ON a.id = s.last_attempt_id
+                 WHERE s.approval_id = ? AND s.ordinal = 0",
+                [&approval],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+    assert_eq!(attempt_state, "released");
+    assert_eq!(
+        retry_state, None,
+        "recover_interrupted must clear retrying state on released unsent retries"
+    );
+    assert!(reopened.summary().unwrap().unknown_attempts.is_empty());
+    assert_usage(&reopened, 1, 0, 0);
+    assert_eq!(reopened.quote(&h.quote.id).unwrap().state, "needs_review");
+
+    let renewed = reopened
+        .reapprove_scope_with_retry(&h.quote.id, &h.quote.digest, true, Some(1))
+        .unwrap();
+    assert!(matches!(
+        execute_scoped_with_io(
+            &reopened,
+            &h.auth,
+            &h.transport,
+            &h.quote.id,
+            Some(&approval),
+            || Ok(()),
+        )
+        .await,
+        Err(AiError::Superseded)
+    ));
+    advance_pacing(&reopened, &h.quote.id);
+    let result = execute_scoped_with_io(
+        &reopened,
+        &h.auth,
+        &h.transport,
+        &h.quote.id,
+        Some(&renewed),
+        || Ok(()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(result.ordinal, 0);
+    assert_usage(&reopened, 2, 1000, 110);
+    assert_eq!(reopened.quote(&h.quote.id).unwrap().state, "completed");
+    assert_eq!(h.sends(), 2);
+}
