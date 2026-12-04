@@ -66,6 +66,12 @@ public static class SurtitleUiDesktop {
         return new { foreground, fixtureWindows = owned };
     }
     [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr window, uint message, UIntPtr wParam, IntPtr lParam);
+    public static bool PostMouseWheel(IntPtr window, short x, short y, short delta) {
+        // WM_MOUSEWHEEL takes signed screen coordinates and a signed high-word delta.
+        var point = new IntPtr((y << 16) | (ushort)x);
+        var wheel = new UIntPtr((uint)(ushort)delta << 16);
+        return PostMessage(window, 0x020A, wheel, point);
+    }
     [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
     [DllImport("user32.dll")] public static extern void mouse_event(uint flags, uint dx, uint dy, int data, UIntPtr extra);
     [StructLayout(LayoutKind.Sequential)]
@@ -229,6 +235,11 @@ function Show-UiTarget {
     $walker = [Windows.Automation.TreeWalker]::RawViewWalker
     $window = $Element
     while ($window -and $window.Current.ControlType -ne [Windows.Automation.ControlType]::Window) {
+        # A scrolled settings control can report a center over the fixed navigation.
+        # GPUI's Invoke clicks that center, so check the containing panel before dispatch.
+        if (!$ViewportId -and $window.Current.AutomationId -eq 'settings-scroll') {
+            $ViewportId = 'settings-scroll'
+        }
         $window = $walker.GetParent($window)
     }
     if (!$window -or $window.Current.Name -notmatch '^Surtitle(?:$| · )') {
@@ -280,9 +291,10 @@ function Show-UiTarget {
             $under = $walker.GetParent($under)
         }
         if (!$under) { throw "Cannot scroll '$name': the panel is covered." }
-        if (![SurtitleUiDesktop]::SetCursorPos([int]$anchor.X, [int]$anchor.Y)) { throw 'Cannot position scroll pointer.' }
         $delta = if ($center.Y -gt $anchor.Y) { -240 } else { 240 }
-        [SurtitleUiDesktop]::mouse_event(0x0800, 0, 0, $delta, [UIntPtr]::Zero)
+        if (![SurtitleUiDesktop]::PostMouseWheel([IntPtr]$window.Current.NativeWindowHandle, $anchor.X, $anchor.Y, $delta)) {
+            throw "Cannot send a scroll event to the window containing '$name'."
+        }
         Start-Sleep -Milliseconds 150
     }
 }
