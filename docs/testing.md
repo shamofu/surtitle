@@ -83,7 +83,11 @@ Windows CI ではこのテストでファイル選択ダイアログを開き、
 
 `-Scenario 10-learning` は登録、文字起こし、カード作成、復習を実行する。試聴前の `candidate-before-preview.png` と保存直前の `candidate-before-save.png` を比べると、「新しいカードにする」の描画と位置を確認できる。撮影にはプレーヤーの画素テストと共通の DXGI Desktop Duplication を使う。対象ウィンドウが前面にあり、クライアント領域全体が一つのモニターに表示されている状態で実行する。別のウィンドウが重なる場合は、テストウィンドウを一時的に最前面にして再確認する。それでも隠れていれば撮影は失敗する。4 秒待っても単色のフレームしか届かない場合は、最後の画像を残して失敗を報告する。
 
-`candidate-before-save.json` には操作段階ごとの応答、保存ボタンの UI Automation 状態、画面座標とヒット対象が残る。画面座標から `clientOrigin` を引くと PNG 上の位置になる。ウィンドウが応答しなくなると `candidate-hang.json` にその段階と GUI スレッド ID を記録する。Windows SDK の x64 デバッガーが使える環境では `candidate-thread-stacks.txt` にフィクスチャのスレッドスタックも残る。保存失敗時の候補・カード・音声付きカードの件数は `candidate-save-state.json`、例外は `failure.json`、実行シナリオは `scenarios.json` で確認する。
+`candidate-before-save.json` には操作段階ごとの応答、保存ボタンの UI Automation 状態、画面座標とヒット対象が残る。画面座標から `clientOrigin` を引くと PNG 上の位置になる。`candidate-timeline.jsonl` は DB コミットが返った時刻、候補が減った一覧を GUI が受け取った時刻、復習ボタンにフォーカスを移す前後を UTC で記録する。
+
+応答確認が2回続けて失敗すると、`candidate-hang.json` に最初の確認の開始・タイムアウト・停止確定の時刻、GUI スレッド ID、前面ウィンドウとテストプロセスのウィンドウの所有関係・表示状態が残る。Windows CI は通常ミニダンプを一時採取し、同じビルドの PDB を使って `candidate-thread-stacks.txt` にスタックを出力する。ダンプは解析後に削除する。解析失敗時は同じテキストにデバッガーの出力が残る。CI は E2E の前に専用プロセスを意図的に待機させ、GUI スレッドの既知の関数名まで取得できることを確認する。
+
+失敗時点の候補・カード・音声付きカードの件数は `candidate-save-state.json`、例外は `failure.json`、実行シナリオは `scenarios.json` で確認する。
 
 設定画面では、モデル候補を閉じるボタンが固定フッターに隠れることがある。E2E は設定本文をスクロールし、ボタン全体が表示領域に入り、中央がそのボタンに当たることを確かめてから操作する。
 

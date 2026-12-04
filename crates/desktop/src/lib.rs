@@ -5,6 +5,8 @@
 #![cfg_attr(not(windows), allow(dead_code))]
 
 mod application;
+#[cfg(feature = "e2e-test")]
+mod candidate_timeline;
 mod commands;
 mod controller;
 mod desktop;

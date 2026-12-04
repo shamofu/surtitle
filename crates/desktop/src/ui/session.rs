@@ -416,6 +416,17 @@ impl Session {
                     Ok((before, snapshot, operations, after)) => {
                         // A snapshot spanning a committed mutation must be retried.
                         if before == after && !this.dirty {
+                            #[cfg(feature = "e2e-test")]
+                            if this
+                                .snapshot
+                                .as_ref()
+                                .is_some_and(|old| old.candidates.len() > snapshot.candidates.len())
+                            {
+                                crate::candidate_timeline::CandidateEvent::CandidateSnapshotReceived {
+                                    candidate_count: snapshot.candidates.len(),
+                                    card_count: snapshot.cards.len(),
+                                }.record();
+                            }
                             this.snapshot = Some(Arc::new(snapshot));
                             this.operations = operations;
                             this.checkpoint = Some(after);

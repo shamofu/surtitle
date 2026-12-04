@@ -101,8 +101,8 @@ $observation = [ordered]@{
     previewWindow = [ordered]@{}; checkpoints = [Collections.Generic.List[object]]::new()
 }
 $watch = [hashtable]::Synchronized(@{ stage = $observation.stage; stop = $false; probeOnExit = $false })
-$job = Start-ThreadJob -FilePath (Join-Path $PSScriptRoot '../candidate-watchdog.ps1') -ArgumentList @(
-    $script:UiApp, $script:UiExe, $candidateHandle, $watch, $script:EvidenceDir, (Join-Path $repo 'work/target/debug'))
+$job = Start-CandidateWatchdog -Fixture $script:UiApp -FixtureExe $script:UiExe -Handle $candidateHandle `
+    -Watch $watch -EvidenceDir $script:EvidenceDir -SymbolDir (Join-Path $repo 'work/target/debug')
 try {
     $preview = Wait-Ui -Id source-preview-audio -Enabled
     Save-UiLivenessCheckpoint $candidateHandle $observation $watch 'capturing-before-preview'
@@ -153,7 +153,7 @@ try {
 } finally {
     $watch.stop = $true
     try {
-        if (!(Wait-Job $job -Timeout 20)) { Write-Warning 'Candidate watchdog exceeded its cleanup deadline.' }
+        if (!(Wait-Job $job -Timeout 40)) { Write-Warning 'Candidate watchdog exceeded its cleanup deadline.' }
         else { Receive-Job $job -ErrorAction Stop }
     } catch { Write-Warning "Candidate watchdog failed: $_" }
     try { Remove-Job $job -Force } catch { Write-Warning "Could not remove the candidate watchdog: $_" }

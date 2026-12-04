@@ -26,7 +26,7 @@ $failure = $null
 $null = New-Item -ItemType Directory -Path $runDirectory, $script:EvidenceDir
 
 function Start-UiApp {
-    param([string]$AiScenario = 'success')
+    param([string]$AiScenario = 'success', [switch]$CandidateTimeline)
     $null = [IO.Directory]::CreateDirectory($script:ProfileDir)
     $info = [Diagnostics.ProcessStartInfo]::new($script:UiExe)
     $info.UseShellExecute = $false
@@ -38,6 +38,11 @@ function Start-UiApp {
     $info.Environment['SURTITLE_E2E_RESOURCE_DIR'] = $ResourceDir
     $info.Environment['SURTITLE_E2E_AI_SCENARIO'] = $AiScenario
     $info.Environment['SURTITLE_TEST_FFMPEG'] = $script:TestFfmpeg
+    if ($CandidateTimeline) {
+        $info.Environment['SURTITLE_E2E_CANDIDATE_TIMELINE'] = Join-Path $script:EvidenceDir 'candidate-timeline.jsonl'
+    } else {
+        $null = $info.Environment.Remove('SURTITLE_E2E_CANDIDATE_TIMELINE')
+    }
     foreach ($name in 'SURTITLE_E2E_AI_RECOVERY', 'SURTITLE_E2E_TRANSCRIPT_REVIEW', 'SURTITLE_E2E_REAL_RENDERER') {
         $null = $info.Environment.Remove($name)
     }
@@ -246,7 +251,7 @@ try {
     }
     . (Join-Path $PSScriptRoot 'ui-e2e/import-and-transcribe.ps1')
     if ($Scenario -notin 'multi', 'faults') {
-        Start-UiApp
+        Start-UiApp -CandidateTimeline:($supplemental.Count -gt 0)
         Invoke-UiStory 'select-register-transcribe-and-save' { Test-UiTranscription }
         foreach ($file in $supplemental) {
             Invoke-UiStory $file.BaseName { . $file.FullName }

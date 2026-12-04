@@ -30,6 +30,41 @@ public static class SurtitleUiDesktop {
     [DllImport("user32.dll")] public static extern IntPtr GetDlgItem(IntPtr dialog, int id);
     [DllImport("user32.dll")] public static extern bool IsWindowEnabled(IntPtr window);
     [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr window);
+    delegate bool EnumWindowCallback(IntPtr window, IntPtr data);
+    [DllImport("user32.dll", SetLastError=true)] static extern bool EnumWindows(EnumWindowCallback callback, IntPtr data);
+    [DllImport("user32.dll")] static extern IntPtr GetWindow(IntPtr window, uint command);
+    [DllImport("user32.dll")] static extern IntPtr GetAncestor(IntPtr window, uint flags);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern int GetClassName(IntPtr window, System.Text.StringBuilder text, int size);
+    static int WindowPid(IntPtr window) {
+        int pid = 0;
+        if (window != IntPtr.Zero) GetWindowThreadProcessId(window, out pid);
+        return pid;
+    }
+    static object DescribeWindow(IntPtr window) {
+        if (window == IntPtr.Zero) return null;
+        int pid;
+        uint thread = GetWindowThreadProcessId(window, out pid);
+        var name = new System.Text.StringBuilder(256);
+        GetClassName(window, name, name.Capacity);
+        return new {
+            hwnd = window.ToInt64(), processId = pid, threadId = thread, windowClass = name.ToString(),
+            ownerHwnd = GetWindow(window, 4 /* GW_OWNER */).ToInt64(),
+            visible = IsWindowVisible(window), enabled = IsWindowEnabled(window)
+        };
+    }
+    // User32 metadata can be read even when the fixture's UIA provider stops responding.
+    public static object SnapshotWindows(int fixturePid) {
+        var foreground = DescribeWindow(GetForegroundWindow());
+        var owned = new System.Collections.Generic.List<object>();
+        if (!EnumWindows((window, unused) => {
+            if (WindowPid(window) == fixturePid ||
+                WindowPid(GetAncestor(window, 3 /* GA_ROOTOWNER */)) == fixturePid) {
+                owned.Add(DescribeWindow(window));
+            }
+            return true;
+        }, IntPtr.Zero)) throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+        return new { foreground, fixtureWindows = owned };
+    }
     [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr window, uint message, UIntPtr wParam, IntPtr lParam);
     [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
     [DllImport("user32.dll")] public static extern void mouse_event(uint flags, uint dx, uint dy, int data, UIntPtr extra);
@@ -70,6 +105,16 @@ public static class SurtitleUiDesktop {
 }
 '@
 $null = [SurtitleUiDesktop]::SetThreadDpiAwarenessContext([IntPtr](-4))
+
+function Start-CandidateWatchdog {
+    param($Fixture, [string]$FixtureExe, [IntPtr]$Handle, $Watch,
+        [string]$EvidenceDir, [string]$SymbolDir, [string]$ExpectedFrame)
+    # Invoke the file inside the runspace. Start-ThreadJob -FilePath parses
+    # its contents as a script block and loses the path to sibling scripts.
+    Start-ThreadJob -ScriptBlock { param($watchdog) & $watchdog @args } -ArgumentList @(
+        (Join-Path $PSScriptRoot 'candidate-watchdog.ps1'), $Fixture, $FixtureExe, $Handle,
+        $Watch, $EvidenceDir, $SymbolDir, $ExpectedFrame)
+}
 
 function Get-AppWindows {
     if (!$script:UiApp -or $script:UiApp.HasExited) { throw "The Surtitle test process is not running." }

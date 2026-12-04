@@ -41,14 +41,21 @@ pub async fn save_card_with_editor_draft(
         audio
             .commit_with(|path| {
                 let db = lock(&state.db)?;
-                db.promote_card_with_source_snapshot(
+                let saved = db.promote_card_with_source_snapshot(
                     &request,
                     &source,
                     Some(path.to_string_lossy().into_owned()),
                     Some(clip_range),
                     draft.as_ref(),
                     &destination,
-                )
+                )?;
+                // The store returns after tx.commit(). Keep this marker inside
+                // the store lock so a fresh GUI snapshot cannot overtake it.
+                #[cfg(feature = "e2e-test")]
+                if draft.is_some() {
+                    crate::candidate_timeline::CandidateEvent::CardCommitReturned.record();
+                }
+                Ok(saved)
             })
             .map(|_| ())
     }

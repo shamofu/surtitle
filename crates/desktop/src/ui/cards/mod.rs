@@ -1875,7 +1875,11 @@ impl Render for CardsView {
                 );
             if candidates.is_empty() {
                 if self.candidate_form.take().is_some() {
+                    #[cfg(feature = "e2e-test")]
+                    crate::candidate_timeline::CandidateEvent::BeforeReviewFocus.record();
                     self.notebook_review_focus.focus(window, cx);
+                    #[cfg(feature = "e2e-test")]
+                    crate::candidate_timeline::CandidateEvent::AfterReviewFocus.record();
                 }
                 body = body.child(muted(t(
                     "視聴中に「候補に保存」を押すと、ここで復習カードにできます。",
@@ -1919,6 +1923,8 @@ impl Render for CardsView {
                     ) {
                         Ok(form) => {
                             self.candidate_form = Some((draft.id.clone(), form));
+                            #[cfg(feature = "e2e-test")]
+                            crate::candidate_timeline::CandidateEvent::CandidateFormOpened.record();
                             self.error = None;
                         }
                         Err(error) => {
