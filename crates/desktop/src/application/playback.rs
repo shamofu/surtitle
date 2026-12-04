@@ -547,7 +547,7 @@ pub fn preview_media_range(
                         };
                         let player = playback.player()?;
                         player.hide();
-                        player.load_selected(
+                        player.load_audio_only(
                             Path::new(&media.path),
                             padded_start,
                             media.audio_stream_index,
@@ -745,7 +745,7 @@ pub fn play_card_audio(
                 .context("card audio is missing; text review is still available")?;
             drop(db);
             let player = playback.player()?;
-            player.load(Path::new(path))?;
+            player.load_audio_only(Path::new(path), 0, None)?;
             player.control(&Control {
                 action: "play".into(),
                 value: None,

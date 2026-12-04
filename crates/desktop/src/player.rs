@@ -218,6 +218,7 @@ impl Player {
             })
         }
     }
+    #[cfg(feature = "e2e-test")]
     pub fn load(&mut self, path: &Path) -> Result<()> {
         self.load_selected(path, 0, None)
     }
@@ -274,6 +275,32 @@ impl Player {
         position_ms: u64,
         audio_stream_index: Option<u32>,
     ) -> Result<()> {
+        self.load_file(path, position_ms, audio_stream_index, "")
+    }
+
+    pub(crate) fn load_audio_only(
+        &mut self,
+        path: &Path,
+        position_ms: u64,
+        audio_stream_index: Option<u32>,
+    ) -> Result<()> {
+        // File-local options keep notebook audio off the hidden video output.
+        // mpv restores the normal video settings on the next Study load.
+        self.load_file(
+            path,
+            position_ms,
+            audio_stream_index,
+            "vid=no,force-window=no",
+        )
+    }
+
+    fn load_file(
+        &mut self,
+        path: &Path,
+        position_ms: u64,
+        audio_stream_index: Option<u32>,
+        file_options: &str,
+    ) -> Result<()> {
         ensure!(
             path.is_file() && path.is_absolute(),
             "media file is missing; relink the original file"
@@ -288,11 +315,15 @@ impl Player {
                 "loadfile",
                 path.to_str().context("invalid Unicode path")?,
                 "replace",
+                "-1",
+                file_options,
             ])?;
             self.native.set("pause", "yes")?;
             self.native.set("ab-loop-a", "no")?;
             self.native.set("ab-loop-b", "no")?;
         }
+        #[cfg(not(windows))]
+        let _ = file_options;
         self.state.position_ms = position_ms;
         self.state.duration_ms = 0;
         self.state.tracks.clear();
@@ -1258,6 +1289,28 @@ mod subtitle_tests {
                     .control(&command("toggle-pause", None, None))
                     .is_err()
             );
+            player.load_audio_only(&source, 500, Some(2)).unwrap();
+            player
+                .control(&command("seek", Some(500), Some(900)))
+                .unwrap();
+            wait_for_stop(&mut player, 900);
+            let preview = player.poll();
+            assert_eq!(
+                preview
+                    .tracks
+                    .iter()
+                    .find(|track| track.kind == "audio" && track.selected)
+                    .and_then(|track| track.ff_index),
+                Some(2)
+            );
+            assert!(
+                !preview
+                    .tracks
+                    .iter()
+                    .any(|t| t.kind == "video" && t.selected)
+            );
+            assert_eq!(player.native.string("current-vo"), None);
+
             let initial_revision = player.poll().revision;
             player
                 .load_selected(&source.canonicalize().unwrap(), 1500, Some(2))
@@ -1299,6 +1352,8 @@ mod subtitle_tests {
             let state = player.poll();
             assert!(state.error.is_none(), "{:?}", state.error);
             assert!(state.paused);
+            assert!(state.tracks.iter().any(|t| t.kind == "video" && t.selected));
+            assert_eq!((state.video_width, state.video_height), (32, 32));
             assert!(
                 (1400..=1700).contains(&state.position_ms),
                 "resume position was {}",
