@@ -499,7 +499,10 @@ fn settings_model_candidates_survive_provider_autosave_and_clear_on_context_chan
     .unwrap();
 
     // Credential updates must invalidate the previously fetched OpenAI catalogue.
-    commands::models::save_openai_api_key(&harness.state, "sk-test-fixture-key".into()).unwrap();
+    harness
+        .state
+        .set_openai_credential_configured_for_test(true)
+        .unwrap();
     harness.update(cx, |root, _, cx| {
         root.session.update(cx, |session, cx| session.refresh(cx));
     });

@@ -265,6 +265,14 @@ impl Services {
         }
         let _ = self.playback.shutdown();
     }
+    #[cfg(test)]
+    pub(crate) fn set_openai_credential_configured_for_test(&self, configured: bool) -> Result<()> {
+        self.preferences.update(|preferences| {
+            preferences.openai_credential_id = configured.then(|| "test-openai-credential".into());
+            preferences.settings.openai.credential_configured = configured;
+            Ok(())
+        })
+    }
 }
 
 pub fn check_local_file(path: &Path) -> Result<PathBuf> {
