@@ -252,7 +252,7 @@ function Show-UiTarget {
     $name = $Element.Current.Name
     for ($step = 0; $step -le 14; $step++) {
         $bounds = $Element.Current.BoundingRectangle
-        if ($bounds.IsEmpty) {
+        if (!$bounds -or $bounds.IsEmpty) {
             if ($viewport) { throw "Control '$name' has no bounds in '$ViewportId'." }
             return
         }
@@ -260,7 +260,7 @@ function Show-UiTarget {
         if ($viewport) {
             # UIA can hit a clipped child behind a fixed sibling such as the settings footer.
             $frame = $viewport.Current.BoundingRectangle
-            if ($frame.IsEmpty) { throw "Scroll viewport '$ViewportId' has no bounds." }
+            if (!$frame -or $frame.IsEmpty) { throw "Scroll viewport '$ViewportId' has no bounds." }
             $inside = $frame.Contains($bounds)
         } else {
             $inside = $center.Y -gt $frame.Top + 32 -and $center.Y -lt $frame.Bottom - 8

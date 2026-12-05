@@ -388,3 +388,148 @@ fn completed_imports_preserve_row_bounds(cx: &mut TestAppContext) {
     }
     harness.close(cx);
 }
+
+#[gpui_kit::test]
+fn settings_model_candidates_survive_provider_autosave_and_clear_on_context_change(
+    cx: &mut TestAppContext,
+) {
+    let harness = Harness::open(cx);
+    let (window, settings_view) = cx.update(|app| {
+        let root = harness.view.read(app);
+        let session = root.session.clone();
+        let editors = root.editors.clone();
+        gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds {
+                    origin: Default::default(),
+                    size: size(px(1280.), px(1000.)),
+                })),
+                ..Default::default()
+            },
+            app,
+            |window, app| app.new(|cx| settings::SettingsView::new(session, editors, window, cx)),
+        )
+        .unwrap()
+    });
+    let sample_models = || {
+        vec![surtitle_ai::DiscoveredModel {
+            id: "gpt-offline-fixture-transcribe".into(),
+            display_name: "Offline fixture model".into(),
+            launch_stage: None,
+            version: None,
+        }]
+    };
+
+    harness.wait_window(cx, window, "settings AI tab", |window| {
+        window
+            .try_find("settings-tab-ai")
+            .is_some_and(|node| node.visible())
+    });
+    cx.update_window(window, |_, window, app| {
+        window.click("settings-tab-ai", app);
+        window.render_frame(app);
+        assert!(window.find("setting-activeProvider-openai").visible());
+        window.click("setting-activeProvider-openai", app);
+    })
+    .unwrap();
+    harness.wait_window(cx, window, "OpenAI panel active in draft", |window| {
+        window
+            .try_find("settings-apiKey")
+            .is_some_and(|node| node.visible())
+    });
+
+    // Seed discovered candidates before the provider switch autosave updates
+    // ai_configuration_generation in the session snapshot.
+    let before_generation = cx.read(|app| {
+        harness
+            .view
+            .read(app)
+            .session
+            .read(app)
+            .snapshot
+            .as_ref()
+            .unwrap()
+            .settings
+            .ai_configuration_generation
+    });
+    cx.update(|app| {
+        settings_view.update(app, |view, cx| {
+            view.seed_catalogue_for_test(sample_models(), cx);
+        });
+    });
+    harness.wait_window(cx, window, "OpenAI candidate dismiss visible", |window| {
+        window
+            .try_find("model-discovery-dismiss")
+            .is_some_and(|node| node.visible())
+    });
+
+    // Flush and wait for the provider switch autosave to increment
+    // ai_configuration_generation and refresh the session snapshot.
+    harness.update(cx, |root, _, cx| {
+        if let Some(key) = root.editors.read(cx).key_for("settings", "default") {
+            root.editors
+                .update(cx, |registry, cx| registry.blur(&key, cx));
+        }
+    });
+    harness.wait(
+        cx,
+        "provider switch autosave updates ai_configuration_generation",
+        |root, app| {
+            !root.editors.read(app).pending()
+                && root
+                    .session
+                    .read(app)
+                    .snapshot
+                    .as_ref()
+                    .is_some_and(|snapshot| {
+                        snapshot.settings.active_provider == surtitle_core::AiProvider::Openai
+                            && snapshot.settings.ai_configuration_generation > before_generation
+                    })
+        },
+    );
+    cx.update_window(window, |_, window, app| {
+        window.render_frame(app);
+        assert!(
+            window
+                .try_find("model-discovery-dismiss")
+                .is_some_and(|node| node.visible()),
+            "model candidates must remain visible after activeProvider autosave completes"
+        );
+    })
+    .unwrap();
+
+    // Credential updates must invalidate the previously fetched OpenAI catalogue.
+    commands::models::save_openai_api_key(&harness.state, "sk-test-fixture-key".into()).unwrap();
+    harness.update(cx, |root, _, cx| {
+        root.session.update(cx, |session, cx| session.refresh(cx));
+    });
+    harness.wait_window(
+        cx,
+        window,
+        "OpenAI credential change clears candidates",
+        |window| window.try_find("model-discovery-dismiss").is_none(),
+    );
+
+    // Switching providers must also clear candidates for the previous provider.
+    cx.update(|app| {
+        settings_view.update(app, |view, cx| {
+            view.seed_catalogue_for_test(sample_models(), cx);
+        });
+    });
+    harness.wait_window(cx, window, "re-seeded OpenAI candidates", |window| {
+        window
+            .try_find("model-discovery-dismiss")
+            .is_some_and(|node| node.visible())
+    });
+    cx.update_window(window, |_, window, app| {
+        window.click("setting-activeProvider-vertex", app);
+        window.render_frame(app);
+        assert!(
+            window.try_find("model-discovery-dismiss").is_none(),
+            "switching providers must clear the previous provider's candidates"
+        );
+        window.remove_window();
+    })
+    .unwrap();
+    harness.close(cx);
+}

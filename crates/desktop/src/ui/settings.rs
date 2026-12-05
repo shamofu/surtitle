@@ -63,6 +63,7 @@ pub(crate) struct SettingsView {
     notice: Option<String>,
     catalogue: Vec<surtitle_ai::DiscoveredModel>,
     catalogue_identity: String,
+    credential_revision: u64,
     candidates: Vec<ExternalCandidate>,
     choose_external: BTreeSet<String>,
     operations: Vec<OperationProgress>,
@@ -134,6 +135,7 @@ impl SettingsView {
             notice: None,
             catalogue: vec![],
             catalogue_identity: String::new(),
+            credential_revision: 0,
             candidates: vec![],
             choose_external: BTreeSet::new(),
             operations: vec![],
@@ -157,6 +159,8 @@ impl SettingsView {
             self.generation = generation;
             self.pending.clear();
             self.catalogue.clear();
+            self.catalogue_identity.clear();
+            self.credential_revision = self.credential_revision.wrapping_add(1);
         }
         if self
             .key

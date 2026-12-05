@@ -3,24 +3,42 @@ use super::*;
 impl SettingsView {
     fn catalogue_key(&self, cx: &Context<Self>) -> String {
         let fields = self.fields(cx);
+        let provider = fields
+            .get("activeProvider")
+            .map(String::as_str)
+            .unwrap_or("vertex");
         let snapshot = self.session.read(cx).snapshot.clone();
-        format!(
-            "{}:{}:{}:{}",
-            fields
-                .get("activeProvider")
-                .map(String::as_str)
-                .unwrap_or("vertex"),
-            fields
+        if provider == "openai" {
+            let configured = snapshot
+                .as_ref()
+                .is_some_and(|snapshot| snapshot.settings.openai.credential_configured);
+            format!("openai:{configured}:{}", self.credential_revision)
+        } else {
+            let location = fields
                 .get("vertexLocation")
                 .map(String::as_str)
-                .unwrap_or("global"),
-            snapshot
+                .unwrap_or("global");
+            let configured = snapshot
                 .as_ref()
-                .map_or(0, |snapshot| snapshot.settings.ai_configuration_generation),
-            snapshot
+                .is_some_and(|snapshot| snapshot.settings.credential_configured);
+            let project = snapshot
                 .as_ref()
-                .map_or("", |snapshot| snapshot.settings.vertex_project.as_str())
-        )
+                .map_or("", |snapshot| snapshot.settings.vertex_project.as_str());
+            format!(
+                "vertex:{location}:{configured}:{project}:{}",
+                self.credential_revision
+            )
+        }
+    }
+    #[cfg(test)]
+    pub(crate) fn seed_catalogue_for_test(
+        &mut self,
+        models: Vec<surtitle_ai::DiscoveredModel>,
+        cx: &mut Context<Self>,
+    ) {
+        self.catalogue = models;
+        self.catalogue_identity = self.catalogue_key(cx);
+        cx.notify();
     }
     fn discover_models(&mut self, cx: &mut Context<Self>) {
         if self.frozen(cx) || self.pending.contains("models") {
@@ -118,6 +136,9 @@ impl SettingsView {
                 this.pending.remove("credential");
                 match result {
                     Ok(true) => {
+                        this.credential_revision = this.credential_revision.wrapping_add(1);
+                        this.catalogue.clear();
+                        this.catalogue_identity.clear();
                         this.notice = Some(if remove {
                             this.t("APIキーを削除しました。", "API key removed.", cx)
                         } else {
