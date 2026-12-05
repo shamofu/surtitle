@@ -448,3 +448,96 @@ fn library_shows_contextual_alert_for_missing_media_and_segmented_controls_work_
     .unwrap();
     harness.close(cx);
 }
+
+#[gpui_kit::test]
+fn media_dialog_exposes_active_audio_track_to_accessibility(cx: &mut TestAppContext) {
+    let harness = Harness::open(cx);
+    let store = Store::open(harness.root.path().join("data-v1/learning.sqlite")).unwrap();
+    let mut media = store.media("ui-media").unwrap();
+    media.audio_stream_index = Some(1);
+    store.put_media(&media).unwrap();
+    harness.update(cx, |root, _, cx| {
+        root.session.update(cx, |session, cx| session.refresh(cx));
+    });
+    harness.wait(cx, "initial audio track in snapshot", |root, app| {
+        root.session
+            .read(app)
+            .snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.media.iter().find(|item| item.id == "ui-media"))
+            .is_some_and(|item| item.audio_stream_index == Some(1))
+    });
+    let streams = vec![
+        crate::application::media_tools::MediaStream {
+            index: 1,
+            kind: "audio".into(),
+            codec: "aac".into(),
+            language: Some("en".into()),
+            title: None,
+            is_default: true,
+            supported_text: false,
+        },
+        crate::application::media_tools::MediaStream {
+            index: 2,
+            kind: "audio".into(),
+            codec: "aac".into(),
+            language: Some("ja".into()),
+            title: None,
+            is_default: false,
+            supported_text: false,
+        },
+        crate::application::media_tools::MediaStream {
+            index: 3,
+            kind: "subtitle".into(),
+            codec: "mov_text".into(),
+            language: Some("en".into()),
+            title: None,
+            is_default: false,
+            supported_text: true,
+        },
+    ];
+    let (dialog, _) = harness.update(cx, |root, _, cx| {
+        media::open_with_streams(
+            cx.entity().downgrade(),
+            root.session.clone(),
+            root.editors.clone(),
+            "ui-media".into(),
+            streams,
+            cx,
+        )
+        .unwrap()
+    });
+    harness.wait_window(cx, dialog, "active audio track 1 badge", |window| {
+        window
+            .try_find(("active-audio-track", 1usize))
+            .is_some_and(|node| node.visible())
+    });
+    cx.update_window(dialog, |_, window, _| {
+        let active = window.find(("active-audio-track", 1usize));
+        assert_eq!(active.role(), Some(gpui_kit::Role::Label));
+        assert_eq!(active.value(), Some("Active"));
+        assert!(window.try_find(("active-audio-track", 2usize)).is_none());
+    })
+    .unwrap();
+
+    media.audio_stream_index = Some(2);
+    store.put_media(&media).unwrap();
+    harness.update(cx, |root, _, cx| {
+        root.session.update(cx, |session, cx| session.refresh(cx));
+    });
+    harness.wait_window(cx, dialog, "active audio track 2 badge", |window| {
+        window
+            .try_find(("active-audio-track", 2usize))
+            .is_some_and(|node| node.visible())
+    });
+    cx.update_window(dialog, |_, window, _| {
+        let active = window.find(("active-audio-track", 2usize));
+        assert_eq!(active.role(), Some(gpui_kit::Role::Label));
+        assert_eq!(active.value(), Some("Active"));
+        assert!(window.try_find(("active-audio-track", 1usize)).is_none());
+        window.remove_window();
+    })
+    .unwrap();
+    harness.wait(cx, "media dialog closed", |_, app| app.windows().len() == 1);
+    harness.close(cx);
+}

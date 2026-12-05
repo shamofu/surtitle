@@ -11,7 +11,9 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     ActiveTheme, Disableable, Icon, Sizable, alert::Alert, button::ButtonVariants, spinner::Spinner,
 };
-use gpui_kit::{AppContext, Context, Entity, WeakEntity, Window, div, prelude::*, px, size};
+use gpui_kit::{
+    AppContext, Context, Entity, TestSupportExt, WeakEntity, Window, div, prelude::*, px, size,
+};
 use surtitle_core::SubtitleVersion;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -68,7 +70,7 @@ pub(crate) fn open(
     id: String,
     cx: &mut gpui_kit::App,
 ) -> anyhow::Result<()> {
-    open_source(owner, session, editors, id, None, cx)
+    open_source(owner, session, editors, id, None, cx).map(|_| ())
 }
 
 pub(crate) fn open_embedded(
@@ -79,7 +81,25 @@ pub(crate) fn open_embedded(
     stream_index: u32,
     cx: &mut gpui_kit::App,
 ) -> anyhow::Result<()> {
-    open_source(owner, session, editors, id, Some(stream_index), cx)
+    open_source(owner, session, editors, id, Some(stream_index), cx).map(|_| ())
+}
+
+#[cfg(test)]
+pub(super) fn open_with_streams(
+    owner: WeakEntity<DesktopView>,
+    session: Entity<Session>,
+    editors: Entity<EditorRegistry>,
+    id: String,
+    streams: Vec<MediaStream>,
+    cx: &mut gpui_kit::App,
+) -> anyhow::Result<(gpui_kit::AnyWindowHandle, Entity<MediaView>)> {
+    let (dialog, view) = open_source(owner, session, editors, id, None, cx)?;
+    view.update(cx, |view, cx| {
+        view.streams = streams;
+        view.streams_loaded = true;
+        cx.notify();
+    });
+    Ok((dialog, view))
 }
 
 fn open_source(
@@ -89,7 +109,7 @@ fn open_source(
     id: String,
     requested_stream: Option<u32>,
     cx: &mut gpui_kit::App,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<(gpui_kit::AnyWindowHandle, Entity<MediaView>)> {
     let ja = session.read(cx).text("ja", "en") == "ja";
     let t = move |ja_text: &'static str, en_text: &'static str| if ja { ja_text } else { en_text };
     crate::desktop::dialog::open_window(
@@ -111,8 +131,7 @@ fn open_source(
                 view
             })
         },
-    )?;
-    Ok(())
+    )
 }
 pub(crate) struct MediaView {
     owner: WeakEntity<DesktopView>,
@@ -409,7 +428,16 @@ impl Render for MediaView {
                 .child(row().flex_wrap().gap_2()
                     .child(format!("#{} {} · {} · {} {}",stream.index,if stream.kind=="audio" {t("音声", "Audio")} else {t("字幕", "Subtitles")},stream.codec,stream.language.as_deref().unwrap_or(""),stream.title.as_deref().unwrap_or("")))
                     .when(is_active_audio, |row| {
-                        row.child(status_tag(t("使用中", "Active"), StatusTone::Accent, cx))
+                        let label = t("使用中", "Active");
+                        row.child(
+                            div()
+                                .id(("active-audio-track", stream.index as usize))
+                                .test_support()
+                                .role(gpui_kit::accesskit::Role::Label)
+                                .accessibility_id(format!("active-audio-track-{}", stream.index))
+                                .aria_value(label)
+                                .child(status_tag(label, StatusTone::Accent, cx)),
+                        )
                     }))
                 .when(stream.kind!="audio"&&!stream.supported_text, |body| body.child(muted(t("画像字幕などの非対応形式のため、学習用に抽出できません。", "This subtitle format, such as image captions, cannot be extracted for study.")))))
                 .child(compact_button(("use-track",stream.index as usize)).accessibility_id(format!("use-track-{}", stream.index)).label(if stream.kind=="audio"{t("この音声を使う", "Use audio")}else{t("字幕を抽出", "Extract subtitles")})

@@ -5,7 +5,7 @@ import subprocess
 
 graph = subprocess.check_output(
     [
-        "cargo", "tree", "--locked", "--package", "surtitle", "--no-default-features",
+        "cargo", "tree", "--color", "never", "--locked", "--package", "surtitle", "--no-default-features",
         "--edges", "normal,build", "--prefix", "none", "--format", "{p}|{f}",
     ],
     encoding="utf-8",

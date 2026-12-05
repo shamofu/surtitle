@@ -12,6 +12,7 @@ Complete-FileDialog -Paths @($relinked)
 
 Click-Ui -Id media-streams -Enabled
 Click-Ui -Id use-track-2 -Name 'Use audio' -Enabled -Seconds 120
+$null = Wait-Ui -Id active-audio-track-2 -Name Active -Seconds 120
 Click-Ui -Id use-track-3 -Name 'Extract subtitles' -Enabled -Seconds 120
 Click-Ui -Id confirm-media-change -Enabled
 $null = Wait-Ui -Id restore-subtitles-0 -Enabled -Seconds 120
@@ -34,8 +35,11 @@ $null = Wait-Ui -Id restore-subtitles-2 -Enabled
 # Switching back to the previous SRT edition must restore its actual cue.
 Click-Ui -Id restore-subtitles-0 -Enabled
 Click-Ui -Id confirm-media-change -Enabled
+$null = Wait-Ui -Id restore-subtitles-3 -Enabled
+Wait-UiGone -Id confirm-media-change
 Click-Ui -Id remove-media -Enabled
 Click-Ui -Id cancel-media-change
+Wait-UiGone -Id confirm-media-change
 Click-Ui -Id close-media -Enabled
 Wait-UiGone -Id close-media
 Click-Ui -Name $script:MainTitle -Type Button
