@@ -65,6 +65,7 @@ pub(crate) struct TransferDialog {
     media_id: Option<String>,
     format: &'static str,
     restore_tab: bool,
+    tab_generation: u64,
     busy: bool,
     preview: Option<RestorePreview>,
     paths: Vec<String>,
@@ -102,6 +103,7 @@ impl TransferDialog {
             format: if media_id.is_some() { "srt" } else { "zip" },
             media_id,
             restore_tab: false,
+            tab_generation: 0,
             busy: false,
             preview: None,
             paths: vec![],
@@ -194,6 +196,17 @@ impl Render for TransferDialog {
         let wide = window.viewport_size().width >= px(600.);
         let t =
             move |ja_text: &'static str, en_text: &'static str| if ja { ja_text } else { en_text };
+        let tab_enter = if self.tab_generation == 0 {
+            1.
+        } else {
+            super::motion::enter_once(
+                ("transfer-tab-enter", self.tab_generation as usize),
+                super::motion::ENTRANCE,
+                super::motion::entering_easing(),
+                window,
+                cx,
+            )
+        };
         column()
             .id("data-transfer")
             .size_full()
@@ -219,12 +232,20 @@ impl Render for TransferDialog {
                     .accessibility_label(t("書き出し・復元の切替", "Switch export or restore"))
                     .on_select(move |ix, _, cx| {
                         let _ = owner.update(cx, |this, cx| {
-                            this.restore_tab = ix == 1;
-                            cx.notify();
+                            let next = ix == 1;
+                            if this.restore_tab != next {
+                                this.restore_tab = next;
+                                this.tab_generation = this.tab_generation.wrapping_add(1);
+                                cx.notify();
+                            }
                         });
                     })
             })
-            .when(!self.restore_tab, |body| {
+            .child(super::motion_controls::entrance_lift(
+                column()
+                    .w_full()
+                    .gap_4()
+                    .when(!self.restore_tab, |body| {
                 let full_formats = [
                     (
                         "zip",
@@ -408,7 +429,10 @@ impl Render for TransferDialog {
                         Alert::warning(("transfer-restored-warning", ix), warning.clone()).small()
                     }))
                 })
-            })
+            }),
+                tab_enter,
+                6.,
+            ))
             .child(
                 column()
                     .id("transfer-status")

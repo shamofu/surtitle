@@ -258,7 +258,7 @@ impl ImportDialog {
     }
 }
 impl Render for ImportDialog {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let view = self.workspace.read(cx).view();
         let session = self.session.read(cx);
         let ja = session.text("ja", "en") == "ja";
@@ -300,19 +300,97 @@ impl Render for ImportDialog {
             .child(button("import-language-options").ghost().self_start()
                 .label(format!("{} → {} · {}", languages::resolve(&view.learning), languages::resolve(&view.explanation), t("言語を変更", "Change languages")))
                 .on_click(cx.listener(|this,_,_,cx|{this.language_options = !this.language_options;cx.notify();})))
-            .when(self.language_options, |body| body
-            .child(row().items_start()
-                .children([("learning",t("学習する言語","Learning language"),self.learning.state.clone(),view.learning.clone()),("explanation",t("説明・翻訳の言語","Explanation language"),self.explanation.state.clone(),view.explanation.clone())].into_iter().map(|(kind,label,input,raw)|{
-                    let resolved = languages::resolve(&raw);
-                    column().flex_1().min_w_0().gap_1().child(muted(label))
-                        .child(Input::new(&input).accessibility_id(format!("import-{kind}-language")).aria_label(label).disabled(disabled))
-                        .child(div().id(gpui_kit::SharedString::from(format!("import-{kind}-suggestions"))).h(px(80.)).w_full().overflow_y_scroll()
-                          .child(row().flex_wrap().gap_1().children(languages::matches(&raw).into_iter().map(|(code,japanese,english)|{
-                            let selected = !raw.trim().is_empty() && resolved.eq_ignore_ascii_case(code);
-                            compact_button(gpui_kit::SharedString::from(format!("import-language-{kind}-{code}"))).label(format!("{} · {code}",if ja{japanese}else{english})).accessibility_id(format!("import-{kind}-{code}")).selected(selected).disabled(disabled)
-                                .on_click(cx.listener(move|this,_,_,cx|{this.workspace.update(cx,|workspace,cx|workspace.languages((kind=="learning").then(||code.into()),(kind=="explanation").then(||code.into()),cx));}))
-                        }))))
-                }))))
+            .children(crate::ui::motion_controls::collapsible_reveal(
+                "import-language-options-reveal",
+                self.language_options.then(|| {
+                    row()
+                        .items_start()
+                        .children(
+                            [
+                                (
+                                    "learning",
+                                    t("学習する言語", "Learning language"),
+                                    self.learning.state.clone(),
+                                    view.learning.clone(),
+                                ),
+                                (
+                                    "explanation",
+                                    t("説明・翻訳の言語", "Explanation language"),
+                                    self.explanation.state.clone(),
+                                    view.explanation.clone(),
+                                ),
+                            ]
+                            .into_iter()
+                            .map(|(kind, label, input, raw)| {
+                                let resolved = languages::resolve(&raw);
+                                column()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap_1()
+                                    .child(muted(label))
+                                    .child(
+                                        Input::new(&input)
+                                            .accessibility_id(format!("import-{kind}-language"))
+                                            .aria_label(label)
+                                            .disabled(disabled),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(gpui_kit::SharedString::from(format!(
+                                                "import-{kind}-suggestions"
+                                            )))
+                                            .h(px(80.))
+                                            .w_full()
+                                            .overflow_y_scroll()
+                                            .child(row().flex_wrap().gap_1().children(
+                                                languages::matches(&raw).into_iter().map(
+                                                    |(code, japanese, english)| {
+                                                        let selected = !raw.trim().is_empty()
+                                                            && resolved.eq_ignore_ascii_case(code);
+                                                        compact_button(gpui_kit::SharedString::from(
+                                                            format!("import-language-{kind}-{code}"),
+                                                        ))
+                                                        .label(format!(
+                                                            "{} · {code}",
+                                                            if ja { japanese } else { english }
+                                                        ))
+                                                        .accessibility_id(format!(
+                                                            "import-{kind}-{code}"
+                                                        ))
+                                                        .selected(selected)
+                                                        .disabled(disabled)
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                this.workspace.update(
+                                                                    cx,
+                                                                    |workspace, cx| {
+                                                                        workspace.languages(
+                                                                            (kind == "learning")
+                                                                                .then(|| {
+                                                                                    code.into()
+                                                                                }),
+                                                                            (kind == "explanation")
+                                                                                .then(|| {
+                                                                                    code.into()
+                                                                                }),
+                                                                            cx,
+                                                                        )
+                                                                    },
+                                                                );
+                                                            },
+                                                        ))
+                                                    },
+                                                ),
+                                            )),
+                                    )
+                            }),
+                        )
+                        .into_any_element()
+                }),
+                false,
+                window,
+                cx,
+            ))
             .child(column().id("import-rows").flex_1().min_h(px(0.)).overflow_y_scroll().gap_2()
                 .when(view.rows.is_empty(),|body|body.child(muted(t("追加するローカルファイルを選択してください。","Choose local files to add."))))
                 .children(view.rows.iter().map(|item|{
@@ -328,8 +406,8 @@ impl Render for ImportDialog {
                         .child(column().id(("import-row-status",id as usize)).min_h(px(24.)).gap_1()
                             .child(div().id(("import-file-status", id as usize)).role(gpui_kit::accesskit::Role::Label).accessibility_id(format!("import-status-{id}")).aria_value(status_message.clone()).child(muted(status_message)))
                             .when_some(item.error.as_deref(),|body,error|body.child(div().text_color(cx.theme().danger).child(error_text(error, ja)))))
-                        .child(div().h(px(36.)).children(media.map(|media|compact_button(("open-import",id as usize)).label(t("再生","Play")).accessibility_id(format!("import-open-{id}")).disabled(disabled)
-                            .on_click(cx.listener(move|this,_,window,cx|{let session=this.session.clone();let media=media.clone();crate::desktop::dialog::close_then(window,cx,move|cx|{session.update(cx,|_,cx|cx.emit(UiEvent::PlayMedia(media)));});})))))
+                        .child(div().h(px(36.)).children(media.map(|media|compact_button(("open-import",id as usize)).label(t("開く","Open")).accessibility_id(format!("import-open-{id}")).disabled(disabled)
+                            .on_click(cx.listener(move|this,_,window,cx|{let session=this.session.clone();let media=media.clone();crate::desktop::dialog::close_then(window,cx,move|cx|{session.update(cx,|session,cx|session.navigate(Route::Study(media),cx));});})))))
                 })))
             .when(!view.rows.is_empty(), |body| {
                 body.child(muted(if busy {

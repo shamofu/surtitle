@@ -55,7 +55,9 @@ pub(crate) struct SettingsView {
     category: &'static str,
     scroll: gpui_kit::ScrollHandle,
     inputs: BTreeMap<String, InputBinding>,
-    retention_details: bool,
+    retention_details: Option<bool>,
+    category_generation: u64,
+    viewport_size: Option<gpui_kit::Size<gpui_kit::Pixels>>,
     pacing_slider: Entity<SliderState>,
     model_purpose: &'static str,
     pending: BTreeSet<String>,
@@ -96,7 +98,10 @@ impl SettingsView {
             }
             if let UiEvent::OpenSettings(category) = event {
                 this.blur(cx);
-                this.category = category;
+                if this.category != *category {
+                    this.category = category;
+                    this.category_generation = this.category_generation.wrapping_add(1);
+                }
                 this.scroll.set_offset(gpui_kit::point(px(0.), px(0.)));
                 cx.notify();
             }
@@ -127,7 +132,9 @@ impl SettingsView {
             category: "learning",
             scroll: gpui_kit::ScrollHandle::new(),
             inputs: BTreeMap::new(),
-            retention_details: false,
+            retention_details: None,
+            category_generation: 0,
+            viewport_size: None,
             pacing_slider,
             model_purpose: "transcription",
             pending: BTreeSet::new(),
@@ -471,9 +478,12 @@ impl SettingsView {
             binding.delivered.clear();
         }
         if key == "retentionInput" && value == "custom" {
-            self.retention_details = true;
+            self.retention_details = Some(true);
             cx.notify();
         } else {
+            if key == "retentionInput" && ["85", "90", "95"].contains(&value) {
+                self.retention_details = Some(false);
+            }
             self.input_changed(key, value, cx);
         }
     }

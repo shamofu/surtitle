@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+use gpui_kit::base::motion::Interpolate;
 use gpui_kit::base::{Button as ControlRoot, SliderIndicator, SliderThumb, SliderTrack, StyledExt};
 use gpui_kit::component::{
     ActiveTheme, WindowExt,
@@ -176,10 +177,14 @@ impl RenderOnce for Slider {
         let percentage = state.percentage().end;
         let step = self.keyboard_step.unwrap_or_else(|| state.step_value());
         let theme = cx.theme();
-        let color = theme.primary;
-        let border = theme.border;
+        let active_t = ring_progress.clamp(0., 1.);
+        let color = theme
+            .primary
+            .interpolate(&theme.button_primary_hover, active_t);
+        let border = theme.border.interpolate(&theme.accent, active_t * 0.45);
         let thumb = theme.popover;
         let ring = theme.ring;
+        let thumb_border = color.interpolate(&ring, active_t * 0.45);
         let focus_on_press = focus.clone();
         let disabled = self.disabled;
         // Base's role-overridable control root supplies disabled accessibility
@@ -318,13 +323,13 @@ impl RenderOnce for Slider {
                                     .size(px(16.))
                                     .rounded_full()
                                     .border_1()
-                                    .border_color(color)
+                                    .border_color(thumb_border)
                                     .bg(thumb)
                                     .shadow(vec![
                                         gpui_kit::BoxShadow::new(
                                             px(0.),
                                             px(0.),
-                                            ring.alpha(0.5 * ring_progress),
+                                            ring.alpha(0.55 * ring_progress),
                                         )
                                         .spread_radius(px(3.) * ring_progress),
                                     ])

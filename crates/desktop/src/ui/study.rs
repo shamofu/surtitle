@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::keyboard::Slider;
 use super::motion;
+use super::motion_controls;
 use super::source_editors::SourceEditors;
 use super::{
     captions::{CaptionIndex, marked, transcript_rows},
@@ -149,7 +150,6 @@ pub(crate) struct StudyView {
     segments_loaded: bool,
     applied_scroll_target: Option<super::session::StudyTarget>,
     load_succeeded: bool,
-    play_when_ready: bool,
     capturing: bool,
     captured: Option<surtitle_core::EditorDraftVersion>,
     already_captured: bool,
@@ -165,6 +165,7 @@ pub(crate) struct StudyView {
     companion_open: bool,
     activity_visible: bool,
     companion_tab: CompanionTab,
+    companion_tab_generation: u64,
     viewport_size: Option<gpui_kit::Size<gpui_kit::Pixels>>,
     candidates: Vec<BoundCandidate>,
     candidates_loading: bool,
@@ -173,7 +174,9 @@ pub(crate) struct StudyView {
     rate_footprint: Arc<std::sync::Mutex<Option<crate::player::SurfaceRect>>>,
     settings_footprint: Arc<std::sync::Mutex<Option<crate::player::SurfaceRect>>>,
     rate_open: bool,
+    rate_open_generation: u64,
     settings_open: bool,
+    settings_open_generation: u64,
     meaning_cues: Vec<SubtitleSegment>,
     meaning_term: Option<String>,
     meaning_resume: u64,
@@ -279,7 +282,6 @@ impl StudyView {
                         this.refresh_candidates(cx);
                     }
                     UiEvent::Playback => {
-                        this.start_requested_playback(cx);
                         if !this.load_succeeded
                             || this.session.read(cx).player.media_id.as_deref()
                                 != Some(this.media_id.as_str())
@@ -420,7 +422,6 @@ impl StudyView {
             segments_loaded: false,
             applied_scroll_target: None,
             load_succeeded: false,
-            play_when_ready: false,
             capturing: false,
             captured: None,
             already_captured: false,
@@ -442,6 +443,7 @@ impl StudyView {
             narrow_reading: false,
             watch_scroll: Default::default(),
             companion_tab: CompanionTab::Transcript,
+            companion_tab_generation: 0,
             viewport_size: None,
             candidates: vec![],
             candidates_loading: false,
@@ -450,7 +452,9 @@ impl StudyView {
             rate_footprint: Default::default(),
             settings_footprint: Default::default(),
             rate_open: false,
+            rate_open_generation: 0,
             settings_open: false,
+            settings_open_generation: 0,
             meaning_cues: vec![],
             meaning_term: None,
             meaning_resume: 0,
@@ -485,11 +489,6 @@ impl StudyView {
         run(&backend, cx, task, |this, result, cx| {
             this.load_succeeded = result.is_ok();
             this.load_error = result.err();
-            if this.load_succeeded {
-                this.start_requested_playback(cx);
-            } else {
-                this.play_when_ready = false;
-            }
             this.apply_pending_study_target(None, cx);
         });
     }
@@ -579,17 +578,6 @@ impl StudyView {
         self.load_succeeded
             && player.ready
             && player.media_id.as_deref() == Some(self.media_id.as_str())
-    }
-    pub(super) fn request_play(&mut self, cx: &mut Context<Self>) {
-        self.play_when_ready = true;
-        self.start_requested_playback(cx);
-    }
-
-    fn start_requested_playback(&mut self, cx: &mut Context<Self>) {
-        if self.play_when_ready && self.playback_ready(cx) && !self.sources.read(cx).frozen() {
-            self.play_when_ready = false;
-            self.control("play", None, cx);
-        }
     }
 
     pub(super) fn show_ai(
@@ -1544,7 +1532,7 @@ impl Render for StudyView {
         }
         let rows = gpui_kit::list(self.list.clone(), {
             let visible = visible.clone();
-            move |visible_row, _, cx| {
+            move |visible_row, window, cx| {
                 let index = visible[visible_row];
                 let cue = &segments[index];
                 let select_view = view.clone();
@@ -1559,20 +1547,52 @@ impl Render for StudyView {
                 let selection_id = id.clone();
                 let is_current = current == Some(index);
                 let is_selected = selected.contains(&index);
+                let target_bg = if is_selected {
+                    cx.theme().accent
+                } else if is_current {
+                    cx.theme().primary.opacity(0.08)
+                } else {
+                    cx.theme().popover
+                };
+                let row_bg = motion::color(
+                    format!("cue-row-bg-{}", cue.id),
+                    target_bg,
+                    motion::COLOR,
+                    window,
+                    cx,
+                );
+                let active_bar = motion::reveal(
+                    format!("cue-row-active-{}", cue.id),
+                    is_current,
+                    if is_current {
+                        motion::CONTROL_HOVER
+                    } else {
+                        motion::CONTROL_RELEASE
+                    },
+                    motion::entering_easing(),
+                    window,
+                    cx,
+                );
                 div()
                     .id(format!("cue-row-{}", cue.id))
                     .test_support()
                     .role(gpui_kit::Role::Group)
+                    .relative()
                     .w_full()
                     .min_w(px(0.))
                     .border_b_1()
                     .border_color(cx.theme().border)
-                    .bg(if is_selected {
-                        cx.theme().accent
-                    } else if is_current {
-                        cx.theme().primary.opacity(0.08)
-                    } else {
-                        cx.theme().popover
+                    .bg(row_bg)
+                    .when(active_bar > 0.01, |row| {
+                        row.child(
+                            div()
+                                .absolute()
+                                .left_0()
+                                .top_0()
+                                .bottom_0()
+                                .w(px(3. * active_bar))
+                                .bg(cx.theme().primary),
+                        )
                     })
                     .child(
                         row()
@@ -1581,9 +1601,6 @@ impl Render for StudyView {
                             .gap_3()
                             .px_3()
                             .py_2p5()
-                                .when(is_current, |this| {
-                                    this.border_l(px(3.)).border_color(cx.theme().primary)
-                                })
                                 .child(
                                     column()
                                         .w(px(46.))
@@ -2224,9 +2241,10 @@ impl Render for StudyView {
             })
             .when(!visible.is_empty(), |body| body.child(column()
                 .id("transcript-reading-list").test_support().w_full().flex_1().min_h(px(0.)).child(rows)))
-            .when(!self.selected.is_empty(), |body| {
-                let count = self.selected.len();
-                body.child(
+            .children(motion_controls::collapsible_reveal(
+                "transcript-selection-bar-reveal",
+                (!self.selected.is_empty()).then(|| {
+                    let count = self.selected.len();
                     row()
                         .id("transcript-selection-bar")
                         .test_support()
@@ -2257,9 +2275,13 @@ impl Render for StudyView {
                                     this.selection_anchor = None;
                                     cx.notify();
                                 })),
-                        ),
-                )
-            })
+                        )
+                        .into_any_element()
+                }),
+                resized,
+                window,
+                cx,
+            ))
             .child(
                 row()
                     .px_3()
@@ -2327,6 +2349,20 @@ impl Render for StudyView {
         };
         let page = subtitle_panel.then(|| {
             let tab = self.companion_tab;
+            let tab_enter = if self.companion_tab_generation == 0 || resized {
+                1.
+            } else {
+                motion::enter_once(
+                    (
+                        "study-companion-tab-enter",
+                        self.companion_tab_generation as usize,
+                    ),
+                    motion::ENTRANCE,
+                    motion::entering_easing(),
+                    window,
+                    cx,
+                )
+            };
             let panel = match tab {
                 CompanionTab::Transcript => transcript.into_any_element(),
                 CompanionTab::Transcription => {
@@ -2335,7 +2371,7 @@ impl Render for StudyView {
                     }) {
                         ai.clone().into_any_element()
                     } else {
-                        self.transcription_panel(cx).into_any_element()
+                        self.transcription_panel(window, cx).into_any_element()
                     }
                 }
                 CompanionTab::Suggestions => self.suggestions_panel(cx).into_any_element(),
@@ -2348,6 +2384,9 @@ impl Render for StudyView {
                 .size_full()
                 .min_h(px(0.))
                 .gap_0()
+                .when(tab_enter < 1., |el| {
+                    el.relative().top(px(6. * (1. - tab_enter)))
+                })
                 .child(panel);
             div()
                 .id(format!("study-page-{}", tab.key()))
@@ -2355,7 +2394,7 @@ impl Render for StudyView {
                 .size_full()
                 .bg(cx.theme().popover)
                 .occlude()
-                .child(content)
+                .child(motion_controls::reveal_vertical(content, tab_enter))
         });
         let companion = div()
             .id("study-companion-reveal")
@@ -3094,14 +3133,51 @@ impl Render for StudyView {
                 .child(button("confirm-ai-source").primary().label(t("選択した字幕を使う","Use selected subtitles")).disabled(self.selected.is_empty()||self.sources.read(cx).frozen()).on_click(cx.listener(|this,_,_,cx|this.confirm_ai_source(cx))))
                 .child(button("cancel-ai-rebind").label(t("選び直しを終了","Cancel reselection")).on_click(cx.listener(|this,_,_,cx|{this.rebind_request=None;cx.notify();})))))
             .when(!short, |body| body.child(heading.take().unwrap()))
-            .when(self.captured.is_some() || self.already_captured, |body| body.child(row().flex_none().flex_wrap().gap_2()
-                .when(scroll_watch, |row| reveal_focused_controls(row, "watch-focus-feedback", &self.watch_scroll, window, cx))
-                .child(muted(if self.already_captured {t("保存済み", "Already saved")} else {t("候補に残しました", "Candidate saved")}))
-                .child(compact_button("open-candidate-notebook").ghost().label(t("学習ノートを開く (B)", "Open notebook (B)"))
-                    .on_click(cx.listener(|this,_,_,cx|this.session.update(cx,|session,cx|session.navigate(super::session::Route::Cards,cx)))))
-                .when(self.captured.is_some(), |actions| actions.child(compact_button("undo-save-candidate").label(t("取り消す", "Undo"))
-                    .disabled(self.capturing || self.sources.read(cx).frozen())
-                    .on_click(cx.listener(|this, _, _, cx|this.undo_capture(cx))))) ))
+            .children(motion_controls::collapsible_reveal(
+                "study-captured-bar-reveal",
+                (self.captured.is_some() || self.already_captured).then(|| {
+                    row()
+                        .flex_none()
+                        .flex_wrap()
+                        .gap_2()
+                        .when(scroll_watch, |row| {
+                            reveal_focused_controls(
+                                row,
+                                "watch-focus-feedback",
+                                &self.watch_scroll,
+                                window,
+                                cx,
+                            )
+                        })
+                        .child(muted(if self.already_captured {
+                            t("保存済み", "Already saved")
+                        } else {
+                            t("候補に残しました", "Candidate saved")
+                        }))
+                        .child(
+                            compact_button("open-candidate-notebook")
+                                .ghost()
+                                .label(t("学習ノートを開く (B)", "Open notebook (B)"))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.session.update(cx, |session, cx| {
+                                        session.navigate(super::session::Route::Cards, cx)
+                                    })
+                                })),
+                        )
+                        .when(self.captured.is_some(), |actions| {
+                            actions.child(
+                                compact_button("undo-save-candidate")
+                                    .label(t("取り消す", "Undo"))
+                                    .disabled(self.capturing || self.sources.read(cx).frozen())
+                                    .on_click(cx.listener(|this, _, _, cx| this.undo_capture(cx))),
+                            )
+                        })
+                        .into_any_element()
+                }),
+                resized,
+                window,
+                cx,
+            ))
             .when(narrow && !self.activity_visible, |body| body.child(row().flex_none().gap_1().flex_wrap()
                 .when(scroll_watch, |row| reveal_focused_controls(row, "watch-focus-tabs", &self.watch_scroll, window, cx))
                 .child(compact_button("study-narrow-watch").toggled(!reading_only).label(t("視聴", "Watch"))
@@ -3115,38 +3191,51 @@ impl Render for StudyView {
                     .on_click(cx.listener(move|this,_,window,cx|this.select_companion(tab,window,cx)))))))
             .child(content)
             .when(scroll_watch, |body| body.child(heading.take().unwrap()))
-            .when_some(self.load_error.clone().filter(|_| !(short && reading_only)), |body, error| {
-                body.child(
-                    row()
-                        .id("study-load-error")
-                        .test_support()
-                        .when(scroll_watch, |row| reveal_focused_controls(row, "watch-focus-load-error", &self.watch_scroll, window, cx))
-                        .items_center()
-                        .gap_2()
-                        .flex_wrap()
-                        .child(
-                            div().flex_1().min_w(px(0.)).child(
-                                Alert::error("study-load-error-alert", error).small(),
+            .when_some(
+                self.load_error
+                    .clone()
+                    .filter(|_| !(short && reading_only)),
+                |body, error| {
+                    body.child(
+                        row()
+                            .id("study-load-error")
+                            .test_support()
+                            .when(scroll_watch, |row| {
+                                reveal_focused_controls(
+                                    row,
+                                    "watch-focus-load-error",
+                                    &self.watch_scroll,
+                                    window,
+                                    cx,
+                                )
+                            })
+                            .items_center()
+                            .gap_2()
+                            .flex_wrap()
+                            .child(
+                                div().flex_1().min_w(px(0.)).child(
+                                    Alert::error("study-load-error-alert", error).small(),
+                                ),
+                            )
+                            .child(
+                                button("reselect-media-file")
+                                    .label(t("ファイルを再指定", "Reselect file"))
+                                    .disabled(self.sources.read(cx).frozen())
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        let id = this.media_id.clone();
+                                        this.session
+                                            .update(cx, |session, cx| session.manage_media(id, cx));
+                                    })),
+                            )
+                            .child(
+                                button("retry-media-load")
+                                    .label(t("読み込みを再試行", "Retry loading"))
+                                    .disabled(self.sources.read(cx).frozen())
+                                    .on_click(cx.listener(|this, _, _, cx| this.load_media(cx))),
                             ),
-                        )
-                        .child(
-                            button("reselect-media-file")
-                                .label(t("ファイルを再指定", "Reselect file"))
-                                .disabled(self.sources.read(cx).frozen())
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    let id = this.media_id.clone();
-                                    this.session
-                                        .update(cx, |session, cx| session.manage_media(id, cx));
-                                })),
-                        )
-                        .child(
-                            button("retry-media-load")
-                                .label(t("読み込みを再試行", "Retry loading"))
-                                .disabled(self.sources.read(cx).frozen())
-                                .on_click(cx.listener(|this, _, _, cx| this.load_media(cx))),
-                        ),
-                )
-            })
+                    )
+                },
+            )
             .when_some(
                 self.error.clone().or_else(|| {
                     player
@@ -3160,7 +3249,15 @@ impl Render for StudyView {
                         row()
                             .id("study-error-banner")
                             .test_support()
-                            .when(scroll_watch, |row| reveal_focused_controls(row, "watch-focus-error", &self.watch_scroll, window, cx))
+                            .when(scroll_watch, |row| {
+                                reveal_focused_controls(
+                                    row,
+                                    "watch-focus-error",
+                                    &self.watch_scroll,
+                                    window,
+                                    cx,
+                                )
+                            })
                             .items_center()
                             .gap_2()
                             .child(

@@ -34,6 +34,7 @@ pub(crate) struct LibraryView {
     row_filter: Option<String>,
     page: usize,
     row_ids: Vec<String>,
+    viewport_size: Option<gpui_kit::Size<gpui_kit::Pixels>>,
     _subscriptions: Vec<Subscription>,
 }
 impl LibraryView {
@@ -75,6 +76,7 @@ impl LibraryView {
             row_filter: None,
             page: 0,
             row_ids: Vec::new(),
+            viewport_size: None,
             _subscriptions: vec![changed, snapshot, import_changes],
         }
     }
@@ -230,7 +232,12 @@ impl Render for LibraryView {
         let transparent = theme.transparent;
         let imports = self.imports.read(cx).view();
 
-        let spacious = window.viewport_size().width >= px(1600.);
+        let viewport = window.viewport_size();
+        let resized = self
+            .viewport_size
+            .is_some_and(|previous| previous != viewport);
+        self.viewport_size = Some(viewport);
+        let spacious = viewport.width >= px(1600.);
 
         let row_tone = gpui_kit::component::button::ButtonCustomVariant::new(cx)
             .color(surface)
@@ -252,6 +259,156 @@ impl Render for LibraryView {
                 (media, fill)
             })
             .collect();
+        let page_range = page * PAGE_SIZE..((page + 1) * PAGE_SIZE).min(rows.len());
+        let row_fills: Vec<Option<f32>> = page_range
+            .clone()
+            .map(|index| {
+                let media = &rows[index];
+                (media.duration_ms > 0).then(|| {
+                    super::motion_controls::progress(
+                        format!("library-row-progress-{}-{}", media.id, media.duration_ms),
+                        (media.last_position_ms as f32 / media.duration_ms as f32).clamp(0., 1.),
+                        window,
+                        cx,
+                    )
+                })
+            })
+            .collect();
+        let broken_banner = super::motion_controls::collapsible_reveal(
+            "library-broken-banner-reveal",
+            (!broken_media.is_empty()).then(|| {
+                let first_id = broken_media[0].0.clone();
+                let message = if broken_media.len() == 1 {
+                    if ja {
+                        format!(
+                            "「{}」のファイルが見つからないか読み込めません。",
+                            broken_media[0].1
+                        )
+                    } else {
+                        format!(
+                            "\"{}\" is missing or could not be loaded.",
+                            broken_media[0].1
+                        )
+                    }
+                } else if ja {
+                    format!(
+                        "{} 件の教材ファイルが見つからないか読み込めません。",
+                        broken_media.len()
+                    )
+                } else {
+                    format!(
+                        "{} media files are missing or could not be loaded.",
+                        broken_media.len()
+                    )
+                };
+                row()
+                    .id("library-broken-media-banner")
+                    .test_support()
+                    .flex_shrink_0()
+                    .items_center()
+                    .gap(px(12.))
+                    .child(
+                        div().flex_1().min_w(px(0.)).child(
+                            Alert::warning("library-media-issues", message)
+                                .title(t("ファイルを確認してください", "Check media files")),
+                        ),
+                    )
+                    .child(
+                        compact_button("library-fix-media")
+                            .icon(IconName::Settings2)
+                            .label(t("教材を確認", "Fix media"))
+                            .disabled(imports.frozen)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let id = first_id.clone();
+                                this.session.update(cx, |session, cx| {
+                                    session.manage_media(id, cx);
+                                });
+                            })),
+                    )
+                    .into_any_element()
+            }),
+            resized,
+            window,
+            cx,
+        );
+        let imports_busy_banner = super::motion_controls::collapsible_reveal(
+            "library-imports-busy-reveal",
+            imports.busy.then(|| {
+                muted(t(
+                    "ファイルを追加中です。追加画面を閉じても処理は続きます。",
+                    "Files are being added. Work continues when the import dialog closes.",
+                ))
+                .flex_shrink_0()
+                .into_any_element()
+            }),
+            resized,
+            window,
+            cx,
+        );
+        let error_banner = super::motion_controls::collapsible_reveal(
+            "library-error-banner-reveal",
+            self.error.clone().map(|error| {
+                row()
+                    .flex_shrink_0()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .child(Alert::error("library-error-alert", error).small()),
+                    )
+                    .child(
+                        icon_button(
+                            "dismiss-library-error",
+                            IconName::X,
+                            t("エラーを閉じる", "Dismiss error"),
+                        )
+                        .size(px(28.))
+                        .accessibility_id("dismiss-library-error")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.error = None;
+                            cx.notify();
+                        })),
+                    )
+                    .into_any_element()
+            }),
+            resized,
+            window,
+            cx,
+        );
+        let refresh_warning_banner =
+            super::motion_controls::collapsible_reveal(
+                "library-refresh-warning-reveal",
+                (has_snapshot && failed.is_some()).then(|| {
+                    row()
+                    .flex_shrink_0()
+                    .items_center()
+                    .gap(px(12.))
+                    .child(div().flex_1().min_w(px(0.)).child(
+                        Alert::warning(
+                            "library-refresh-warning",
+                            t(
+                                "更新できませんでした。読み込み済みの教材は利用できます。",
+                                "Refresh failed. Your loaded materials are still available.",
+                            ),
+                        )
+                        .small(),
+                    ))
+                    .child(
+                        compact_button("retry-library-refresh")
+                            .label(t("再試行", "Retry"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.session.update(cx, |session, cx| session.refresh(cx))
+                            })),
+                    )
+                    .into_any_element()
+                }),
+                resized,
+                window,
+                cx,
+            );
         column().id("library-view").when(loading, |body| body.track_focus(&self.primary_focus)).size_full().min_h(px(0.))
             .px(px(24.)).pt(px(if spacious { 28. } else { 20. })).pb(px(24.))
             .gap(px(18.)).bg(background).text_color(foreground)
@@ -292,78 +449,19 @@ impl Render for LibraryView {
                         .disabled(imports.frozen)
                         .on_click(cx.listener(|this, _, _, cx| this.watch_files(None, cx)))))
             ))
-            .when(!broken_media.is_empty(), |body| {
-                let first_id = broken_media[0].0.clone();
-                let message = if broken_media.len() == 1 {
-                    if ja {
-                        format!(
-                            "「{}」のファイルが見つからないか読み込めません。",
-                            broken_media[0].1
-                        )
-                    } else {
-                        format!(
-                            "\"{}\" is missing or could not be loaded.",
-                            broken_media[0].1
-                        )
-                    }
-                } else if ja {
-                    format!(
-                        "{} 件の教材ファイルが見つからないか読み込めません。",
-                        broken_media.len()
-                    )
-                } else {
-                    format!(
-                        "{} media files are missing or could not be loaded.",
-                        broken_media.len()
-                    )
-                };
-                body.child(
-                    row()
-                        .id("library-broken-media-banner")
-                        .test_support()
-                        .flex_shrink_0()
-                        .items_center()
-                        .gap(px(12.))
-                        .child(
-                            div().flex_1().min_w(px(0.)).child(
-                                Alert::warning("library-media-issues", message)
-                                    .title(t("ファイルを確認してください", "Check media files")),
-                            ),
-                        )
-                        .child(
-                            compact_button("library-fix-media")
-                                .icon(IconName::Settings2)
-                                .label(t("教材を確認", "Fix media"))
-                                .disabled(imports.frozen)
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    let id = first_id.clone();
-                                    this.session.update(cx, |session, cx| {
-                                        session.manage_media(id, cx);
-                                    });
-                                })),
-                        ),
-                )
-            })
-            .when(imports.busy, |body| {
-                body.child(
-                    muted(t(
-                        "ファイルを追加中です。追加画面を閉じても処理は続きます。",
-                        "Files are being added. Work continues when the import dialog closes.",
-                    ))
-                    .flex_shrink_0(),
-                )
-            })
+            .when_some(broken_banner, |body, banner| body.child(banner))
+            .when_some(imports_busy_banner, |body, banner| body.child(banner))
             .when(!continuing_items.is_empty(), |body| body.child(
                 column().flex_shrink_0().gap(px(10.)).child(section_title(t("視聴途中", "Continue watching")))
                     .child(row().w_full().flex_wrap().gap(px(12.))
                         .children(continuing_items.into_iter().map(|(media, progress_fill)| {
                             let id = media.id.clone();
                             let progress_id = media.id.clone();
-                            Button::new(SharedString::from(format!("resume-{id}"))).track_focus(&self.primary_focus).custom(row_tone).surface_colors(surface, hover, accent_soft)
+                            Button::new(SharedString::from(format!("resume-{id}"))).track_focus(&self.primary_focus).custom(row_tone).surface_colors(surface, hover, accent_soft).hover_border_color(accent.opacity(0.5))
                                 .flex_1().min_w(px(0.)).h_auto().min_h(px(76.)).py_3().px(px(16.)).rounded(px(RADIUS_MD))
                                 .border_1().border_l(px(3.)).border_color(border)
                                 .accessibility_id(format!("library-resume-{id}"))
-                                .accessibility_label(format!("{}: {}", media.title, t("続きを再生", "Continue")))
+                                .accessibility_label(format!("{}: {}", media.title, t("続きを開く", "Continue")))
                                 .child(row().w_full().gap(px(12.))
                                     .child(div().size(px(36.)).flex_shrink_0().rounded_full().bg(accent_soft)
                                         .text_color(accent).flex().items_center().justify_center()
@@ -389,7 +487,9 @@ impl Render for LibraryView {
                                                 .child(div().h_full().bg(accent).w(relative(fill)))
                                         ))))
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.session.update(cx, |_, cx| cx.emit(UiEvent::PlayMedia(id.clone())))
+                                    this.session.update(cx, |session, cx| {
+                                        session.navigate(Route::Study(id.clone()), cx)
+                                    })
                                 }))
                         }))
                     )
@@ -432,23 +532,8 @@ impl Render for LibraryView {
                                     this.search.read(cx).focus_handle(cx).focus(window,cx);
                                 }))))
                         .accessibility_id("library-search").aria_label(t("ライブラリを検索", "Search your library")))))
-            .when_some(self.error.clone(), |body,error| body.child(
-                row().flex_shrink_0().items_center().justify_between().gap(px(8.))
-                    .child(div().flex_1().min_w(px(0.)).child(Alert::error("library-error-alert", error).small()))
-                    .child(icon_button("dismiss-library-error", IconName::X, t("エラーを閉じる", "Dismiss error"))
-                        .size(px(28.)).accessibility_id("dismiss-library-error")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.error = None;
-                            cx.notify();
-                        })))
-            ))
-            .when(has_snapshot && failed.is_some(), |body| body.child(row().flex_shrink_0().items_center().gap(px(12.))
-                .child(div().flex_1().min_w(px(0.)).child(Alert::warning(
-                    "library-refresh-warning",
-                    t("更新できませんでした。読み込み済みの教材は利用できます。", "Refresh failed. Your loaded materials are still available."),
-                ).small()))
-                .child(compact_button("retry-library-refresh").label(t("再試行", "Retry"))
-                    .on_click(cx.listener(|this,_,_,cx| this.session.update(cx,|session,cx|session.refresh(cx)))))))
+            .when_some(error_banner, |body, banner| body.child(banner))
+            .when_some(refresh_warning_banner, |body, banner| body.child(banner))
             .child(if loading {
                 column().p_6().child(muted(t("教材を読み込み中…", "Loading materials…"))).into_any_element()
             } else if let Some(error) = failed.filter(|_| !has_snapshot) {
@@ -510,8 +595,9 @@ impl Render for LibraryView {
             } else {
                 column().gap_2().flex_1().min_h(px(0.))
                     .child(column().id(("library-media", page)).flex_1().min_h(px(0.)).overflow_y_scroll()
-                    .children((page*PAGE_SIZE..((page+1)*PAGE_SIZE).min(rows.len())).map(|index| {
+                    .children(page_range.enumerate().map(|(slot, index)| {
                         let media = &rows[index];
+                        let row_fill = row_fills[slot];
                         let id = media.id.clone();
                         let manage_id = media.id.clone();
                         let model = model.clone();
@@ -540,16 +626,18 @@ impl Render for LibraryView {
                                                 .child(if ja { format!("フレーズ {} 件", media.card_count) } else {format!("{} phrases",media.card_count)})
                                                 .child(div().font_features(tabular_numbers()).child(format!("{} / {}", timestamp(media.last_position_ms), if media.duration_ms>0 { timestamp(media.duration_ms) } else { "—".into() })))
                                                 .when(issue, |meta| meta.child(div().text_color(danger).child(status))))
-                                            .when(media.duration_ms>0, |col| col.child(div().id(SharedString::from(format!("library-progress-{}",media.id)))
+                                            .when_some(row_fill, |col, fill| col.child(div().id(SharedString::from(format!("library-progress-{}",media.id)))
                                                 .role(gpui_kit::accesskit::Role::ProgressIndicator)
                                                 .aria_label(t("再生位置", "Playback position"))
                                                 .aria_numeric_value(media.last_position_ms.min(media.duration_ms) as f64)
                                                 .aria_min_numeric_value(0.).aria_max_numeric_value(media.duration_ms as f64)
                                                 .w_full().h(px(2.)).bg(border)
-                                                .child(div().h_full().bg(accent).w(relative((media.last_position_ms as f32 / media.duration_ms as f32).clamp(0.,1.))))))))
-                                    .on_click(move |_,_,cx| model.update(cx, |session,cx| {
-                                        if issue {session.navigate(Route::Study(id.clone()),cx);} else {cx.emit(UiEvent::PlayMedia(id.clone()));}
-                                    })),
+                                                .child(div().h_full().bg(accent).w(relative(fill)))))))
+                                    .on_click(move |_, _, cx| {
+                                        model.update(cx, |session, cx| {
+                                            session.navigate(Route::Study(id.clone()), cx);
+                                        })
+                                    })
                                 )
                                 .child(
                                     div()

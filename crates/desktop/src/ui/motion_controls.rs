@@ -49,6 +49,7 @@ pub(crate) struct Button {
     open: bool,
     radius: Pixels,
     surface: Option<[Hsla; 3]>,
+    hover_border: Option<Hsla>,
     motion_id: Option<ElementId>,
 }
 impl Button {
@@ -64,6 +65,7 @@ impl Button {
             open: false,
             radius: px(6.),
             surface: None,
+            hover_border: None,
             motion_id: None,
         }
     }
@@ -130,6 +132,10 @@ impl Button {
     /// Explicit colors for app-owned compound rows, whose custom Kit palette is opaque.
     pub fn surface_colors(mut self, normal: Hsla, hover: Hsla, active: Hsla) -> Self {
         self.surface = Some([normal, hover, active]);
+        self
+    }
+    pub fn hover_border_color(mut self, color: Hsla) -> Self {
+        self.hover_border = Some(color);
         self
     }
     pub fn motion_identity(mut self, id: impl Into<ElementId>) -> Self {
@@ -267,15 +273,52 @@ impl RenderOnce for Button {
         } else {
             normal
         };
+        let duration = if !window.is_visible() {
+            std::time::Duration::ZERO
+        } else if pressed {
+            motion::PRESS
+        } else if hovered || self.selected || self.open {
+            motion::CONTROL_HOVER
+        } else {
+            motion::CONTROL_RELEASE
+        };
         let background = transition(
-            (motion_id, "surface-color"),
+            (motion_id.clone(), "surface-color"),
             SurfaceColor(target),
-            motion::enter(motion::CONTROL_HOVER),
+            motion::enter(duration),
             window,
             cx,
         )
         .0;
-        let border_color = style.border_color.unwrap_or(border);
+        let base_border = style.border_color.unwrap_or(border);
+        let target_border = if self.disabled {
+            base_border.opacity(0.5)
+        } else if pressed {
+            self.hover_border.unwrap_or_else(|| {
+                if base_border == theme.transparent {
+                    base_border
+                } else {
+                    theme.primary.opacity(0.6)
+                }
+            })
+        } else if hovered {
+            self.hover_border.unwrap_or_else(|| {
+                if base_border == theme.transparent {
+                    base_border
+                } else {
+                    theme.primary.opacity(0.42)
+                }
+            })
+        } else {
+            base_border
+        };
+        let border_color = motion::color(
+            ElementId::NamedChild(motion_id.into(), "border-color".into()),
+            target_border,
+            duration,
+            window,
+            cx,
+        );
         // The surface paints the original border while the layout widths remain
         // on the Kit root, preserving its exact content and focus geometry.
         let border_widths = style.border_widths.clone();
@@ -563,5 +606,194 @@ impl Element for VerticalReveal {
             bounds: mask_bounds,
         };
         window.with_content_mask(Some(mask), |window| self.child.paint(window, cx));
+    }
+}
+
+/// Subtle opaque upward settle inside an overflow-clipped mask, matching
+/// Surtitle's non-composited-opacity avoidance policy.
+pub(crate) fn entrance_lift(child: impl IntoElement, progress: f32, offset_px: f32) -> AnyElement {
+    let progress = progress.clamp(0., 1.);
+    if progress >= 1. {
+        return child.into_any_element();
+    }
+    reveal_vertical(
+        div()
+            .relative()
+            .top(px(offset_px * (1. - progress)))
+            .child(child),
+        progress,
+    )
+    .into_any_element()
+}
+
+/// Bidirectional height-animated disclosure. Pass `Some(child)` when open and
+/// `None` when closed: interactive content stays mounted and prepainted at its
+/// real coordinates while opening, clips opaquely during paint, and unmounts
+/// immediately while smoothly shrinking its last measured height on collapse.
+pub(crate) fn collapsible_reveal(
+    id: impl Into<ElementId>,
+    content: Option<AnyElement>,
+    settle: bool,
+    window: &mut Window,
+    cx: &mut App,
+) -> Option<AnyElement> {
+    let open = content.is_some();
+    let id = id.into();
+    let height_state = window.use_keyed_state(
+        ElementId::NamedChild(id.clone().into(), "collapsible-height".into()),
+        cx,
+        |_, _| std::rc::Rc::new(std::cell::Cell::new(0f32)),
+    );
+    let recorded = height_state.read(cx).clone();
+    let duration = if settle {
+        std::time::Duration::ZERO
+    } else if open {
+        motion::DISCLOSE_ENTER
+    } else {
+        motion::DISCLOSE_EXIT
+    };
+    let progress = motion::reveal(
+        ElementId::NamedChild(id.into(), "collapsible-reveal".into()),
+        open,
+        duration,
+        motion::resizing_easing(),
+        window,
+        cx,
+    );
+    let Some(child) = content else {
+        let last_height = recorded.get();
+        if progress <= 0. || last_height <= 0. {
+            return None;
+        }
+        return Some(
+            div()
+                .w_full()
+                .flex_shrink_0()
+                .h(px(last_height * progress))
+                .into_any_element(),
+        );
+    };
+    if progress >= 1. {
+        return Some(HeightProbe { child, recorded }.into_any_element());
+    }
+    let known = recorded.get();
+    let probed = HeightProbe { child, recorded };
+    let positioned = div()
+        .absolute()
+        .top_0()
+        .left_0()
+        .w_full()
+        .child(probed)
+        .into_any_element();
+    Some(
+        CollapsibleClip {
+            outer: div()
+                .relative()
+                .w_full()
+                .flex_shrink_0()
+                .h(px(known * progress))
+                .child(positioned)
+                .into_any_element(),
+        }
+        .into_any_element(),
+    )
+}
+
+struct HeightProbe {
+    child: AnyElement,
+    recorded: std::rc::Rc<std::cell::Cell<f32>>,
+}
+impl Element for HeightProbe {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        (self.child.request_layout(window, cx), ())
+    }
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let height = f32::from(bounds.size.height);
+        if height.is_finite() && height > 0. {
+            self.recorded.set(height);
+        }
+        self.child.prepaint(window, cx);
+    }
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.child.paint(window, cx);
+    }
+}
+
+struct CollapsibleClip {
+    outer: AnyElement,
+}
+impl Element for CollapsibleClip {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        (self.outer.request_layout(window, cx), ())
+    }
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.outer.prepaint(window, cx);
+    }
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut (),
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let visible = bounds.intersect(&window.content_mask().bounds);
+        let mask = ContentMask { bounds: visible };
+        window.with_content_mask(Some(mask), |window| self.outer.paint(window, cx));
     }
 }

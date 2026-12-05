@@ -120,7 +120,6 @@ pub(crate) enum Route {
 
 #[derive(Debug, Clone)]
 pub(crate) enum UiEvent {
-    PlayMedia(String),
     CloseStudyAi,
     PrepareCandidate(CandidateRequest),
     Changed(DataChange),

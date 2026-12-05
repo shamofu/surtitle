@@ -64,6 +64,7 @@ impl SettingsView {
     }
     pub(super) fn tools_panel(
         &mut self,
+        resized: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -227,14 +228,14 @@ impl SettingsView {
                     }
                 }
                 section = section.child(actions);
-                if self.choose_external.contains(&id) {
+                let external_content = self.choose_external.contains(&id).then(|| {
                     let name = format!("toolPath:{id}");
                     let path = self
                         .inputs
                         .get(&name)
                         .map(|binding| binding.state.read(cx).value().to_string())
                         .unwrap_or_else(|| tool.path.clone().unwrap_or_default());
-                    section = section.child(muted(self.t(
+                    let mut external = column().gap_3().child(muted(self.t(
                         "候補は未検証です。パスを選び、検証してから適用します。",
                         "Candidates are unverified. Choose a path, then verify and apply it.",
                         cx,
@@ -247,7 +248,7 @@ impl SettingsView {
                     {
                         let path = candidate.path.clone();
                         let field = name.clone();
-                        section = section.child(
+                        external = external.child(
                             column()
                                 .gap_1()
                                 .child(muted(candidate.path.clone()))
@@ -332,7 +333,7 @@ impl SettingsView {
                                 );
                             }))
                             .into_any_element();
-                    section = section.child(self.input_field(
+                    external = external.child(self.input_field(
                         InputField {
                             name: &name,
                             label,
@@ -347,8 +348,8 @@ impl SettingsView {
                     let verify = id.clone();
                     let cancel_id = id.clone();
                     let field = name.clone();
-                    section =
-                        section.child(
+                    external
+                        .child(
                             row()
                                 .flex_wrap()
                                 .child(
@@ -380,7 +381,17 @@ impl SettingsView {
                                         cx.notify();
                                     })),
                                 ),
-                        );
+                        )
+                        .into_any_element()
+                });
+                if let Some(panel) = super::super::motion_controls::collapsible_reveal(
+                    format!("settings-tool-external-{id}"),
+                    external_content,
+                    resized,
+                    window,
+                    cx,
+                ) {
+                    section = section.child(panel);
                 }
                 content = content.child(section);
             }

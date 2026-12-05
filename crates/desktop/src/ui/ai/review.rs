@@ -1139,6 +1139,7 @@ impl Render for ReviewDialog {
             .snapshot
             .as_ref()
             .and_then(|s| s.jobs.iter().find(|j| j.id == self.job));
+        let job_kind = job.map(|j| j.kind.clone());
         let media_title = job
             .and_then(|job| job.media_id.as_ref())
             .or_else(|| self.quote.as_ref().map(|quote| &quote.media_id))
@@ -1995,9 +1996,16 @@ impl Render for ReviewDialog {
                                 })),
                         );
                     }
-                    if let Some(detail) = self.details.get(&ordinal) {
-                        section = section.child(self.comparison(ordinal, detail, disabled, cx));
-                    }
+                    section = section.children(crate::ui::motion_controls::collapsible_reveal(
+                        ("ai-review-detail", ordinal as usize),
+                        self.details.get(&ordinal).map(|detail| {
+                            self.comparison(ordinal, detail, disabled, cx)
+                                .into_any_element()
+                        }),
+                        false,
+                        window,
+                        cx,
+                    ));
                     content = content.child(section);
                 }
                 for conflict in &draft.conflicts {
@@ -2206,6 +2214,7 @@ impl Render for ReviewDialog {
                 content = content.child(form.clone());
             }
         }
+        let session = self.session.read(cx);
         let runtime = session.ai_runtime(&self.job).or(self.runtime.as_ref());
         if stage == WorkStage::Running
             && let Some(runtime) = runtime
@@ -2356,8 +2365,8 @@ impl Render for ReviewDialog {
                     .on_click(cx.listener(|this, _, _, cx| this.approve(cx))),
             );
         } else if stage == WorkStage::Running && has_readable_results {
-            let label = match job
-                .map(|j| j.kind.as_str())
+            let label = match job_kind
+                .as_deref()
                 .or_else(|| self.quote.as_ref().map(|q| q.kind.as_str()))
             {
                 Some("translate") => "保存済みの翻訳を読む / Read saved translations",

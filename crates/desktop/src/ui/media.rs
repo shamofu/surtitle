@@ -341,7 +341,7 @@ impl MediaView {
     }
 }
 impl Render for MediaView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let ja = self.session.read(cx).text("ja", "en") == "ja";
         let t =
             move |ja_text: &'static str, en_text: &'static str| if ja { ja_text } else { en_text };
@@ -371,20 +371,95 @@ impl Render for MediaView {
         .child(title("media-title", media_name.clone()))
         .when_some(media.clone(),|body,media|body.child(muted(media.path)))
         .when(self.retired(cx),|body|body.child(muted(t("データが復元されました。この画面を閉じて開き直してください。", "Data was restored; close and reopen this window."))))
-        .when_some(self.confirm.clone(),|body,action|body.child(column().p_4().rounded(px(8.)).border_1().border_color(if action==Action::Remove { cx.theme().danger } else { cx.theme().border })
-            .child(div().font_weight(gpui_kit::FontWeight::SEMIBOLD).child(media_name.clone()))
-            .child(muted(match &action {
-                Action::Embedded(index) => format!("{} #{index}", t("切り替える字幕トラック", "Subtitle track to use")),
-                Action::RestoreVersion(id) => self.versions.iter().find(|version| &version.id == id).map(|version| format!("{} · {}", format_timestamp(&version.created_at), version_label(&version.label, ja))).unwrap_or_else(|| id.clone()),
-                Action::Import => t("SRT / WebVTT の字幕ファイルを選択します。", "Choose an SRT / WebVTT subtitle file.").into(),
-                _ => String::new(),
-            }))
-            .child(div().child(if action==Action::Remove{t("教材と字幕を除外します。元のファイルと保存したフレーズ・音声・復習履歴は残ります。", "Remove media and subtitles; original files, phrases, clips and reviews stay.")}else{t("現在の字幕を置き換えます。前の履歴は保存されます。", "Replace the current subtitles; the previous edition is retained.")}))
-            .child(row().justify_end()
-                .child(button("cancel-media-change").accessibility_id("cancel-media-change").label(t("キャンセル", "Cancel")).disabled(disabled).on_click(cx.listener(|this,_,_,cx|{this.confirm=None;cx.notify();})))
-                .child(button("confirm-media-change").accessibility_id("confirm-media-change").when(action==Action::Remove, |button|button.danger()).when(action!=Action::Remove, |button|button.primary())
-                    .label(if action==Action::Remove {t("ライブラリから除外する", "Remove from library")} else if action==Action::Import {t("字幕ファイルを選ぶ", "Choose subtitle file")} else {t("この字幕へ切り替える", "Use these subtitles")})
-                    .disabled(disabled).on_click(cx.listener(move|this,_,_,cx|this.action(action.clone(),cx)))))))
+        .children(super::motion_controls::collapsible_reveal(
+            "media-confirm-reveal",
+            self.confirm.clone().map(|action| {
+                column()
+                    .p_4()
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(if action == Action::Remove {
+                        cx.theme().danger
+                    } else {
+                        cx.theme().border
+                    })
+                    .child(
+                        div()
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .child(media_name.clone()),
+                    )
+                    .child(muted(match &action {
+                        Action::Embedded(index) => format!(
+                            "{} #{index}",
+                            t("切り替える字幕トラック", "Subtitle track to use")
+                        ),
+                        Action::RestoreVersion(id) => self
+                            .versions
+                            .iter()
+                            .find(|version| &version.id == id)
+                            .map(|version| {
+                                format!(
+                                    "{} · {}",
+                                    format_timestamp(&version.created_at),
+                                    version_label(&version.label, ja)
+                                )
+                            })
+                            .unwrap_or_else(|| id.clone()),
+                        Action::Import => t(
+                            "SRT / WebVTT の字幕ファイルを選択します。",
+                            "Choose an SRT / WebVTT subtitle file.",
+                        )
+                        .into(),
+                        _ => String::new(),
+                    }))
+                    .child(div().child(if action == Action::Remove {
+                        t(
+                            "教材と字幕を除外します。元のファイルと保存したフレーズ・音声・復習履歴は残ります。",
+                            "Remove media and subtitles; original files, phrases, clips and reviews stay.",
+                        )
+                    } else {
+                        t(
+                            "現在の字幕を置き換えます。前の履歴は保存されます。",
+                            "Replace the current subtitles; the previous edition is retained.",
+                        )
+                    }))
+                    .child(
+                        row()
+                            .justify_end()
+                            .child(
+                                button("cancel-media-change")
+                                    .accessibility_id("cancel-media-change")
+                                    .label(t("キャンセル", "Cancel"))
+                                    .disabled(disabled)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.confirm = None;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                button("confirm-media-change")
+                                    .accessibility_id("confirm-media-change")
+                                    .when(action == Action::Remove, |button| button.danger())
+                                    .when(action != Action::Remove, |button| button.primary())
+                                    .label(if action == Action::Remove {
+                                        t("ライブラリから除外する", "Remove from library")
+                                    } else if action == Action::Import {
+                                        t("字幕ファイルを選ぶ", "Choose subtitle file")
+                                    } else {
+                                        t("この字幕へ切り替える", "Use these subtitles")
+                                    })
+                                    .disabled(disabled)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.action(action.clone(), cx)
+                                    })),
+                            ),
+                    )
+                    .into_any_element()
+            }),
+            false,
+            window,
+            cx,
+        ))
         .child(row().flex_wrap()
             .child(button("media-relink").accessibility_id("media-relink").label(t("ファイルを再指定", "Relink file")).disabled(disabled).on_click(cx.listener(|this,_,_,cx|this.action(Action::Relink,cx))))
             .child(button("media-streams").accessibility_id("media-streams").label(t("音声・字幕トラックを確認", "Inspect tracks")).disabled(disabled).on_click(cx.listener(|this,_,_,cx|this.inspect(cx))))
@@ -450,10 +525,24 @@ impl Render for MediaView {
             .child(compact_button(("restore-subtitles",index)).accessibility_id(format!("restore-subtitles-{index}")).label(t("この字幕へ切り替える", "Use these subtitles")).disabled(disabled).on_click(cx.listener(move|this,_,_,cx|this.action(Action::RestoreVersion(id.clone()),cx))))
         }))
         .child(row().pt_4().border_t_1().border_color(cx.theme().border).child(button("remove-media").danger().accessibility_id("remove-media").label(t("ライブラリから除外", "Remove from library")).disabled(disabled).on_click(cx.listener(|this,_,_,cx|this.action(Action::Remove,cx)))))
-        .when_some(self.error.clone(), |body, error| {
-            body.child(Alert::error("media-error", error).small())
-        })
-        .when_some(self.notice.clone(),|body,notice|body.child(muted(notice)))
+        .children(super::motion_controls::collapsible_reveal(
+            "media-error-reveal",
+            self.error
+                .clone()
+                .map(|error| Alert::error("media-error", error).small().into_any_element()),
+            false,
+            window,
+            cx,
+        ))
+        .children(super::motion_controls::collapsible_reveal(
+            "media-notice-reveal",
+            self.notice
+                .clone()
+                .map(|notice| muted(notice).into_any_element()),
+            false,
+            window,
+            cx,
+        ))
         .child(row().justify_end().child(button("close-media").accessibility_id("close-media").label(t("閉じる", "Close")).disabled(self.busy).on_click(|_,window,cx| { crate::desktop::dialog::request_close(window,cx); })))
     }
 }

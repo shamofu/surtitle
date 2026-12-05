@@ -538,8 +538,16 @@ impl RenderOnce for SegmentedControl {
             .map(|opt| !self.disabled && !opt.disabled)
             .collect();
         let ring = cx.theme().ring;
+        let primary = cx.theme().primary;
+        let spring = cx.theme().motion.spring_move;
         let on_select = self.on_select.clone();
         let bar_enabled = enabled.clone();
+        let option_bounds = std::rc::Rc::new(std::cell::RefCell::new(vec![
+            None::<
+                gpui_kit::Bounds<gpui_kit::Pixels>,
+            >;
+            self.options.len()
+        ]));
         let mut bar = TabBar::new((self.id.clone(), "bar"))
             .segmented()
             .with_size(self.size)
@@ -584,16 +592,180 @@ impl RenderOnce for SegmentedControl {
                             }
                         })
                 })
-                .child(div().id(opt.id).test_support().child(opt.label));
+                .child(SegmentedOptionProbe {
+                    child: div()
+                        .id(opt.id)
+                        .test_support()
+                        .child(opt.label)
+                        .into_any_element(),
+                    bounds: option_bounds.clone(),
+                    index: ix,
+                });
             bar = bar.child(tab);
         }
+        let host = SegmentedIndicatorHost {
+            id: self.id.clone(),
+            bar: bar.into_any_element(),
+            selected_index: self.selected_index,
+            option_bounds,
+            indicator_color: primary,
+            spring,
+        };
         let mut root = div()
             .id(self.id)
             .test_support()
             .when_some(self.accessibility_label, |el, label| el.aria_label(label))
-            .child(bar);
+            .child(host);
         root.style().refine(&self.style);
         root
+    }
+}
+
+struct SegmentedOptionProbe {
+    child: gpui_kit::AnyElement,
+    bounds: std::rc::Rc<std::cell::RefCell<Vec<Option<gpui_kit::Bounds<gpui_kit::Pixels>>>>>,
+    index: usize,
+}
+impl gpui_kit::Element for SegmentedOptionProbe {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+    fn request_layout(
+        &mut self,
+        _: Option<&gpui_kit::GlobalElementId>,
+        _: Option<&gpui_kit::InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (gpui_kit::LayoutId, ()) {
+        (self.child.request_layout(window, cx), ())
+    }
+    fn prepaint(
+        &mut self,
+        _: Option<&gpui_kit::GlobalElementId>,
+        _: Option<&gpui_kit::InspectorElementId>,
+        bounds: gpui_kit::Bounds<gpui_kit::Pixels>,
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        if let Some(slot) = self.bounds.borrow_mut().get_mut(self.index) {
+            *slot = Some(bounds);
+        }
+        self.child.prepaint(window, cx);
+    }
+    fn paint(
+        &mut self,
+        _: Option<&gpui_kit::GlobalElementId>,
+        _: Option<&gpui_kit::InspectorElementId>,
+        _: gpui_kit::Bounds<gpui_kit::Pixels>,
+        _: &mut (),
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.child.paint(window, cx);
+    }
+}
+
+struct SegmentedIndicatorHost {
+    id: ElementId,
+    bar: gpui_kit::AnyElement,
+    selected_index: Option<usize>,
+    option_bounds: std::rc::Rc<std::cell::RefCell<Vec<Option<gpui_kit::Bounds<gpui_kit::Pixels>>>>>,
+    indicator_color: gpui_kit::Hsla,
+    spring: gpui_kit::base::motion::Spring,
+}
+impl gpui_kit::Element for SegmentedIndicatorHost {
+    type RequestLayoutState = ();
+    type PrepaintState = Option<(f32, f32)>;
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+    fn request_layout(
+        &mut self,
+        _: Option<&gpui_kit::GlobalElementId>,
+        _: Option<&gpui_kit::InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (gpui_kit::LayoutId, ()) {
+        (self.bar.request_layout(window, cx), ())
+    }
+    fn prepaint(
+        &mut self,
+        _: Option<&gpui_kit::GlobalElementId>,
+        _: Option<&gpui_kit::InspectorElementId>,
+        bounds: gpui_kit::Bounds<gpui_kit::Pixels>,
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        self.bar.prepaint(window, cx);
+        let target = self
+            .selected_index
+            .and_then(|ix| self.option_bounds.borrow().get(ix).copied().flatten())?;
+        let container_width = f32::from(bounds.size.width);
+        let width_state = window.use_keyed_state(
+            ElementId::NamedChild(self.id.clone().into(), "seg-container-width".into()),
+            cx,
+            |_, _| container_width,
+        );
+        let resized = (*width_state.read(cx) - container_width).abs() > 0.5;
+        if resized {
+            width_state.update(cx, |stored, _| *stored = container_width);
+        }
+        let raw_left = f32::from(target.origin.x - bounds.origin.x);
+        let raw_width = f32::from(target.size.width);
+        let pad = 6.0f32;
+        let target_left = (raw_left - pad).max(4.);
+        let target_right =
+            (raw_left + raw_width + pad).min((container_width - 4.).max(target_left));
+        let target_width = (target_right - target_left).max(0.);
+        let left = super::motion::spring_value(
+            ElementId::NamedChild(self.id.clone().into(), "seg-indicator-left".into()),
+            target_left,
+            self.spring,
+            resized,
+            window,
+            cx,
+        );
+        let width = super::motion::spring_value(
+            ElementId::NamedChild(self.id.clone().into(), "seg-indicator-width".into()),
+            target_width,
+            self.spring,
+            resized,
+            window,
+            cx,
+        );
+        Some((left, width))
+    }
+    fn paint(
+        &mut self,
+        _: Option<&gpui_kit::GlobalElementId>,
+        _: Option<&gpui_kit::InspectorElementId>,
+        bounds: gpui_kit::Bounds<gpui_kit::Pixels>,
+        _: &mut (),
+        prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.bar.paint(window, cx);
+        if let Some((left, width)) = *prepaint
+            && width > 0.
+        {
+            let rect = gpui_kit::Bounds {
+                origin: gpui_kit::point(bounds.origin.x + px(left), bounds.bottom() - px(3.)),
+                size: gpui_kit::size(px(width), px(2.5)),
+            };
+            window.paint_quad(gpui_kit::fill(rect, self.indicator_color).corner_radii(px(2.)));
+        }
     }
 }
 

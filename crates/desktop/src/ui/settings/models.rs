@@ -257,7 +257,12 @@ impl SettingsView {
             })
             .into_any_element()
     }
-    pub(super) fn ai_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn ai_panel(
+        &mut self,
+        resized: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let fields = self.fields(cx);
         let provider = fields
             .get("activeProvider")
@@ -476,7 +481,7 @@ impl SettingsView {
                 window,
                 cx,
             ));
-        if self.catalogue_identity == self.catalogue_key(cx) {
+        let catalogue_content = (self.catalogue_identity == self.catalogue_key(cx)).then(|| {
             let query = model.model_id.to_lowercase();
             let found: Vec<_> = self
                 .catalogue
@@ -536,7 +541,16 @@ impl SettingsView {
                     cx,
                 )));
             }
-            model_section = model_section.child(choices);
+            choices.into_any_element()
+        });
+        if let Some(panel) = super::super::motion_controls::collapsible_reveal(
+            "settings-model-candidates",
+            catalogue_content,
+            resized,
+            window,
+            cx,
+        ) {
+            model_section = model_section.child(panel);
         }
         if provider == "vertex" && purpose == "transcription" {
             model_section = model_section
@@ -580,6 +594,20 @@ impl SettingsView {
                         this.model_change(&p, purpose, "standardTokens", "", cx)
                     })),
             );
+            let custom_tokens = (!model.recommended_output_tokens).then(|| {
+                self.model_input(
+                    (provider, purpose),
+                    "maxOutputTokens",
+                    self.t(
+                        "1要求の出力トークン上限",
+                        "Maximum output tokens per request",
+                        cx,
+                    ),
+                    None,
+                    window,
+                    cx,
+                )
+            });
             if model.recommended_output_tokens {
                 let p = provider.to_owned();
                 model_section = model_section.child(
@@ -591,19 +619,15 @@ impl SettingsView {
                             this.model_change(&p, purpose, "customTokens", "", cx)
                         })),
                 );
-            } else {
-                model_section = model_section.child(self.model_input(
-                    (provider, purpose),
-                    "maxOutputTokens",
-                    self.t(
-                        "1要求の出力トークン上限",
-                        "Maximum output tokens per request",
-                        cx,
-                    ),
-                    None,
-                    window,
-                    cx,
-                ));
+            }
+            if let Some(panel) = super::super::motion_controls::collapsible_reveal(
+                format!("settings-custom-tokens-{provider}-{purpose}"),
+                custom_tokens,
+                resized,
+                window,
+                cx,
+            ) {
+                model_section = model_section.child(panel);
             }
         }
         if provider == "vertex" {
@@ -636,36 +660,52 @@ impl SettingsView {
                     mode_choices,
                     cx,
                 ));
-            if mode == "level" {
+            let thinking_level_content = (mode == "level").then(|| {
                 let levels: &[&'static str] = if is_gemini_4 {
                     &["LOW", "MEDIUM", "HIGH", "XHIGH"]
                 } else {
                     &["MINIMAL", "LOW", "MEDIUM", "HIGH", "XHIGH"]
                 };
-                model_section = model_section.child(
-                    self.model_choices(
-                        provider,
-                        purpose,
-                        "thinkingLevel",
-                        model.thinking_level.as_deref().unwrap_or("LOW"),
-                        levels
-                            .iter()
-                            .copied()
-                            .map(|level| (level, level.into()))
-                            .collect(),
-                        cx,
-                    ),
-                );
+                self.model_choices(
+                    provider,
+                    purpose,
+                    "thinkingLevel",
+                    model.thinking_level.as_deref().unwrap_or("LOW"),
+                    levels
+                        .iter()
+                        .copied()
+                        .map(|level| (level, level.into()))
+                        .collect(),
+                    cx,
+                )
+            });
+            if let Some(panel) = super::super::motion_controls::collapsible_reveal(
+                format!("settings-thinking-level-{purpose}"),
+                thinking_level_content,
+                resized,
+                window,
+                cx,
+            ) {
+                model_section = model_section.child(panel);
             }
-            if mode == "budget" {
-                model_section = model_section.child(self.model_input(
+            let thinking_budget_content = (mode == "budget").then(|| {
+                self.model_input(
                     (provider, purpose),
                     "thinkingBudget",
                     self.t("思考トークン予算", "Thinking token budget", cx),
                     None,
                     window,
                     cx,
-                ));
+                )
+            });
+            if let Some(panel) = super::super::motion_controls::collapsible_reveal(
+                format!("settings-thinking-budget-{purpose}"),
+                thinking_budget_content,
+                resized,
+                window,
+                cx,
+            ) {
+                model_section = model_section.child(panel);
             }
             model_section=model_section.child(muted(self.t("未対応の設定はAPIエラーになります。設定を変えて自動再送することはありません。","Unsupported settings produce an API error; settings are not changed and retried automatically.",cx)));
         }

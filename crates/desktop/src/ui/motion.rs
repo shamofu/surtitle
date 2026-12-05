@@ -10,9 +10,11 @@ pub(crate) const PANEL: Duration = Duration::from_millis(260);
 pub(crate) const DISCLOSE_ENTER: Duration = Duration::from_millis(240);
 pub(crate) const DISCLOSE_EXIT: Duration = Duration::from_millis(180);
 pub(crate) const PROGRESS: Duration = Duration::from_millis(160);
+pub(crate) const COLOR: Duration = Duration::from_millis(160);
+pub(crate) const ENTRANCE: Duration = Duration::from_millis(200);
+pub(crate) const PRESS: Duration = Duration::from_millis(90);
 pub(crate) const CONTROL_HOVER: Duration = Duration::from_millis(140);
 pub(crate) const CONTROL_RELEASE: Duration = Duration::from_millis(160);
-pub(crate) const SELECTION: Duration = Duration::from_millis(260);
 pub(crate) const SPRING_CONTROL: Duration = Duration::from_millis(150);
 pub(crate) const SPRING_MOVE: Duration = Duration::from_millis(210);
 
@@ -102,6 +104,80 @@ pub(crate) fn reveal(
         (value, running) = current.sample(now);
         state.update(cx, |state, _| *state = current);
     }
+    if running {
+        window.request_animation_frame();
+    }
+    value
+}
+
+pub(crate) fn color(
+    id: impl Into<ElementId>,
+    target: gpui_kit::Hsla,
+    duration: Duration,
+    window: &mut Window,
+    cx: &mut App,
+) -> gpui_kit::Hsla {
+    let duration = if window.is_visible() {
+        duration
+    } else {
+        Duration::ZERO
+    };
+    let id: ElementId = id.into();
+    gpui_kit::base::motion::transition(id, target, enter(duration), window, cx)
+}
+
+pub(crate) fn spring_value(
+    id: impl Into<ElementId>,
+    target: f32,
+    spring: gpui_kit::base::motion::Spring,
+    settle: bool,
+    window: &mut Window,
+    cx: &mut App,
+) -> f32 {
+    let spring = if settle || !window.is_visible() {
+        gpui_kit::base::motion::Spring::new(Duration::ZERO)
+    } else {
+        spring
+    };
+    let id: ElementId = id.into();
+    gpui_kit::base::motion::spring(id, target, spring, window, cx)
+}
+
+/// Animate once from 0.0 to 1.0 when a keyed surface enters, then stop
+/// requesting frames. Reduced motion and hidden windows settle immediately.
+pub(crate) fn enter_once(
+    id: impl Into<ElementId>,
+    duration: Duration,
+    easing: Easing,
+    window: &mut Window,
+    cx: &mut App,
+) -> f32 {
+    let now = cx.background_executor().now();
+    let id: ElementId = id.into();
+    let id = ElementId::NamedChild(id.into(), "app-enter-once".into());
+    let state = window.use_keyed_state(id, cx, |window, cx| {
+        if cx.reduce_motion() || duration.is_zero() || !window.is_visible() {
+            BinaryReveal::settled(1., now, easing.clone())
+        } else {
+            BinaryReveal {
+                from: 0.,
+                target: 1.,
+                started: now,
+                duration,
+                easing: easing.clone(),
+            }
+        }
+    });
+    let current = state.read(cx).clone();
+    if cx.reduce_motion() || duration.is_zero() || !window.is_visible() {
+        if current.from != 1. || current.target != 1. || !current.duration.is_zero() {
+            state.update(cx, |state, _| {
+                *state = BinaryReveal::settled(1., now, easing)
+            });
+        }
+        return 1.;
+    }
+    let (value, running) = current.sample(now);
     if running {
         window.request_animation_frame();
     }

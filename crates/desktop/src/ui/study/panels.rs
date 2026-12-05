@@ -81,6 +81,9 @@ impl StudyView {
                 focus.focus(window, cx);
             }
         }
+        if self.companion_open && self.companion_tab != tab {
+            self.companion_tab_generation = self.companion_tab_generation.wrapping_add(1);
+        }
         self.companion_tab = tab;
         self.companion_open = true;
         self.save_study_memo(cx);
@@ -1113,6 +1116,24 @@ impl StudyView {
                                 .into_any_element(),
                             None => icon_el.into_any_element(),
                         };
+                        let item_bg = super::super::motion::color(
+                            format!("{id}-rail-bg"),
+                            if active {
+                                accent
+                            } else {
+                                cx.theme().transparent
+                            },
+                            super::super::motion::COLOR,
+                            window,
+                            cx,
+                        );
+                        let item_fg = super::super::motion::color(
+                            format!("{id}-rail-fg"),
+                            if active { primary } else { muted_fg },
+                            super::super::motion::COLOR,
+                            window,
+                            cx,
+                        );
                         Toggle::new(id)
                             .pressed(active)
                             .accessibility_id(id)
@@ -1122,11 +1143,9 @@ impl StudyView {
                             .h(px(54.))
                             .rounded(px(8.))
                             .cursor_pointer()
-                            .text_color(if active { primary } else { muted_fg })
+                            .bg(item_bg)
+                            .text_color(item_fg)
                             .hover(move |style| style.bg(secondary).text_color(fg))
-                            .styles(move |styles| {
-                                styles.pressed(move |style| style.bg(accent).text_color(primary))
-                            })
                             .focus_visible(move |style| style.border_1().border_color(ring))
                             .tooltip(move |window, cx| Tooltip::new(label).build(window, cx))
                             .child(column().gap_1().items_center().child(glyph).child(
@@ -1156,6 +1175,7 @@ impl StudyView {
 
     pub(super) fn transcription_panel(
         &self,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> gpui_kit::Stateful<gpui_kit::Div> {
         let ja = self.session.read(cx).text("ja", "en") == "ja";
@@ -1237,6 +1257,12 @@ impl StudyView {
                     _ => t("確認が必要", "Needs review"),
                 };
                 let pct = (job.progress * 100.).clamp(0., 100.) as f32;
+                let shown_pct = super::super::motion_controls::progress(
+                    format!("transcript-job-progress-{id}"),
+                    pct / 100.,
+                    window,
+                    cx,
+                ) * 100.;
                 column()
                     .gap_2()
                     .pb_4()
@@ -1261,7 +1287,7 @@ impl StudyView {
                         |slot| {
                             slot.child(
                                 Progress::new(format!("transcript-job-meter-{id}"))
-                                    .value(pct)
+                                    .value(shown_pct)
                                     .xsmall()
                                     .accessibility_label(state),
                             )

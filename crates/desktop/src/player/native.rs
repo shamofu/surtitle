@@ -218,6 +218,7 @@ impl Mpv {
                 ("gpu-api", "d3d11".into()),
                 ("hwdec", "auto-safe".into()),
                 ("force-window", "yes".into()),
+                ("pause", "yes".into()),
                 ("keep-open", "yes".into()),
                 ("idle", "yes".into()),
             ];

@@ -271,7 +271,17 @@ fn library_navigation_persists_the_latest_player_clock_before_refresh_and_resume
     .unwrap();
     harness.drain_callbacks(cx);
     let resumed = harness.state.player_state().unwrap();
-    assert!(resumed.position_ms >= 5000 && !resumed.paused);
+    assert!(resumed.position_ms == 5000 && resumed.paused);
+    cx.update_window(harness.window, |_, window, app| {
+        window.click("play-toggle", app)
+    })
+    .unwrap();
+    harness.wait(cx, "explicit play after resume starts playback", |_, _| {
+        harness
+            .state
+            .player_state()
+            .is_ok_and(|player| !player.paused)
+    });
     harness.close(cx);
 }
 
@@ -539,5 +549,169 @@ fn media_dialog_exposes_active_audio_track_to_accessibility(cx: &mut TestAppCont
     })
     .unwrap();
     harness.wait(cx, "media dialog closed", |_, app| app.windows().len() == 1);
+    harness.close(cx);
+}
+
+#[gpui_kit::test]
+fn opening_media_from_library_resume_and_import_does_not_autoplay(cx: &mut TestAppContext) {
+    let harness = Harness::open(cx);
+    let store = Store::open(harness.root.path().join("data-v1/learning.sqlite")).unwrap();
+    let mut media = store.media("ui-media").unwrap();
+    media.duration_ms = 12_000;
+    media.last_position_ms = 4_000;
+    store.put_media(&media).unwrap();
+    harness.update(cx, |root, _, cx| {
+        root.session.update(cx, |session, cx| session.refresh(cx));
+    });
+    wait_for_library_playback(&harness, cx, 12_000, 4_000);
+
+    for trigger in [
+        gpui_kit::ElementId::from(("study", 0usize)),
+        gpui_kit::ElementId::from("resume-ui-media"),
+    ] {
+        harness.route(cx, "library");
+        harness.wait_window(cx, harness.window, "library ready", |window| {
+            window
+                .try_find(trigger.clone())
+                .is_some_and(|node| node.visible())
+        });
+        cx.update_window(harness.window, |_, window, app| {
+            window.click(trigger.clone(), app);
+        })
+        .unwrap();
+        harness.wait(cx, "study opened from library", |root, _| {
+            root.route == Route::Study("ui-media".into()) && root.study.is_some()
+        });
+        harness.drain_callbacks(cx);
+        harness.update(cx, |root, _, cx| {
+            let study = root.study.as_ref().unwrap().clone();
+            study.update(cx, |study, cx| {
+                study.error = None;
+                study.mark_load_succeeded_for_test(cx);
+            });
+        });
+        let revision = cx.read(|app| harness.view.read(app).session.read(app).player.revision) + 1;
+        harness
+            .host
+            .emit(DesktopEvent::PlayerState(crate::player::PlayerState {
+                revision,
+                media_id: Some("ui-media".into()),
+                ready: true,
+                paused: true,
+                position_ms: 4_000,
+                duration_ms: 12_000,
+                volume: 80.,
+                rate: 1.,
+                ..Default::default()
+            }));
+        harness.wait(cx, "ready paused player state delivered", |root, app| {
+            root.session.read(app).player.revision == revision
+        });
+        harness.drain_callbacks(cx);
+        cx.update_window(harness.window, |_, window, app| {
+            window.render_frame(app);
+            assert_eq!(
+                window.find("play-toggle").label(),
+                Some("Play"),
+                "opening via {trigger:?} must remain paused"
+            );
+        })
+        .unwrap();
+        let play_error = cx.read(|app| {
+            harness
+                .view
+                .read(app)
+                .study
+                .as_ref()
+                .and_then(|study| study.read(app).error.clone())
+        });
+        assert!(
+            play_error.is_none(),
+            "opening via {trigger:?} must not dispatch an automatic play control: {play_error:?}"
+        );
+    }
+
+    harness.route(cx, "library");
+    let file = harness.root.path().join("import-paused.mp4");
+    std::fs::write(&file, b"import fixture; never decoded").unwrap();
+    let (dialog, workspace) = harness.update(cx, |root, _, cx| {
+        let backend = root.session.read(cx).backend.clone();
+        let workspace = cx.new(|cx| import::ImportWorkspace::new(backend, cx));
+        let dialog = import::open(root.session.clone(), workspace.clone(), cx).unwrap();
+        (dialog, workspace)
+    });
+    harness.wait(cx, "import workspace ready", |_, app| {
+        workspace.read(app).view().ready
+    });
+    cx.update(|app| {
+        workspace.update(app, |workspace, cx| {
+            workspace.add(vec![file.to_string_lossy().into_owned()], true, cx);
+        });
+    });
+    harness.wait(cx, "import row imported", |_, app| {
+        workspace
+            .read(app)
+            .view()
+            .rows
+            .first()
+            .is_some_and(|row| row.media_id.is_some())
+    });
+    let imported_id = cx.read(|app| workspace.read(app).view().rows[0].id as usize);
+    let media_id = cx.read(|app| workspace.read(app).view().rows[0].media_id.clone().unwrap());
+    cx.update_window(dialog, |_, window, app| {
+        window.render_frame(app);
+        assert_eq!(
+            window.find(("open-import", imported_id)).label(),
+            Some("Open")
+        );
+        window.click(("open-import", imported_id), app);
+    })
+    .unwrap();
+    harness.wait(cx, "import open navigated to Study", |root, _| {
+        root.route == Route::Study(media_id.clone()) && root.study.is_some()
+    });
+    harness.drain_callbacks(cx);
+    harness.update(cx, |root, _, cx| {
+        let study = root.study.as_ref().unwrap().clone();
+        study.update(cx, |study, cx| {
+            study.error = None;
+            study.mark_load_succeeded_for_test(cx);
+        });
+    });
+    let revision = cx.read(|app| harness.view.read(app).session.read(app).player.revision) + 1;
+    harness
+        .host
+        .emit(DesktopEvent::PlayerState(crate::player::PlayerState {
+            revision,
+            media_id: Some(media_id),
+            ready: true,
+            paused: true,
+            position_ms: 0,
+            duration_ms: 8_000,
+            volume: 80.,
+            rate: 1.,
+            ..Default::default()
+        }));
+    harness.wait(cx, "imported player state delivered", |root, app| {
+        root.session.read(app).player.revision == revision
+    });
+    harness.drain_callbacks(cx);
+    cx.update_window(harness.window, |_, window, app| {
+        window.render_frame(app);
+        assert_eq!(window.find("play-toggle").label(), Some("Play"));
+    })
+    .unwrap();
+    let import_play_error = cx.read(|app| {
+        harness
+            .view
+            .read(app)
+            .study
+            .as_ref()
+            .and_then(|study| study.read(app).error.clone())
+    });
+    assert!(
+        import_play_error.is_none(),
+        "opening from import dialog must not dispatch automatic play: {import_play_error:?}"
+    );
     harness.close(cx);
 }

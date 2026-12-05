@@ -629,7 +629,9 @@ impl StudyView {
                 let _ = opening_view.update(cx, |this, cx| {
                     if this.rate_open != *open {
                         this.rate_open = *open;
-                        if !open {
+                        if *open {
+                            this.rate_open_generation = this.rate_open_generation.wrapping_add(1);
+                        } else {
                             *this.rate_footprint.lock().unwrap() = None;
                         }
                         cx.notify();
@@ -651,144 +653,161 @@ impl StudyView {
                     .w(px(86.))
                     .disabled(disabled)
             })
-            .content(move |_, _, cx| {
-                let value = rate.read(cx).value().end();
-                let measured = footprint.clone();
-                let measurement_view = view.clone();
-                column()
-                    .relative()
-                    .w(px(298.))
-                    .gap_2()
-                    .child(
-                        row()
-                            .justify_between()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .text_size(px(13.))
-                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                    .child(t("再生速度", "Playback speed")),
-                            )
-                            .child(
-                                icon_button(
-                                    "close-playback-rate",
-                                    IconName::X,
-                                    t("閉じる", "Close"),
+            .content({
+                let generation = self.rate_open_generation;
+                move |_, window, cx| {
+                    let value = rate.read(cx).value().end();
+                    let measured = footprint.clone();
+                    let measurement_view = view.clone();
+                    let enter = super::super::motion::enter_once(
+                        ("rate-popover-enter", generation as usize),
+                        super::super::motion::ENTRANCE,
+                        super::super::motion::entering_easing(),
+                        window,
+                        cx,
+                    );
+                    let body = column()
+                        .w_full()
+                        .gap_2()
+                        .child(
+                            row()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_size(px(13.))
+                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                        .child(t("再生速度", "Playback speed")),
                                 )
-                                .w(px(30.))
-                                .h(px(30.))
-                                .on_click(
-                                    cx.listener(|state, _, window, cx| state.dismiss(window, cx)),
+                                .child(
+                                    icon_button(
+                                        "close-playback-rate",
+                                        IconName::X,
+                                        t("閉じる", "Close"),
+                                    )
+                                    .w(px(30.))
+                                    .h(px(30.))
+                                    .on_click(
+                                        cx.listener(|state, _, window, cx| {
+                                            state.dismiss(window, cx)
+                                        }),
+                                    ),
                                 ),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .text_center()
-                            .text_size(px(TEXT_HEADING))
-                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                            .font_features(tabular_numbers())
-                            .child(format!("{value:.2}×")),
-                    )
-                    .child(
-                        row()
-                            .gap_3()
-                            .child(
-                                rate_step(
-                                    "rate-decrease",
-                                    IconName::Minus,
-                                    t("再生速度を下げる", "Decrease playback speed"),
-                                    -0.05,
-                                    view.clone(),
-                                )
-                                .disabled(disabled),
-                            )
-                            .child(
-                                Slider::new(&rate)
-                                    .disabled(disabled)
-                                    .accessibility_label(t("再生速度", "Playback rate"))
-                                    .accessibility_value(format!("{value:.2}×"))
-                                    .flex_1(),
-                            )
-                            .child(
-                                rate_step(
-                                    "rate-increase",
-                                    IconName::Plus,
-                                    t("再生速度を上げる", "Increase playback speed"),
-                                    0.05,
-                                    view.clone(),
-                                )
-                                .disabled(disabled),
-                            ),
-                    )
-                    .children(
-                        [vec![0.5, 0.75, 1.], vec![1.25, 1.5, 2., 3.]]
-                            .into_iter()
-                            .enumerate()
-                            .map(|(row_index, rates)| {
-                                row().gap_1().children(rates.into_iter().enumerate().map(
-                                    |(index, preset)| {
-                                        let view = view.clone();
-                                        compact_button(("rate", row_index * 4 + index))
-                                            .label(format!("{preset}×"))
-                                            .toggled((value - preset).abs() < 0.001)
-                                            .flex_1()
-                                            .rounded_full()
-                                            .h(px(34.))
-                                            .disabled(disabled)
-                                            .bg(if (value - preset).abs() < 0.001 {
-                                                cx.theme().accent
-                                            } else {
-                                                cx.theme().secondary
-                                            })
-                                            .on_click(move |_, window, cx| {
-                                                let _ = view.update(cx, |this, cx| {
-                                                    this.rate.update(cx, |rate, cx| {
-                                                        rate.set_value(preset, window, cx)
-                                                    });
-                                                    this.control(
-                                                        "rate",
-                                                        Some(f64::from(preset)),
-                                                        cx,
-                                                    );
-                                                    cx.notify();
-                                                });
-                                            })
-                                    },
-                                ))
-                            }),
-                    )
-                    .child(
-                        canvas(
-                            move |bounds, _, cx| {
-                                let rect = crate::player::SurfaceRect {
-                                    x: f32::from(bounds.origin.x) as f64 - 12.,
-                                    y: f32::from(bounds.origin.y) as f64 - 12.,
-                                    width: f32::from(bounds.size.width) as f64 + 24.,
-                                    height: f32::from(bounds.size.height) as f64 + 24.,
-                                };
-                                let changed = {
-                                    let mut stored = measured.lock().unwrap();
-                                    let changed = stored.as_ref().is_none_or(|old| {
-                                        old.x != rect.x
-                                            || old.y != rect.y
-                                            || old.width != rect.width
-                                            || old.height != rect.height
-                                    });
-                                    if changed {
-                                        *stored = Some(rect);
-                                    }
-                                    changed
-                                };
-                                if changed {
-                                    let _ = measurement_view.update(cx, |_, cx| cx.notify());
-                                }
-                            },
-                            |_, _, _, _| {},
                         )
-                        .absolute()
-                        .size_full(),
-                    )
+                        .child(
+                            div()
+                                .text_center()
+                                .text_size(px(TEXT_HEADING))
+                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                .font_features(tabular_numbers())
+                                .child(format!("{value:.2}×")),
+                        )
+                        .child(
+                            row()
+                                .gap_3()
+                                .child(
+                                    rate_step(
+                                        "rate-decrease",
+                                        IconName::Minus,
+                                        t("再生速度を下げる", "Decrease playback speed"),
+                                        -0.05,
+                                        view.clone(),
+                                    )
+                                    .disabled(disabled),
+                                )
+                                .child(
+                                    Slider::new(&rate)
+                                        .disabled(disabled)
+                                        .accessibility_label(t("再生速度", "Playback rate"))
+                                        .accessibility_value(format!("{value:.2}×"))
+                                        .flex_1(),
+                                )
+                                .child(
+                                    rate_step(
+                                        "rate-increase",
+                                        IconName::Plus,
+                                        t("再生速度を上げる", "Increase playback speed"),
+                                        0.05,
+                                        view.clone(),
+                                    )
+                                    .disabled(disabled),
+                                ),
+                        )
+                        .children(
+                            [vec![0.5, 0.75, 1.], vec![1.25, 1.5, 2., 3.]]
+                                .into_iter()
+                                .enumerate()
+                                .map(|(row_index, rates)| {
+                                    row().gap_1().children(rates.into_iter().enumerate().map(
+                                        |(index, preset)| {
+                                            let view = view.clone();
+                                            compact_button(("rate", row_index * 4 + index))
+                                                .label(format!("{preset}×"))
+                                                .toggled((value - preset).abs() < 0.001)
+                                                .flex_1()
+                                                .rounded_full()
+                                                .h(px(34.))
+                                                .disabled(disabled)
+                                                .bg(if (value - preset).abs() < 0.001 {
+                                                    cx.theme().accent
+                                                } else {
+                                                    cx.theme().secondary
+                                                })
+                                                .on_click(move |_, window, cx| {
+                                                    let _ = view.update(cx, |this, cx| {
+                                                        this.rate.update(cx, |rate, cx| {
+                                                            rate.set_value(preset, window, cx)
+                                                        });
+                                                        this.control(
+                                                            "rate",
+                                                            Some(f64::from(preset)),
+                                                            cx,
+                                                        );
+                                                        cx.notify();
+                                                    });
+                                                })
+                                        },
+                                    ))
+                                }),
+                        );
+                    div()
+                        .relative()
+                        .w(px(298.))
+                        .child(super::super::motion_controls::entrance_lift(
+                            body, enter, 5.,
+                        ))
+                        .child(
+                            canvas(
+                                move |bounds, _, cx| {
+                                    let rect = crate::player::SurfaceRect {
+                                        x: f32::from(bounds.origin.x) as f64 - 12.,
+                                        y: f32::from(bounds.origin.y) as f64 - 12.,
+                                        width: f32::from(bounds.size.width) as f64 + 24.,
+                                        height: f32::from(bounds.size.height) as f64 + 24.,
+                                    };
+                                    let changed = {
+                                        let mut stored = measured.lock().unwrap();
+                                        let changed = stored.as_ref().is_none_or(|old| {
+                                            old.x != rect.x
+                                                || old.y != rect.y
+                                                || old.width != rect.width
+                                                || old.height != rect.height
+                                        });
+                                        if changed {
+                                            *stored = Some(rect);
+                                        }
+                                        changed
+                                    };
+                                    if changed {
+                                        let _ = measurement_view.update(cx, |_, cx| cx.notify());
+                                    }
+                                },
+                                |_, _, _, _| {},
+                            )
+                            .absolute()
+                            .size_full(),
+                        )
+                }
             })
     }
 
@@ -808,7 +827,10 @@ impl StudyView {
                 let _ = opening_view.update(cx, |this, cx| {
                     if this.settings_open != *open {
                         this.settings_open = *open;
-                        if !open {
+                        if *open {
+                            this.settings_open_generation =
+                                this.settings_open_generation.wrapping_add(1);
+                        } else {
                             *this.settings_footprint.lock().unwrap() = None;
                         }
                         cx.notify();
@@ -823,8 +845,13 @@ impl StudyView {
                     .toggled(self.settings_open)
                     .disabled(frozen),
             )
-            .content(move |_, _, cx| {
-                render_playback_settings_popover(&session, &editors, &view, &footprint, cx)
+            .content({
+                let generation = self.settings_open_generation;
+                move |_, window, cx| {
+                    render_playback_settings_popover(
+                        &session, &editors, &view, &footprint, generation, window, cx,
+                    )
+                }
             })
     }
 
@@ -873,6 +900,8 @@ fn render_playback_settings_popover(
     editors: &Entity<super::super::editors::EditorRegistry>,
     owner: &WeakEntity<StudyView>,
     footprint: &Arc<std::sync::Mutex<Option<crate::player::SurfaceRect>>>,
+    generation: u64,
+    window: &mut Window,
     cx: &mut Context<gpui_kit::component::popover::PopoverState>,
 ) -> gpui_kit::Div {
     let ja = session.read(cx).text("ja", "en") == "ja";
@@ -940,10 +969,17 @@ fn render_playback_settings_popover(
     let embedded_session = session.clone();
     let measured = footprint.clone();
     let measurement_view = owner.clone();
+    let enter = super::super::motion::enter_once(
+        ("playback-settings-popover-enter", generation as usize),
+        super::super::motion::ENTRANCE,
+        super::super::motion::entering_easing(),
+        window,
+        cx,
+    );
     div()
         .relative()
         .w(px(380.))
-        .child(
+        .child(super::super::motion_controls::entrance_lift(
             column()
                 .id("playback-settings-body")
                 .max_h(px(480.))
@@ -1143,7 +1179,9 @@ fn render_playback_settings_popover(
             .when_some(native_error, |body, error| {
                 body.child(Alert::error("playback-native-error", error).small())
             }),
-        )
+            enter,
+            5.,
+        ))
         .child(
             canvas(
                 move |bounds, _, cx| {

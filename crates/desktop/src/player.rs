@@ -311,6 +311,7 @@ impl Player {
             self.loading_seek = None;
             self.pending_subtitle = None;
             self.native.drain_events();
+            self.native.set("pause", "yes")?;
             self.native.command(&[
                 "loadfile",
                 path.to_str().context("invalid Unicode path")?,

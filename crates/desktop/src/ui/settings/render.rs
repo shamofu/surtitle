@@ -5,7 +5,12 @@ use gpui_kit::component::{
 };
 
 impl SettingsView {
-    fn learning_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    fn learning_panel(
+        &mut self,
+        resized: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let fields = self.fields(cx);
         let frozen = self.frozen(cx);
         let learning = self.raw_input(
@@ -97,11 +102,68 @@ impl SettingsView {
             ],
             cx,
         );
-        let custom = self.retention_details
-            || fields
-                .get("retentionInput")
-                .is_none_or(|value| !["85", "90", "95"].contains(&value.as_str()));
-        let mut review = column()
+        let retention_raw = fields.get("retentionInput").map(String::as_str);
+        let retention_has_error = self.editing(cx).ready
+            && retention_raw.is_some_and(|raw| forms::field_error("retentionInput", raw).is_some());
+        let retention_is_custom =
+            retention_raw.is_none_or(|value| !["85", "90", "95"].contains(&value));
+        let custom = retention_has_error || self.retention_details.unwrap_or(retention_is_custom);
+        let details_content = custom.then(|| {
+            let details = self.raw_input(
+                "retentionInput",
+                self.t("目標の記憶保持率（%）", "Target retention (%)", cx),
+                Some(self.t(
+                    "高い値ほど復習が増えます。70〜97%、標準は90%です。",
+                    "Higher values mean more reviews. Range: 70–97%; standard: 90%.",
+                    cx,
+                )),
+                window,
+                cx,
+            );
+            div()
+                .pt_2()
+                .child(
+                    column()
+                        .pl_3()
+                        .pr_3()
+                        .py_2()
+                        .rounded(px(RADIUS_SM))
+                        .border_l_2()
+                        .border_color(cx.theme().primary)
+                        .bg(cx.theme().background)
+                        .child(details),
+                )
+                .into_any_element()
+        });
+        let retention_details_panel = super::super::motion_controls::collapsible_reveal(
+            "settings-retention-details-reveal",
+            details_content,
+            resized,
+            window,
+            cx,
+        );
+        let retention_disclosure = column()
+            .gap_0()
+            .child(
+                div().child(
+                    compact_button("settings-retention-details")
+                        .accessibility_id("settings-retention-details")
+                        .ghost()
+                        .toggled(custom)
+                        .icon(if custom {
+                            IconName::ChevronDown
+                        } else {
+                            IconName::ChevronRight
+                        })
+                        .label(self.t("復習の詳細設定", "Advanced review settings", cx))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.retention_details = Some(!custom);
+                            cx.notify();
+                        })),
+                ),
+            )
+            .when_some(retention_details_panel, |group, panel| group.child(panel));
+        let review = column()
             .flex_1()
             .min_w(px(260.))
             .gap_2()
@@ -111,22 +173,7 @@ impl SettingsView {
                 "No need to judge your memory. Choose the review workload that suits you.",
                 cx,
             )))
-            .child(
-                div().child(
-                    compact_button("settings-retention-details")
-                        .ghost()
-                        .icon(if custom {
-                            IconName::ChevronDown
-                        } else {
-                            IconName::ChevronRight
-                        })
-                        .label(self.t("復習の詳細設定", "Advanced review settings", cx))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.retention_details = !this.retention_details;
-                            cx.notify();
-                        })),
-                ),
-            )
+            .child(retention_disclosure)
             .child(
                 Switch::new("settings-review-autoplay-audio")
                     .self_start()
@@ -150,35 +197,6 @@ impl SettingsView {
                         this.blur(cx);
                     })),
             );
-        let retention_progress = super::super::motion::reveal(
-            "settings-retention-details-reveal",
-            custom,
-            if custom {
-                super::super::motion::DISCLOSE_ENTER
-            } else {
-                std::time::Duration::ZERO
-            },
-            super::super::motion::entering_easing(),
-            window,
-            cx,
-        );
-        if custom {
-            let details = self.raw_input(
-                "retentionInput",
-                self.t("目標の記憶保持率（%）", "Target retention (%)", cx),
-                Some(self.t(
-                    "高い値ほど復習が増えます。70〜97%、標準は90%です。",
-                    "Higher values mean more reviews. Range: 70–97%; standard: 90%.",
-                    cx,
-                )),
-                window,
-                cx,
-            );
-            review = review.child(super::super::motion_controls::reveal_vertical(
-                details,
-                retention_progress,
-            ));
-        }
         let playback=self.raw_input("replayContextMs",self.t("区間再生の前後の余白（ms）","Playback context on each side (ms)",cx),Some(self.t("出典の再生・リピートと新しく保存する音声に適用します。字幕の時刻や既存のカード音声は変わりません。","Applies to source playback, repeat and newly saved audio. Subtitle times and existing card audio stay unchanged.",cx)),window,cx);
         settings_card(cx).child(section_heading(IconName::Globe,self.t("学習","Learning",cx),Some(self.t("新しい教材に使う初期設定です。教材ごとに言語を選べます。","Defaults for new content. Choose languages for each import.",cx)),cx))
             .child(row().items_start().gap_4().flex_wrap().child(div().flex_1().min_w(px(260.)).child(learning)).child(div().flex_1().min_w(px(260.)).child(explanation)))
@@ -361,11 +379,16 @@ impl SettingsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let viewport = window.viewport_size();
+        let resized = self
+            .viewport_size
+            .is_some_and(|previous| previous != viewport);
+        self.viewport_size = Some(viewport);
         let editing = self.editing(cx);
         let frozen = self.editors.read(cx).frozen();
         let content = match self.category {
             "appearance" => self.appearance_panel(cx),
-            "ai" => self.ai_panel(window, cx),
+            "ai" => self.ai_panel(resized, window, cx),
             "tools" => settings_card(cx)
                 .child(section_heading(
                     IconName::Wrench,
@@ -373,7 +396,7 @@ impl SettingsView {
                     None,
                     cx,
                 ))
-                .child(self.tools_panel(window, cx))
+                .child(self.tools_panel(resized, window, cx))
                 .into_any_element(),
             "data" => settings_card(cx)
                 .child(section_heading(
@@ -384,8 +407,25 @@ impl SettingsView {
                 ))
                 .child(self.data_panel(cx))
                 .into_any_element(),
-            _ => self.learning_panel(window, cx),
+            _ => self.learning_panel(resized, window, cx),
         };
+        let category_enter = if self.category_generation > 0 {
+            super::super::motion::enter_once(
+                ("settings-category-enter", self.category_generation as usize),
+                if resized {
+                    std::time::Duration::ZERO
+                } else {
+                    super::super::motion::ENTRANCE
+                },
+                super::super::motion::entering_easing(),
+                window,
+                cx,
+            )
+        } else {
+            1.
+        };
+        let content = super::super::motion_controls::entrance_lift(content, category_enter, 6.)
+            .into_any_element();
         let statuses = [
             self.t(
                 "処理中は編集を一時停止します",
@@ -430,13 +470,36 @@ impl SettingsView {
             .iter()
             .position(|(id, _, _, _)| *id == self.category)
             .unwrap_or(0);
-        let nav_indicator_top = gpui_kit::base::motion::spring(
+        let nav_indicator_top = super::super::motion::spring_value(
             "settings-nav-indicator-top",
             11. + selected_category_ix as f32 * 50.,
             cx.theme().motion.spring_move,
+            resized,
             window,
             cx,
         );
+        let tab_text_colors = {
+            let primary = cx.theme().primary;
+            let foreground = cx.theme().foreground;
+            let duration = if resized {
+                std::time::Duration::ZERO
+            } else {
+                super::super::motion::COLOR
+            };
+            std::array::from_fn::<_, 5, _>(|ix| {
+                super::super::motion::color(
+                    ("settings-tab-text", ix),
+                    if ix == selected_category_ix {
+                        primary
+                    } else {
+                        foreground
+                    },
+                    duration,
+                    window,
+                    cx,
+                )
+            })
+        };
         let nav = column()
             .relative()
             .gap_1()
@@ -457,29 +520,113 @@ impl SettingsView {
                         .bg(cx.theme().primary),
                 )
             })
-            .children(categories.into_iter().map(|(id, ja, en, icon)| {
-                let selected = self.category == id;
-                button(gpui_kit::SharedString::from(format!("settings-tab-{id}")))
-                    .accessibility_id(format!("settings-tab-{id}"))
-                    .ghost()
-                    .icon(icon)
-                    .label(self.t(ja, en, cx))
-                    .selected(selected)
-                    .justify_start()
-                    .h(px(46.))
-                    .px_3()
-                    .when(!compact, |button| button.w_full())
-                    .when(selected, |button| {
-                        button.bg(cx.theme().accent).text_color(cx.theme().primary)
-                    })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.blur(cx);
-                        this.category = id;
-                        this.scroll.set_offset(gpui_kit::point(px(0.), px(0.)));
-                        cx.notify();
-                    }))
-            }));
+            .children(
+                categories
+                    .into_iter()
+                    .enumerate()
+                    .map(|(ix, (id, ja, en, icon))| {
+                        let selected = self.category == id;
+                        button(gpui_kit::SharedString::from(format!("settings-tab-{id}")))
+                            .accessibility_id(format!("settings-tab-{id}"))
+                            .ghost()
+                            .icon(icon)
+                            .label(self.t(ja, en, cx))
+                            .selected(selected)
+                            .text_color(tab_text_colors[ix])
+                            .justify_start()
+                            .h(px(46.))
+                            .px_3()
+                            .when(!compact, |button| button.w_full())
+                            .when(selected, |button| button.bg(cx.theme().accent))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.blur(cx);
+                                if this.category != id {
+                                    this.category = id;
+                                    this.category_generation =
+                                        this.category_generation.wrapping_add(1);
+                                }
+                                this.scroll.set_offset(gpui_kit::point(px(0.), px(0.)));
+                                cx.notify();
+                            }))
+                    }),
+            );
         let has_banner = error.is_some() || self.notice.is_some() || !editing.ready;
+        let status_banner = super::super::motion_controls::collapsible_reveal(
+            "settings-status-banner",
+            has_banner.then(|| {
+                row()
+                    .flex_shrink_0()
+                    .items_center()
+                    .justify_between()
+                    .px_6()
+                    .py_2p5()
+                    .border_t_1()
+                    .border_color(cx.theme().border)
+                    .bg(cx.theme().popover)
+                    .gap_3()
+                    .child(
+                        column()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_1()
+                            .when_some(self.notice.clone(), |body, notice| {
+                                body.child(
+                                    div()
+                                        .text_size(px(TEXT_CAPTION))
+                                        .text_color(cx.theme().primary)
+                                        .child(notice),
+                                )
+                            })
+                            .when_some(error.clone(), |body, error| {
+                                body.child(
+                                    div()
+                                        .text_size(px(TEXT_CAPTION))
+                                        .text_color(cx.theme().danger)
+                                        .child(error),
+                                )
+                            }),
+                    )
+                    .child(
+                        row()
+                            .id("settings-status-actions")
+                            .flex_shrink_0()
+                            .gap_2()
+                            .when(error.is_some(), |view| {
+                                view.child(
+                                    compact_button("settings-retry")
+                                        .label(self.t("再試行", "Retry", cx))
+                                        .disabled(frozen)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.error = None;
+                                            this.blur(cx);
+                                            this.session
+                                                .update(cx, |session, cx| session.refresh(cx));
+                                        })),
+                                )
+                            })
+                            .when(!editing.ready, |view| {
+                                view.child(
+                                    compact_button("settings-reload")
+                                        .label(self.t("設定を再読み込み", "Reload settings", cx))
+                                        .disabled(frozen)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            if let Some(key) = &this.key {
+                                                this.editors.update(cx, |registry, cx| {
+                                                    registry.refresh(key, cx);
+                                                });
+                                            }
+                                            this.session
+                                                .update(cx, |session, cx| session.refresh(cx));
+                                        })),
+                                )
+                            }),
+                    )
+                    .into_any_element()
+            }),
+            resized,
+            window,
+            cx,
+        );
         column().size_full().gap_0().text_color(cx.theme().foreground).bg(cx.theme().background)
             .child(
                 column().flex_shrink_0().px_6().pt_5().pb_4().gap_1()
@@ -509,78 +656,8 @@ impl SettingsView {
                             .child(button("settings-recover-input").self_start().label(self.t("この入力から編集を続ける","Continue editing this input",cx)).disabled(frozen).on_click(cx.listener(|this,_,_,cx|{
                                 if let Some(key)=&this.key {this.editors.update(cx,|registry,cx|registry.recover(key,cx));}
                             }))))))))
-            .when(has_banner, |page| {
-                page.child(
-                    row()
-                        .flex_shrink_0()
-                        .items_center()
-                        .justify_between()
-                        .px_6()
-                        .py_2p5()
-                        .border_t_1()
-                        .border_color(cx.theme().border)
-                        .bg(cx.theme().popover)
-                        .gap_3()
-                        .child(
-                            column()
-                                .flex_1()
-                                .min_w_0()
-                                .gap_1()
-                                .when_some(self.notice.clone(), |body, notice| {
-                                    body.child(
-                                        div()
-                                            .text_size(px(TEXT_CAPTION))
-                                            .text_color(cx.theme().primary)
-                                            .child(notice),
-                                    )
-                                })
-                                .when_some(error.clone(), |body, error| {
-                                    body.child(
-                                        div()
-                                            .text_size(px(TEXT_CAPTION))
-                                            .text_color(cx.theme().danger)
-                                            .child(error),
-                                    )
-                                }),
-                        )
-                        .child(
-                            row()
-                                .id("settings-status-actions")
-                                .flex_shrink_0()
-                                .gap_2()
-                                .when(error.is_some(), |view| {
-                                    view.child(
-                                        compact_button("settings-retry")
-                                            .label(self.t("再試行", "Retry", cx))
-                                            .disabled(frozen)
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.error = None;
-                                                this.blur(cx);
-                                                this.session.update(cx, |session, cx| {
-                                                    session.refresh(cx)
-                                                });
-                                            })),
-                                    )
-                                })
-                                .when(!editing.ready, |view| {
-                                    view.child(
-                                        compact_button("settings-reload")
-                                            .label(self.t("設定を再読み込み", "Reload settings", cx))
-                                            .disabled(frozen)
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                if let Some(key) = &this.key {
-                                                    this.editors.update(cx, |registry, cx| {
-                                                        registry.refresh(key, cx);
-                                                    });
-                                                }
-                                                this.session
-                                                    .update(cx, |session, cx| session.refresh(cx));
-                                            })),
-                                    )
-                                }),
-                        ),
-                )
-            }).into_any_element()
+            .when_some(status_banner, |page, banner| page.child(banner))
+            .into_any_element()
     }
 }
 

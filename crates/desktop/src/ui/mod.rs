@@ -124,14 +124,6 @@ impl DesktopView {
         let ai = cx.new(|cx| ai::AiView::new(session.clone(), editors.clone(), window, cx));
         let subscription =
             cx.subscribe_in(&session, window, |this, _, event: &UiEvent, window, cx| {
-                if let UiEvent::PlayMedia(id) = event {
-                    this.navigate(Route::Study(id.clone()), window, cx);
-                    if let Some(study) = &this.study
-                        && study.read(cx).media_id == *id
-                    {
-                        study.update(cx, |study, cx| study.request_play(cx));
-                    }
-                }
                 if let UiEvent::Navigate(route) = event {
                     this.navigate(route.clone(), window, cx);
                 }
@@ -1111,14 +1103,11 @@ impl Render for DesktopView {
         if let Some(index) = route_index {
             self.last_nav_index = index;
         }
-        let selection = gpui_kit::base::motion::transition(
+        let selection = motion::spring_value(
             "main-selection",
             self.last_nav_index as f32,
-            motion::enter(if resized {
-                Duration::ZERO
-            } else {
-                motion::SELECTION
-            }),
+            cx.theme().motion.spring_move,
+            resized,
             window,
             cx,
         );
@@ -1136,6 +1125,28 @@ impl Render for DesktopView {
             window,
             cx,
         );
+        let nav_text_colors = {
+            let primary = cx.theme().primary;
+            let muted = cx.theme().muted_foreground;
+            let color_duration = if resized {
+                Duration::ZERO
+            } else {
+                motion::COLOR
+            };
+            std::array::from_fn::<_, 4, _>(|index| {
+                motion::color(
+                    ("main-nav-text", index),
+                    if route_index == Some(index) {
+                        primary
+                    } else {
+                        muted
+                    },
+                    color_duration,
+                    window,
+                    cx,
+                )
+            })
+        };
         let session = self.session.read(cx);
         let now = session.utc_now();
         let due = session.snapshot.as_ref().map_or(0, |snapshot| {
@@ -1152,7 +1163,6 @@ impl Render for DesktopView {
         });
         let activity = activity_window::ActivityStatus::read(session);
         let activity_label = activity.label(session);
-        let theme = cx.theme();
         let compact = window.viewport_size().width < px(1100.);
         let icon_navigation = window.viewport_size().width < px(850.);
         let back_to_study = if !matches!(self.route, Route::Study(_)) && !icon_navigation {
@@ -1168,6 +1178,64 @@ impl Render for DesktopView {
         } else {
             None
         };
+        let shell_error = self.error.clone().or(session.error.clone());
+        let shell_error_dismiss = session.text("エラーを閉じる", "Dismiss error").to_owned();
+        let back_to_study_reveal = motion::reveal(
+            "back-to-study-reveal",
+            back_to_study.is_some(),
+            if resized {
+                Duration::ZERO
+            } else if back_to_study.is_some() {
+                motion::ENTER
+            } else {
+                motion::EXIT
+            },
+            motion::resizing_easing(),
+            window,
+            cx,
+        );
+        let shell_error_content = shell_error.map(|error| {
+            style::row()
+                .justify_between()
+                .items_center()
+                .px_3()
+                .py_2()
+                .gap_2()
+                .border_t_1()
+                .border_color(cx.theme().danger)
+                .bg(cx.theme().background)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .child(Alert::error("shell-error", error).banner().small()),
+                )
+                .child(
+                    style::icon_button("dismiss-error", IconName::X, shell_error_dismiss)
+                        .h(px(28.))
+                        .w(px(28.))
+                        .flex_shrink_0()
+                        .accessibility_id("dismiss-error")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.error = None;
+                            this.session.update(cx, |session, cx| {
+                                session.error = None;
+                                cx.notify();
+                            });
+                            cx.notify();
+                        })),
+                )
+                .into_any_element()
+        });
+        let shell_error_banner = motion_controls::collapsible_reveal(
+            "shell-error-banner",
+            shell_error_content,
+            resized,
+            window,
+            cx,
+        );
+        let session = self.session.read(cx);
+        let theme = cx.theme();
         div()
             .track_focus(&self.page_focus)
             .size_full()
@@ -1277,11 +1345,6 @@ impl Render for DesktopView {
                                     .map(
                                         |(id, label, route, icon)| {
                                             let selected = self.route == route;
-                                            let text = if selected {
-                                                theme.primary
-                                            } else {
-                                                theme.muted_foreground
-                                            };
                                             let focus_index = match route {
                                                 Route::Library => 0,
                                                 Route::Cards => 1,
@@ -1289,6 +1352,7 @@ impl Render for DesktopView {
                                                 Route::Settings => 3,
                                                 _ => unreachable!(),
                                             };
+                                            let text = nav_text_colors[focus_index];
                                             let nav_icon = if id == "review" && due > 0 {
                                                 Badge::new()
                                                     .count(due)
@@ -1385,7 +1449,7 @@ impl Render for DesktopView {
                                 .justify_end()
                                 .gap(px(8.))
                                 .when_some(back_to_study, |row, (media_id, media_title)| {
-                                    row.child(
+                                    row.child(motion_controls::entrance_lift(
                                         style::compact_button("back-to-study")
                                             .ghost()
                                             .px(px(8.))
@@ -1399,7 +1463,9 @@ impl Render for DesktopView {
                                                     cx,
                                                 )
                                             })),
-                                    )
+                                        back_to_study_reveal,
+                                        4.,
+                                    ))
                                 })
                                 .child(
                                     style::button("activity")
@@ -1546,48 +1612,7 @@ impl Render for DesktopView {
                                 },
                             ),
                     )
-                    .when_some(
-                        self.error.clone().or(session.error.clone()),
-                        |body, error| {
-                            body.child(
-                                style::row()
-                                    .justify_between()
-                                    .items_center()
-                                    .px_3()
-                                    .py_2()
-                                    .gap_2()
-                                    .border_t_1()
-                                    .border_color(cx.theme().danger)
-                                    .bg(cx.theme().background)
-                                    .child(
-                                        div().flex_1().min_w(px(0.)).child(
-                                            Alert::error("shell-error", error).banner().small(),
-                                        ),
-                                    )
-                                    .child(
-                                        style::icon_button(
-                                            "dismiss-error",
-                                            IconName::X,
-                                            session.text("エラーを閉じる", "Dismiss error"),
-                                        )
-                                        .h(px(28.))
-                                        .w(px(28.))
-                                        .flex_shrink_0()
-                                        .accessibility_id("dismiss-error")
-                                        .on_click(
-                                            cx.listener(|this, _, _, cx| {
-                                                this.error = None;
-                                                this.session.update(cx, |session, cx| {
-                                                    session.error = None;
-                                                    cx.notify();
-                                                });
-                                                cx.notify();
-                                            }),
-                                        ),
-                                    ),
-                            )
-                        },
-                    ),
+                    .when_some(shell_error_banner, |body, banner| body.child(banner)),
             )
     }
 }
