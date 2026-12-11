@@ -37,9 +37,21 @@ Click-Ui -Id restore-subtitles-0 -Enabled
 Click-Ui -Id confirm-media-change -Enabled
 $null = Wait-Ui -Id restore-subtitles-3 -Enabled
 Wait-UiGone -Id confirm-media-change
+# With four subtitle editions in a compact window, Remove is below the fixed footer.
+$mediaWindow = Get-AppWindow
+$previousBounds = $mediaWindow.Current.BoundingRectangle
+Set-CompactUiWindow $mediaWindow
+Show-UiTarget (Wait-Ui -Id media-relink)
+$null = Wait-UiState {
+    $viewport = (Find-Ui -Id media-scroll).Current.BoundingRectangle
+    $remove = (Find-Ui -Id remove-media).Current.BoundingRectangle
+    $viewport -and !$viewport.IsEmpty -and $remove -and !$remove.IsEmpty -and
+        $remove.Top + $remove.Height / 2 -gt $viewport.Bottom
+} 'the remove button below the visible media controls'
 Click-Ui -Id remove-media -Enabled
 Click-Ui -Id cancel-media-change
 Wait-UiGone -Id confirm-media-change
+$mediaWindow.GetCurrentPattern([Windows.Automation.TransformPattern]::Pattern).Resize($previousBounds.Width, $previousBounds.Height)
 Click-Ui -Id close-media -Enabled
 Wait-UiGone -Id close-media
 Click-Ui -Name $script:MainTitle -Type Button

@@ -1,38 +1,6 @@
-function Set-CompactStudyWindow {
-    if (!('SurtitleStudyWindowMetrics' -as [type])) {
-        Add-Type @'
-using System;
-using System.Runtime.InteropServices;
-public static class SurtitleStudyWindowMetrics {
-    [StructLayout(LayoutKind.Sequential)]
-    public struct Rect { public int Left, Top, Right, Bottom; }
-    [DllImport("user32.dll")] public static extern bool GetClientRect(IntPtr hwnd, out Rect rect);
-    [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr hwnd);
-}
-'@
-    }
-    $window = Wait-UiState { Get-AppWindow } 'the main window to resize'
-    $hwnd = [IntPtr]$window.Current.NativeWindowHandle
-    $scale = [SurtitleStudyWindowMetrics]::GetDpiForWindow($hwnd) / 96.0
-    $client = [SurtitleStudyWindowMetrics+Rect]::new()
-    if (!$scale -or ![SurtitleStudyWindowMetrics]::GetClientRect($hwnd, [ref]$client)) {
-        throw 'Could not measure the Surtitle client area.'
-    }
-    $outer = $window.Current.BoundingRectangle
-    $transform = $window.GetCurrentPattern([Windows.Automation.TransformPattern]::Pattern)
-    $width = [Math]::Round(840 * $scale)
-    $height = [Math]::Round(443 * $scale)
-    $transform.Resize($width + $outer.Width - $client.Right, $height + $outer.Height - $client.Bottom)
-    $null = Wait-UiState {
-        [SurtitleStudyWindowMetrics]::GetClientRect($hwnd, [ref]$client) -and
-            $client.Right -ge $width -and $client.Right -le $width + 2 -and
-            [Math]::Abs($client.Bottom - $height) -le 2
-    } 'an 840 by 443 logical pixel client area'
-}
-
 function Test-UiFaultRecovery {
     Start-UiApp -AiScenario 'hold-response'
-    Set-CompactStudyWindow
+    Set-CompactUiWindow (Get-AppWindow)
     Open-UiTranscriptionReview
     $null = Wait-Ui -Name Watch -Type Button
     Click-Ui -Id 'approve-ai-quote'
@@ -53,7 +21,7 @@ with sqlite3.connect(uri, uri=True) as db:
     if (!$script:UiApp.WaitForExit(10000)) { throw 'The interrupted fixture process did not exit.' }
 
     Start-UiApp -AiScenario 'success'
-    Set-CompactStudyWindow
+    Set-CompactUiWindow (Get-AppWindow)
     Click-Ui -Id nav-activity -Enabled
     $unknown = Wait-Ui -Id 'unknown-state-*' -Name "Unknown outcome · $script:MainTitle · *" -LikeName
     $unknownId = $unknown.Current.AutomationId

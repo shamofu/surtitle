@@ -476,6 +476,9 @@ impl Render for MediaView {
                 .child(
                     column()
                         .id("media-scroll")
+                        .role(gpui_kit::accesskit::Role::ScrollView)
+                        .accessibility_id("media-scroll")
+                        .aria_label(t("教材の管理", "Manage media"))
                         .size_full()
                         .overflow_y_scroll()
                         .track_scroll(&self.scroll)

@@ -134,6 +134,25 @@ function Get-AppWindow {
     Get-AppWindows | Where-Object { $_.Current.Name -eq 'Surtitle' } | Select-Object -First 1
 }
 
+function Set-CompactUiWindow($Window) {
+    $hwnd = [IntPtr]$Window.Current.NativeWindowHandle
+    $scale = [SurtitleUiDesktop]::GetDpiForWindow($hwnd) / 96.0
+    $client = [SurtitleUiDesktop+Rect]::new()
+    if (!$scale -or ![SurtitleUiDesktop]::GetClientRect($hwnd, [ref]$client)) {
+        throw 'Could not measure the Surtitle client area.'
+    }
+    $outer = $Window.Current.BoundingRectangle
+    $transform = $Window.GetCurrentPattern([Windows.Automation.TransformPattern]::Pattern)
+    $width = [Math]::Round(840 * $scale)
+    $height = [Math]::Round(443 * $scale)
+    $transform.Resize($width + $outer.Width - $client.Right, $height + $outer.Height - $client.Bottom)
+    $null = Wait-UiState {
+        [SurtitleUiDesktop]::GetClientRect($hwnd, [ref]$client) -and
+            $client.Right -ge $width -and $client.Right -le $width + 2 -and
+            [Math]::Abs($client.Bottom - $height) -le 2
+    } 'an 840 by 443 logical pixel client area'
+}
+
 function Find-Ui {
     param([string]$Id, [string]$Name, [string]$Type, $Root, [switch]$Enabled, [switch]$LikeName)
     if (!$Id -and !$Name -and !$Type) { throw 'Specify a UI selector.' }
@@ -234,19 +253,23 @@ function Show-UiTarget {
     param($Element, [string]$ViewportId)
     $walker = [Windows.Automation.TreeWalker]::RawViewWalker
     $window = $Element
-    while ($window -and $window.Current.ControlType -ne [Windows.Automation.ControlType]::Window) {
-        # A scrolled settings control can report a center over the fixed navigation.
-        # GPUI's Invoke clicks that center, so check the containing panel before dispatch.
-        if (!$ViewportId -and $window.Current.AutomationId -eq 'settings-scroll') {
-            $ViewportId = 'settings-scroll'
+    $viewport = $null
+    while ($window -and $window.Current.ProcessId -eq $script:UiApp.Id) {
+        # An in-app dialog also has UIA type Window. Only an HWND can receive the wheel event.
+        if ($window.Current.ControlType -eq [Windows.Automation.ControlType]::Window -and
+            $window.Current.NativeWindowHandle -ne 0) { break }
+        $id = $window.Current.AutomationId
+        if (!$ViewportId -and $id -in 'settings-scroll', 'media-scroll') { $ViewportId = $id }
+        if ($ViewportId -and $id -eq $ViewportId) {
+            $viewport = $window
         }
         $window = $walker.GetParent($window)
     }
-    if (!$window -or $window.Current.Name -notmatch '^Surtitle(?:$| · )') {
+    if (!$window -or $window.Current.ProcessId -ne $script:UiApp.Id -or $window.Current.Name -notmatch '^Surtitle(?:$| · )') {
         if ($ViewportId) { throw "Could not locate the window containing '$ViewportId'." }
         return
     }
-    $viewport = if ($ViewportId) { Wait-Ui -Id $ViewportId -Root $window }
+    if ($ViewportId -and !$viewport) { throw "Target is outside the scroll viewport '$ViewportId'." }
     $scrollRoot = if ($viewport) { $viewport } else { $window }
     $frame = $window.Current.BoundingRectangle
     if (!$viewport) {
