@@ -1,0 +1,163 @@
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class SurtitleCaptionWindow {
+    [StructLayout(LayoutKind.Sequential)] public struct Rect { public int Left, Top, Right, Bottom; }
+    [StructLayout(LayoutKind.Sequential)] public struct Point { public int X, Y; }
+    [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hwnd, out Rect rect);
+    [DllImport("user32.dll")] public static extern bool GetCursorPos(out Point point);
+    [DllImport("user32.dll")] public static extern IntPtr WindowFromPhysicalPoint(Point point);
+    [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr hwnd, IntPtr after, int x, int y, int width, int height, uint flags);
+    [DllImport("user32.dll", EntryPoint="SendMessageTimeoutW")]
+    static extern IntPtr SendMessageTimeout(IntPtr hwnd, uint message, UIntPtr wParam, IntPtr lParam,
+        uint flags, uint timeout, out IntPtr result);
+    [DllImport("dwmapi.dll")] static extern int DwmGetWindowAttribute(IntPtr hwnd, uint attribute, out int value, uint size);
+    public static bool Resize(IntPtr hwnd, Rect bounds) {
+        return SetWindowPos(hwnd, IntPtr.Zero, bounds.Left, bounds.Top, bounds.Right - bounds.Left,
+            bounds.Bottom - bounds.Top, 0x0014 /* SWP_NOZORDER | SWP_NOACTIVATE */);
+    }
+    public static bool IsDark(IntPtr hwnd) {
+        int result = DwmGetWindowAttribute(hwnd, 20 /* DWMWA_USE_IMMERSIVE_DARK_MODE */, out int dark, sizeof(int));
+        if (result < 0) Marshal.ThrowExceptionForHR(result);
+        return dark != 0;
+    }
+    public static long HitTest(IntPtr hwnd, Point point) {
+        var coordinates = new IntPtr((point.Y << 16) | (ushort)point.X);
+        if (SendMessageTimeout(hwnd, 0x0084 /* WM_NCHITTEST */, UIntPtr.Zero, coordinates,
+                2 /* SMTO_ABORTIFHUNG */, 1000, out var result) == IntPtr.Zero)
+            throw new InvalidOperationException("The caption fixture did not respond to WM_NCHITTEST.");
+        return result.ToInt64();
+    }
+}
+'@
+
+function Assert-UiCaptionHit([IntPtr]$Handle, [double]$X, [double]$Y, [int]$Expected, [string]$Label) {
+    $point = [SurtitleCaptionWindow+Point]::new()
+    $point.X = [int][Math]::Round($X)
+    $point.Y = [int][Math]::Round($Y)
+    if ([SurtitleUiDesktop]::GetForegroundWindow() -ne $Handle -or
+        [SurtitleCaptionWindow]::WindowFromPhysicalPoint($point) -ne $Handle -or
+        ![SurtitleUiDesktop]::SetCursorPos($point.X, $point.Y)) {
+        throw "$Label is not a pointer target on the foreground fixture."
+    }
+    $null = Wait-UiState {
+        [SurtitleUiDesktop]::GetForegroundWindow() -eq $Handle -and
+            [SurtitleCaptionWindow]::WindowFromPhysicalPoint($point) -eq $Handle -and
+            [SurtitleCaptionWindow]::HitTest($Handle, $point) -eq $Expected
+    } "$Label to return WM_NCHITTEST $Expected" 3
+}
+
+function Test-UiCaption {
+    $window = Get-AppWindow
+    Set-UiForeground $window
+    $handle = [IntPtr]$window.Current.NativeWindowHandle
+    $original = [SurtitleCaptionWindow+Rect]::new()
+    $client = [SurtitleUiDesktop+Rect]::new()
+    $cursor = [SurtitleCaptionWindow+Point]::new()
+    $dpi = [SurtitleUiDesktop]::GetDpiForWindow($handle)
+    if (!$dpi -or ![SurtitleCaptionWindow]::GetWindowRect($handle, [ref]$original) -or
+        ![SurtitleUiDesktop]::GetClientRect($handle, [ref]$client) -or
+        ![SurtitleCaptionWindow]::GetCursorPos([ref]$cursor)) {
+        throw 'Cannot measure the Surtitle caption fixture.'
+    }
+    $scale = $dpi / 96.0
+    $horizontalFrame = $original.Right - $original.Left - $client.Right
+    $verticalFrame = $original.Bottom - $original.Top - $client.Bottom
+    $tabNames = [ordered]@{
+        'nav-library' = 'Library|作品'
+        'nav-cards' = 'Study notebook|学習ノート'
+        'nav-review' = 'Review(?:, \d+ due)?|復習(?:、\d+件)?'
+        'nav-settings' = 'Settings|設定'
+    }
+    try {
+        foreach ($width in 840, 1120) {
+            $physicalWidth = [int][Math]::Round($width * $scale)
+            $target = [SurtitleCaptionWindow+Rect]::new()
+            $target.Left = $original.Left
+            $target.Top = $original.Top
+            $target.Right = $target.Left + $physicalWidth + $horizontalFrame
+            $target.Bottom = $target.Top + [int][Math]::Round(600 * $scale) + $verticalFrame
+            if (![SurtitleCaptionWindow]::Resize($handle, $target)) { throw "Cannot resize the Surtitle fixture to $width px." }
+            $null = Wait-UiState {
+                $actual = [SurtitleUiDesktop+Rect]::new()
+                [SurtitleUiDesktop]::GetClientRect($handle, [ref]$actual) -and
+                    $actual.Right -eq $physicalWidth -and
+                    (Find-Ui -Root $window -Id nav-activity -Enabled) -and
+                    (Find-Ui -Root $window -Id theme-toggle -Enabled) -and
+                    !(Find-Ui -Root $window -Id title-bar-more)
+            } "the $width px caption layout" 5
+
+            $origin = [SurtitleUiDesktop+Point]::new()
+            if (![SurtitleUiDesktop]::ClientToScreen($handle, [ref]$origin)) { throw 'Cannot locate the caption in screen coordinates.' }
+            $right = $origin.X + $physicalWidth
+            $captionButtonsLeft = $right - 3 * 46 * $scale
+            $lastRight = $origin.X
+            foreach ($id in $tabNames.Keys) {
+                $tab = Wait-Ui -Id $id -Root $window -Enabled -Seconds 5
+                $bounds = $tab.Current.BoundingRectangle
+                if ($bounds.IsEmpty -or $bounds.Left -lt $lastRight -or $bounds.Right -gt $captionButtonsLeft -or
+                    $bounds.Top -lt $origin.Y -or $bounds.Bottom -gt $origin.Y + 48 * $scale + 1) {
+                    throw "$id is outside its caption position at $width px: $bounds"
+                }
+                if ($bounds.Width -le 40 * $scale -or [Math]::Abs($bounds.Height - 36 * $scale) -gt 1) {
+                    throw "$id does not have a label-sized target at $width px: $bounds"
+                }
+                $lastRight = $bounds.Right
+                Click-Ui -Element $tab
+                $selectedName = '^(?:' + $tabNames[$id] + ') \((?:Current page|現在のページ)\)$'
+                $null = Wait-UiState {
+                    $selected = Find-Ui -Id $id -Root $window
+                    $selected -and $selected.Current.Name -match $selectedName
+                } "$id to announce its full name and current-page state" 5
+            }
+
+            $activity = Wait-Ui -Id nav-activity -Root $window -Enabled -Seconds 5
+            $theme = Wait-Ui -Id theme-toggle -Type Button -Root $window -Enabled -Seconds 5
+            if ($theme.Current.Name -notin 'Toggle theme', 'テーマを切り替える') {
+                throw "The caption theme button has an unexpected name: $($theme.Current.Name)"
+            }
+            $back = Find-Ui -Id back-to-study -Root $window
+            $firstUtility = if ($back) { $back } else { $activity }
+            $dragRight = $firstUtility.Current.BoundingRectangle.Left
+            if ($dragRight - $lastRight -lt 16 * $scale - 1) { throw "The $width px caption has no 16 px drag gap." }
+            Assert-UiCaptionHit $handle (($lastRight + $dragRight) / 2) ($origin.Y + 24 * $scale) 2 'central drag gap'
+
+            $utilityRight = $dragRight
+            foreach ($button in (@($back, $activity, $theme) | Where-Object { $_ })) {
+                $bounds = $button.Current.BoundingRectangle
+                $id = $button.Current.AutomationId
+                if ($bounds.IsEmpty -or $bounds.Left -lt $utilityRight -or $bounds.Right -gt $captionButtonsLeft + 1 -or
+                    $bounds.Top -lt $origin.Y -or $bounds.Bottom -gt $origin.Y + 48 * $scale + 1) {
+                    throw "$id overlaps another caption region at $width px: $bounds"
+                }
+                if ($width -eq 840 -and ([Math]::Abs($bounds.Width - 36 * $scale) -gt 1 -or
+                    [Math]::Abs($bounds.Height - 36 * $scale) -gt 1)) {
+                    throw "$id does not occupy a 36 px icon target at $width px: $bounds"
+                }
+                Assert-UiCaptionHit $handle ($bounds.Left + $bounds.Width / 2) ($bounds.Top + $bounds.Height / 2) 1 $id
+                $utilityRight = $bounds.Right
+            }
+            Assert-UiCaptionHit $handle ($right - 115 * $scale) ($origin.Y + 16 * $scale) 8 'native minimize button'
+            Assert-UiCaptionHit $handle ($right - 69 * $scale) ($origin.Y + 16 * $scale) 9 'native maximize button'
+            Assert-UiCaptionHit $handle ($right - 23 * $scale) ($origin.Y + 16 * $scale) 20 'native close button'
+            Assert-UiCaptionHit $handle ($right - 23 * $scale) ($origin.Y + 40 * $scale) 2 'drag strip below the caption buttons'
+
+            Click-Ui -Element $activity
+            $null = Wait-Ui -Id activity-close -Root $window -Enabled -Seconds 5
+            Click-Ui -Id nav-activity -Root $window -Seconds 5
+            Wait-UiGone -Id activity-close -Root $window -Seconds 5
+
+            $initialDark = [SurtitleCaptionWindow]::IsDark($handle)
+            Click-Ui -Element $theme
+            $null = Wait-UiState { [SurtitleCaptionWindow]::IsDark($handle) -ne $initialDark } 'the direct Theme button to switch themes' 5
+            Click-Ui -Id theme-toggle -Root $window -Seconds 5
+            $null = Wait-UiState { [SurtitleCaptionWindow]::IsDark($handle) -eq $initialDark } 'the direct Theme button to restore the starting theme' 5
+            Write-Host "Four caption tabs, direct Activity and Theme, and native hit targets verified at $width px ($dpi dpi)."
+        }
+    } finally {
+        $null = [SurtitleCaptionWindow]::Resize($handle, $original)
+        if ([SurtitleUiDesktop]::GetForegroundWindow() -eq $handle) {
+            $null = [SurtitleUiDesktop]::SetCursorPos($cursor.X, $cursor.Y)
+        }
+    }
+}

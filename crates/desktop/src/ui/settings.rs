@@ -19,6 +19,7 @@ use gpui_kit::component::{
     button::ButtonVariants,
     input::{Input, InputEditsEvent, InputEvent, InputState},
     menu::{DropdownMenu, PopupMenuItem},
+    select::{SearchableVec, Select, SelectEvent, SelectItem, SelectState},
     slider::{SliderEvent, SliderState, SliderValue},
 };
 use gpui_kit::{
@@ -32,12 +33,54 @@ use std::{
 mod forms;
 mod models;
 mod render;
+mod section_rail;
 mod tools;
+
+pub(super) const CATEGORIES: [(&str, &str, &str, IconName); 5] = [
+    ("learning", "学習", "Learning", IconName::Globe),
+    (
+        "appearance",
+        "表示",
+        "Appearance",
+        IconName::SlidersHorizontal,
+    ),
+    ("ai", "AI", "AI", IconName::KeyRound),
+    ("tools", "ツール", "Tools", IconName::Wrench),
+    ("data", "データ", "Data", IconName::Archive),
+];
 
 struct InputBinding {
     state: Entity<InputState>,
     delivered: String,
 }
+
+#[derive(Clone)]
+struct LanguageOption {
+    code: &'static str,
+    label: &'static str,
+    alternate: &'static str,
+}
+
+impl SelectItem for LanguageOption {
+    type Value = &'static str;
+
+    fn value(&self) -> &Self::Value {
+        &self.code
+    }
+
+    fn title(&self) -> gpui_kit::SharedString {
+        self.label.into()
+    }
+
+    fn matches(&self, query: &str) -> bool {
+        let query = query.trim().to_lowercase();
+        [self.code, self.label, self.alternate]
+            .iter()
+            .any(|part| part.to_lowercase().contains(&query))
+    }
+}
+
+type LanguagePicker = SelectState<SearchableVec<LanguageOption>>;
 
 struct InputField<'a> {
     name: &'a str,
@@ -52,11 +95,10 @@ pub(crate) struct SettingsView {
     session: Entity<Session>,
     editors: Entity<EditorRegistry>,
     key: Option<EditorKey>,
-    category: &'static str,
-    scroll: gpui_kit::ScrollHandle,
+    rail: section_rail::SectionRail,
     inputs: BTreeMap<String, InputBinding>,
+    language_pickers: BTreeMap<(String, bool), Entity<LanguagePicker>>,
     retention_details: Option<bool>,
-    category_generation: u64,
     viewport_size: Option<gpui_kit::Size<gpui_kit::Pixels>>,
     pacing_slider: Entity<SliderState>,
     model_purpose: &'static str,
@@ -98,11 +140,11 @@ impl SettingsView {
             }
             if let UiEvent::OpenSettings(category) = event {
                 this.blur(cx);
-                if this.category != *category {
-                    this.category = category;
-                    this.category_generation = this.category_generation.wrapping_add(1);
-                }
-                this.scroll.set_offset(gpui_kit::point(px(0.), px(0.)));
+                let index = CATEGORIES
+                    .iter()
+                    .position(|(id, _, _, _)| *id == *category)
+                    .unwrap_or(0);
+                this.rail.open_at(index, category, cx);
                 cx.notify();
             }
             if matches!(event,UiEvent::Changed(change) if change.domain==ChangeDomain::Operations) {
@@ -129,11 +171,10 @@ impl SettingsView {
             session,
             editors,
             key,
-            category: "learning",
-            scroll: gpui_kit::ScrollHandle::new(),
+            rail: section_rail::SectionRail::new(CATEGORIES.len(), cx),
             inputs: BTreeMap::new(),
+            language_pickers: BTreeMap::new(),
             retention_details: None,
-            category_generation: 0,
             viewport_size: None,
             pacing_slider,
             model_purpose: "transcription",
@@ -357,58 +398,37 @@ impl SettingsView {
             trailing,
         } = field;
         let state = self.ensure_input(name, &value, name == "apiKey", window, cx);
-        let owner = cx.entity().downgrade();
-        let language_key = name.to_owned();
-        let picker_label = self.t("言語を選ぶ", "Choose a language", cx);
+        let is_language = matches!(name, "learningLanguage" | "explanationLanguage");
         let field_input = Input::new(&state)
             .id(gpui_kit::SharedString::from(format!("settings-{name}")))
             .accessibility_id(format!("settings-{name}"))
             .aria_label(label.clone())
             .disabled(disabled)
-            .h(px(42.))
-            .when(
-                matches!(name, "learningLanguage" | "explanationLanguage"),
-                |input| {
-                    input.suffix(
-                        compact_button(gpui_kit::SharedString::from(format!(
-                            "language-options-{language_key}"
-                        )))
-                        .ghost()
-                        .icon(IconName::ChevronDown)
-                        .accessibility_label(picker_label)
-                        .disabled(disabled)
-                        .w(px(30.))
-                        .p_0()
-                        .dropdown_menu(move |mut menu, _, _| {
-                            for (code, label) in [
-                                ("en", "English"),
-                                ("ja", "日本語"),
-                                ("es", "Español"),
-                                ("fr", "Français"),
-                                ("de", "Deutsch"),
-                                ("ko", "한국어"),
-                                ("zh", "中文"),
-                            ] {
-                                let owner = owner.clone();
-                                let key = language_key.clone();
-                                menu = menu.item(PopupMenuItem::new(label).on_click(
-                                    move |_, _, cx| {
-                                        let _ = owner.update(cx, |this, cx| {
-                                            this.input_changed(&key, code, cx)
-                                        });
-                                    },
-                                ));
-                            }
-                            menu
-                        }),
-                    )
-                },
+            .h(px(42.));
+        let language_picker = is_language.then(|| {
+            let picker = self.language_picker(name, &value, window, cx);
+            let picker_label = self.t(
+                &format!("{label}を一覧から選ぶ"),
+                &format!("Select {label} from the list"),
+                cx,
             );
-        let field_row = match trailing {
+            Select::new(&picker)
+                .id(gpui_kit::SharedString::from(format!(
+                    "language-options-{name}"
+                )))
+                .accessibility_label(picker_label)
+                .placeholder(self.t("言語を選ぶ", "Choose a language", cx))
+                .search_placeholder(self.t("言語名・コードで検索", "Search by name or code", cx))
+                .menu_width(px(240.))
+                .w(px(136.))
+                .disabled(disabled)
+                .into_any_element()
+        });
+        let field_row = match trailing.or(language_picker) {
             Some(action) => row()
                 .gap_2()
                 .items_center()
-                .child(field_input.flex_1().min_w(px(0.)))
+                .child(field_input.flex_1().min_w(px(120.)))
                 .child(action)
                 .into_any_element(),
             None => field_input.w_full().into_any_element(),
@@ -416,15 +436,62 @@ impl SettingsView {
         column()
             .gap_1()
             .min_w(px(0.))
-            .child(
-                div()
-                    .text_size(px(14.))
-                    .font_weight(gpui_kit::FontWeight::MEDIUM)
-                    .child(label),
-            )
+            .when(!label.is_empty(), |col| {
+                col.child(
+                    div()
+                        .text_size(px(TEXT_LABEL))
+                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                        .child(label),
+                )
+            })
             .child(field_row)
             .when_some(hint, |view, hint| view.child(muted(hint)))
             .into_any_element()
+    }
+    fn language_picker(
+        &mut self,
+        name: &str,
+        value: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<LanguagePicker> {
+        let japanese = self.session.read(cx).text("ja", "en") == "ja";
+        let key = (name.to_owned(), japanese);
+        let picker = self.language_pickers.entry(key).or_insert_with(|| {
+            let options = super::languages::LANGUAGES
+                .iter()
+                .map(|&(code, ja, en)| {
+                    let (label, alternate) = if japanese { (ja, en) } else { (en, ja) };
+                    LanguageOption {
+                        code,
+                        label,
+                        alternate,
+                    }
+                })
+                .collect::<Vec<_>>();
+            let picker = cx.new(|cx| {
+                SelectState::new(SearchableVec::new(options), None, window, cx).searchable(true)
+            });
+            let field = name.to_owned();
+            self.subscriptions
+                .push(cx.subscribe(&picker, move |this, _, event, cx| {
+                    if let SelectEvent::Confirm(Some(code)) = event {
+                        this.input_changed(&field, code, cx);
+                    }
+                }));
+            picker
+        });
+        let code = super::languages::LANGUAGES
+            .iter()
+            .find(|(code, _, _)| code.eq_ignore_ascii_case(value.trim()))
+            .map(|&(code, _, _)| code);
+        if picker.read(cx).selected_value().copied() != code {
+            picker.update(cx, |state, cx| match code {
+                Some(code) => state.set_selected_value(&code, window, cx),
+                None => state.set_selected_index(None, window, cx),
+            });
+        }
+        picker.clone()
     }
     fn raw_input(
         &mut self,
@@ -487,10 +554,10 @@ impl SettingsView {
             self.input_changed(key, value, cx);
         }
     }
-    fn segmented_choices(
+    fn segmented_picker(
         &self,
         name: &str,
-        label: String,
+        aria_label: String,
         choices: Vec<(&'static str, String)>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -506,38 +573,25 @@ impl SettingsView {
             .collect();
         let key = name.to_owned();
         let owner = cx.entity().downgrade();
-        let control =
-            SegmentedControl::new(gpui_kit::SharedString::from(format!("setting-{name}")))
-                .options(options)
-                .selected_index(selected_index)
-                .disabled(disabled)
-                .self_start()
-                .accessibility_label(label.clone())
-                .on_select(move |ix, window, cx| {
-                    if let Some(&value) = values.get(ix) {
-                        let _ = owner.update(cx, |this, cx| {
-                            this.select_choice(&key, value, window, cx);
-                        });
-                    }
-                });
-        column()
-            .gap_2()
-            .min_w(px(0.))
-            .when(!label.is_empty(), |body| {
-                body.child(
-                    div()
-                        .text_size(px(14.))
-                        .font_weight(gpui_kit::FontWeight::MEDIUM)
-                        .child(label),
-                )
+        SegmentedControl::new(gpui_kit::SharedString::from(format!("setting-{name}")))
+            .options(options)
+            .selected_index(selected_index)
+            .disabled(disabled)
+            .self_start()
+            .accessibility_label(aria_label)
+            .on_select(move |ix, window, cx| {
+                if let Some(&value) = values.get(ix) {
+                    let _ = owner.update(cx, |this, cx| {
+                        this.select_choice(&key, value, window, cx);
+                    });
+                }
             })
-            .child(control)
             .into_any_element()
     }
-    fn choices(
+    fn dropdown_picker(
         &self,
         name: &str,
-        label: String,
+        aria_label: String,
         choices: Vec<(&'static str, String)>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -551,12 +605,11 @@ impl SettingsView {
             .map_or_else(|| current.clone(), |(_, label)| label.clone());
         let key = name.to_owned();
         let owner = cx.entity().downgrade();
-        let menu = button(gpui_kit::SharedString::from(format!("setting-{name}")))
+        button(gpui_kit::SharedString::from(format!("setting-{name}")))
             .label(selected)
             .icon(IconName::ChevronDown)
             .accessibility_id(format!("setting-{name}"))
-            .accessibility_label(label.clone())
-            .w_full()
+            .accessibility_label(aria_label)
             .justify_between()
             .disabled(disabled)
             .dropdown_menu(move |mut menu, _, _| {
@@ -575,19 +628,7 @@ impl SettingsView {
                     );
                 }
                 menu
-            });
-        column()
-            .gap_2()
-            .min_w(px(0.))
-            .when(!label.is_empty(), |body| {
-                body.child(
-                    div()
-                        .text_size(px(14.))
-                        .font_weight(gpui_kit::FontWeight::MEDIUM)
-                        .child(label),
-                )
             })
-            .child(menu)
             .into_any_element()
     }
     fn action(

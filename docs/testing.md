@@ -21,8 +21,20 @@ Windows ではワークスペースから除外されているバックエンド
 
 ```powershell
 pwsh -File native/windows/native-prepare.ps1 -WithDevModel
-pwsh -NoProfile -STA -File native/windows/ui-e2e.ps1
+pwsh -NoProfile -File native/windows/ui-e2e.ps1 -Affected -ListOnly
+pwsh -NoProfile -STA -File native/windows/ui-e2e.ps1 -Affected
 ```
+
+`-Affected` は既定で `HEAD` と作業ツリーを比較します。ステージ済み・未ステージ・未追跡のファイルが対象です。ブランチ全体を確認する場合は `-BaseRef origin/main` を追加します。`-ListOnly` はビルド前に必要な準備と実行順を表示します。`-Verbose` を加えると、各ファイルがどのシナリオを選んだか確認できます。
+
+| 確認したい変更 | 実行の指定 |
+|---|---|
+| タイトルバーのタブ・処理状況・テーマ切替 | `-Scenario caption`。840pxと広幅で4タブを操作し、処理状況とテーマ切替のボタンを確認します。 |
+| 設定の修正 | `-Scenario 40-settings`。空のライブラリで設定を変更し、再起動後の値も検査します。複数指定は `-Scenario 40-settings,caption` です。 |
+| 映像とダイアログの重なり | `-Scenario compositor`。DirectComposition と子ウィンドウで開閉前後を撮影します。 |
+| 統合確認 | 引数を省略して全シナリオを実行します。 |
+
+Windows CI は PR で差分に対応するシナリオを実行し、共通 UI・依存関係・分類できない変更は全件を実行します。`main`・リリースタグ・手動実行も全件が対象です。結果と所要秒数は `work/test-results/ui-e2e/<実行ID>/scenarios.json` に保存します。
 
 個別操作の前提条件は `pwsh -NoProfile -STA -File .agents/skills/verify/scripts/surtitle-verify.ps1 doctor` で検査します。[Windows CI](../.github/workflows/ci.yml) の native_host のビルド・テストと同じ手順で、`SURTITLE_NATIVE_HOST` にサンプルの絶対パス、`SURTITLE_RESOURCE_DIR` に準備した資源を指定します。実機の描画検証には `SURTITLE_E2E_REAL_RENDERER=1`、二台のモニター間の検査には `SURTITLE_TEST_MOVE_MONITOR=1` を追加します。
 

@@ -275,32 +275,34 @@ fn review_long_answer_expands_opaque_clip_over_the_viewport_and_keeps_scroll_ran
     harness.replace_card(cx, long_answer);
     harness.route(cx, "review");
     cx.update(|app| app.set_reduce_motion(false));
-    let (reserved, prompt) = cx
+    let concealed_height = cx
         .update_window(harness.window, |_, window, app| {
             window.render_frame(app);
-            let reserved = window.find("review-answer-scroll").bounds();
-            let prompt = window.find("review-prompt").bounds();
+            let height = window.find("review-content-scroll").bounds().size.height;
             window.press("space", app);
-            (reserved, prompt)
+            assert_eq!(window.find("review-meaning").focused(), Some(true));
+            height
         })
         .unwrap();
     let half_disclose = super::super::motion::DISCLOSE_ENTER / 2;
     cx.executor().advance_clock(half_disclose);
-    cx.update_window(harness.window, |_, window, app| {
+    let (reading, actions) = cx.update_window(harness.window, |_, window, app| {
         window.render_frame(app);
+        let reading = window.find("review-content-scroll").bounds();
+        let actions = window.find("review-actions").bounds();
+        assert!(reading.size.height > concealed_height);
+        assert!(reading.bottom() <= actions.top());
         let before_scroll = answer_surface_pose(window, app);
-        let expected = f32::from(reserved.size.height)
+        let expected = f32::from(reading.size.height)
             * super::super::motion::entering_easing().sample(0.5);
         assert!(
             (before_scroll.1 - expected).abs() < 1.1,
             "reveal must expand over the scroll viewport, not the intrinsic long answer: {before_scroll:?} vs {expected}"
         );
         assert_eq!(before_scroll.2, 1., "revealed pixels must be opaque");
-        assert_eq!(window.find("review-answer-scroll").bounds(), reserved);
-        assert_eq!(window.find("review-prompt").bounds(), prompt);
         let meaning_top = window.find("review-meaning").bounds().top();
         window.scroll(
-            "review-answer-scroll",
+            "review-content-scroll",
             ScrollDelta::Pixels(point(px(0.), px(-300.))),
             app,
         );
@@ -308,22 +310,121 @@ fn review_long_answer_expands_opaque_clip_over_the_viewport_and_keeps_scroll_ran
         assert!((after_scroll.0 - before_scroll.0).abs() < 1.1);
         assert!((after_scroll.1 - before_scroll.1).abs() < 1.1);
         assert!(window.find("review-meaning").bounds().top() < meaning_top);
+        (reading, actions)
     })
     .unwrap();
     cx.executor().advance_clock(half_disclose);
     cx.update_window(harness.window, |_, window, app| {
         window.render_frame(app);
         let complete = answer_surface_pose(window, app);
-        assert!((complete.1 - f32::from(reserved.size.height)).abs() < 1.1);
-        window.scroll(
-            "review-answer-scroll",
-            ScrollDelta::Pixels(point(px(0.), px(-100_000.))),
-            app,
-        );
+        assert!((complete.1 - f32::from(reading.size.height)).abs() < 1.1);
+        window.press("end", app);
         assert!(window.find("review-explanation").visible());
-        assert_eq!(window.find("review-answer-scroll").bounds(), reserved);
+        assert!(window.find("review-source").visible());
+        assert_eq!(window.find("review-content-scroll").bounds(), reading);
+        assert_eq!(window.find("review-actions").bounds(), actions);
+        window.press("home", app);
+        assert!(
+            window
+                .try_find("review-source")
+                .is_none_or(|target| !target.visible())
+        );
+        keyboard::tab_to(window, app, "review-source");
+        window.render_frame(app);
+        assert!(window.find("review-source").visible());
     })
     .unwrap();
+    harness.close(cx);
+}
+
+#[gpui_kit::test]
+fn compact_review_keeps_its_answer_and_ratings_usable_with_a_long_error(cx: &mut TestAppContext) {
+    let harness = Harness::open(cx);
+    cx.simulate_window_resize(harness.window, size(px(840.), px(443.)));
+    harness.route(cx, "review");
+    cx.update_window(harness.window, |_, window, app| {
+        window.press("space", app);
+    })
+    .unwrap();
+    let error = ["Review could not be saved. Check the local data and try again."; 32].join("\n");
+    harness.update(cx, |root, _, cx| {
+        root.review
+            .update(cx, |review, cx| review.set_error(error.clone(), cx));
+    });
+    cx.update_window(harness.window, |_, window, app| {
+        window.render_frame(app);
+        let alert = window.find("review-error");
+        assert_eq!(alert.label(), Some(error.as_str()));
+        assert!(alert.visible());
+        assert!(window.find("review-meaning").visible());
+        for label in ["again", "hard", "good", "easy"] {
+            let rating = window.find(label);
+            assert!(rating.visible() && rating.bounds().bottom() <= px(443.));
+        }
+    })
+    .unwrap();
+    harness.close(cx);
+}
+
+#[gpui_kit::test]
+fn review_short_card_ends_at_its_content_with_centered_equal_ratings(cx: &mut TestAppContext) {
+    let harness = Harness::open(cx);
+    harness.replace_card(cx, |card| {
+        card.translation = Some("Stay a little while.".into());
+        card.explanation = Some("A welcoming expression.".into());
+    });
+    for viewport in [
+        size(px(1600.), px(1000.)),
+        size(px(1024.), px(720.)),
+        size(px(840.), px(443.)),
+    ] {
+        cx.simulate_window_resize(harness.window, viewport);
+        harness.route(cx, "review");
+        cx.update_window(harness.window, |_, window, app| {
+            window.render_frame(app);
+            if window.try_find("review-meaning").is_none() {
+                window.press("space", app);
+            }
+            let reading = window.find("review-content-scroll").bounds();
+            let actions = window.find("review-actions").bounds();
+            let ratings = ["again", "hard", "good", "easy"].map(|id| window.find(id));
+            for rating in &ratings {
+                assert!(rating.visible());
+                assert!(
+                    (rating.bounds().size.width - ratings[0].bounds().size.width).abs() <= px(1.)
+                );
+                assert!(rating.bounds().bottom() <= viewport.height);
+            }
+            assert_eq!(actions.size.width, px(640.));
+            assert!((actions.center().x - reading.center().x).abs() <= px(1.));
+            assert!((px(8.)..=px(24.)).contains(&(actions.top() - reading.bottom())));
+
+            if viewport.height >= px(720.) {
+                let explanation = window.find("review-explanation");
+                let source = window.find("review-source");
+                assert!(explanation.visible() && source.visible());
+                assert!(source.bounds().size.width < px(280.));
+                assert!(
+                    (px(8.)..=px(50.))
+                        .contains(&(source.bounds().top() - explanation.bounds().bottom()))
+                );
+                let explanation_y = explanation.bounds().top();
+                window.scroll(
+                    "review-content-scroll",
+                    ScrollDelta::Pixels(point(px(0.), px(-100.))),
+                    app,
+                );
+                window.render_frame(app);
+                assert_eq!(
+                    window.find("review-explanation").bounds().top(),
+                    explanation_y,
+                    "the short card needs no scrolling at {viewport:?}"
+                );
+            }
+        })
+        .unwrap();
+        harness.route(cx, "library");
+    }
     harness.close(cx);
 }
 
@@ -375,7 +476,7 @@ fn grading_during_reveal_unmounts_the_answer_before_the_next_prompt(cx: &mut Tes
 }
 
 #[gpui_kit::test]
-fn review_reveal_reserves_answer_geometry_and_rapid_grades_keep_one_active_card(
+fn review_reveal_keeps_the_card_origin_and_rapid_grades_keep_one_active_card(
     cx: &mut TestAppContext,
 ) {
     let harness = Harness::open(cx);
@@ -411,9 +512,11 @@ fn review_reveal_reserves_answer_geometry_and_rapid_grades_keep_one_active_card(
         .update_window(harness.window, |_, window, app| {
             window.render_frame(app);
             let previous = window.find("review-prompt").label().unwrap().to_owned();
-            let reserved = window.find("review-answer-scroll").bounds();
+            let concealed = window.find("review-content-scroll").bounds();
             window.press("space", app);
-            assert_eq!(window.find("review-answer-scroll").bounds(), reserved);
+            let revealed = window.find("review-content-scroll").bounds();
+            assert_eq!(revealed.origin, concealed.origin);
+            assert!(revealed.size.height > concealed.size.height);
             assert_eq!(window.find("review-meaning").focused(), Some(true));
             window.press("3", app);
             window.press("3", app);

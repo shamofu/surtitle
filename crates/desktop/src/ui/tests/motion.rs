@@ -391,39 +391,58 @@ fn unmounted_page_leaves_keyboard_and_pointer_input(cx: &mut TestAppContext) {
     );
 }
 
+fn main_nav_indicator_quad(window: &Window, primary: gpui_kit::Hsla) -> Option<(f32, f32)> {
+    let scale = window.scale_factor();
+    window
+        .painted_quads()
+        .iter()
+        .find(|quad| {
+            let top = quad.bounds.origin.y.0 / scale;
+            let height = quad.bounds.size.height.0 / scale;
+            top < crate::ui::caption::CAPTION_HEIGHT
+                && (height - 3.0).abs() < 0.25
+                && quad.background.as_solid() == Some(primary)
+        })
+        .map(|quad| {
+            (
+                quad.bounds.origin.x.0 / scale,
+                quad.bounds.size.width.0 / scale,
+            )
+        })
+}
+
 #[gpui_kit::test]
 fn nav_indicator_collapses_at_last_tab_when_entering_study(cx: &mut TestAppContext) {
+    use gpui_kit::component::ActiveTheme;
+
     let harness = Harness::open(cx);
     cx.update(|app| app.set_reduce_motion(false));
     harness.route(cx, "settings");
     cx.executor().advance_clock(Duration::from_millis(500));
-    let settings_bounds = cx
+    let primary = cx.read(|app| app.theme().primary);
+    let (settings_center, settings_width) = cx
         .update_window(harness.window, |_, window, app| {
             window.render_frame(app);
-            window.find("main-selection-indicator").bounds()
+            let settings = window.find("settings").bounds();
+            let (left, width) = main_nav_indicator_quad(window, primary)
+                .expect("title bar nav indicator must paint under active Settings tab");
+            assert!(
+                (left + width * 0.5 - f32::from(settings.center().x)).abs() < 1.5,
+                "indicator aligns with Settings tab: ({left}, {width}) vs {settings:?}"
+            );
+            (f32::from(settings.center().x), width)
         })
         .unwrap();
     harness.update(cx, |root, window, cx| {
         root.navigate(Route::Study("ui-media".into()), window, cx);
     });
-    cx.executor().advance_clock(Duration::from_millis(120));
     cx.update_window(harness.window, |_, window, app| {
         window.render_frame(app);
-        let shrinking = window.find("main-selection-indicator").bounds();
         assert!(
-            shrinking.size.width > px(0.) && shrinking.size.width < settings_bounds.size.width,
-            "indicator should collapse smoothly: {shrinking:?} vs {settings_bounds:?}"
+            main_nav_indicator_quad(window, primary).is_none(),
+            "nav indicator clears when entering Study outside primary tabs (was {settings_center}, {settings_width})"
         );
-        assert!(
-            (f32::from(shrinking.center().x) - f32::from(settings_bounds.center().x)).abs() < 1.0,
-            "indicator must stay centered on last_nav_index rather than snapping toward 0: {shrinking:?} vs {settings_bounds:?}"
-        );
-    })
-    .unwrap();
-    cx.executor().advance_clock(Duration::from_millis(300));
-    cx.update_window(harness.window, |_, window, app| {
-        window.render_frame(app);
-        assert!(window.try_find("main-selection-indicator").is_none());
+        assert_motion_frames_stop(window, app);
     })
     .unwrap();
     harness.close(cx);
@@ -570,17 +589,33 @@ fn session_navigation_helpers_route_and_record_targets(cx: &mut TestAppContext) 
 
 #[gpui_kit::test]
 fn settings_nav_indicator_glides_and_settles_on_reduce_motion(cx: &mut TestAppContext) {
+    use gpui_kit::component::ActiveTheme;
     let harness = Harness::open(cx);
     harness.route(cx, "settings");
     cx.update(|app| app.set_reduce_motion(false));
+    let indicator_bounds = |window: &Window, app: &App| {
+        let left = window.find("settings-tab-learning").bounds().left();
+        let scale = window.scale_factor();
+        let bar = window
+            .painted_quads()
+            .into_iter()
+            .find(|quad| {
+                quad.background.as_solid() == Some(app.theme().primary)
+                    && (quad.bounds.size.width.0 / scale - 3.).abs() < 0.5
+                    && (px(quad.bounds.origin.x.0 / scale) - left).abs() <= px(1.)
+            })
+            .expect("painted selection bar on the settings rail");
+        let top = px(bar.bounds.origin.y.0 / scale);
+        (top, top + px(bar.bounds.size.height.0 / scale))
+    };
     let (start_indicator, data_tab) = cx
         .update_window(harness.window, |_, window, app| {
             window.render_frame(app);
-            let indicator = window.find("settings-nav-indicator").bounds();
+            let indicator = indicator_bounds(window, app);
             let learning = window.find("settings-tab-learning").bounds();
             let data = window.find("settings-tab-data").bounds();
             assert!(
-                indicator.top() >= learning.top() && indicator.bottom() <= learning.bottom(),
+                indicator.0 >= learning.top() && indicator.1 <= learning.bottom(),
                 "indicator starts aligned with Learning category: {indicator:?} vs {learning:?}"
             );
             window.click("settings-tab-data", app);
@@ -590,16 +625,16 @@ fn settings_nav_indicator_glides_and_settles_on_reduce_motion(cx: &mut TestAppCo
     cx.executor().advance_clock(Duration::from_millis(60));
     cx.update_window(harness.window, |_, window, app| {
         window.render_frame(app);
-        let mid = window.find("settings-nav-indicator").bounds();
+        let mid = indicator_bounds(window, app);
         assert!(
-            mid.top() > start_indicator.top() && mid.bottom() <= data_tab.bottom() + px(4.),
+            mid.0 > start_indicator.0 && mid.1 <= data_tab.bottom() + px(4.),
             "settings nav indicator glides downward with spring motion: {mid:?} between {start_indicator:?} and {data_tab:?}"
         );
         app.set_reduce_motion(true);
         window.render_frame(app);
-        let settled = window.find("settings-nav-indicator").bounds();
+        let settled = indicator_bounds(window, app);
         assert!(
-            settled.top() >= data_tab.top() && settled.bottom() <= data_tab.bottom(),
+            settled.0 >= data_tab.top() && settled.1 <= data_tab.bottom(),
             "reduce_motion settles settings nav indicator immediately: {settled:?} vs {data_tab:?}"
         );
     })

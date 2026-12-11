@@ -55,6 +55,7 @@ pub(super) struct RequestDialog {
     source_invalid: bool,
     delete_prep_confirmation: Option<String>,
     discard_quote_confirmation: Option<String>,
+    scroll: gpui_kit::ScrollHandle,
     _subscriptions: Vec<Subscription>,
 }
 impl RequestDialog {
@@ -225,6 +226,7 @@ impl RequestDialog {
             source_invalid: false,
             delete_prep_confirmation: None,
             discard_quote_confirmation: None,
+            scroll: gpui_kit::ScrollHandle::new(),
             _subscriptions: subscriptions,
         };
         this.persist(cx);
@@ -1326,7 +1328,7 @@ impl Render for RequestDialog {
                 });
             }
         }
-        let unknown_attempts: Vec<_> = model
+        let unknown_attempts: Vec<super::UnknownAttemptRow> = model
             .snapshot
             .as_ref()
             .and_then(|snapshot| snapshot.usage.get(&provider))
@@ -1347,106 +1349,60 @@ impl Render for RequestDialog {
                             .map(|m| m.title.clone())
                             .filter(|t| !t.is_empty())
                             .unwrap_or_else(|| attempt.job_title.clone());
-                        (
-                            attempt.id.clone(),
-                            attempt.ordinal,
-                            attempt.created_at.clone(),
-                            media_label,
-                            super::job_kind_label(&attempt.kind, cx),
-                        )
+                        let kind_label = super::job_kind_label(&attempt.kind, cx);
+                        super::UnknownAttemptRow {
+                            id: attempt.id.clone(),
+                            label: locale_format!(
+                                cx,
+                                "{media_label} · {kind_label} · 要求 {} · {}",
+                                "{media_label} · {kind_label} · request {} · {}",
+                                attempt.ordinal + 1,
+                                super::short_clock(&attempt.created_at)
+                            ),
+                        }
                     })
                     .collect()
             })
             .unwrap_or_default();
         if !self.started && !unknown_attempts.is_empty() {
-            let mut panel = column()
-                .id("request-unknown-attempts")
-                .test_support()
-                .p_4()
-                .gap_3()
-                .rounded(px(8.))
-                .border_1()
-                .border_color(theme.danger)
-                .bg(theme.secondary)
-                .child(
-                    div()
-                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                        .text_color(theme.danger)
-                        .child(locale_format!(
-                            cx,
-                            "結果不明の要求が {} 件あります（利用明細を確認してください）",
-                            "{} request(s) with unknown outcomes (acknowledge here to continue)",
-                            unknown_attempts.len()
-                        )),
-                )
-                .child(div().text_size(px(13.)).text_color(theme.muted_foreground).child(
-                    localized(
+            let ack_view = cx.entity();
+            let ack_all_view = cx.entity();
+            let open_activity = Button::new("request-open-activity")
+                .label(localized(
+                    cx,
+                    "入力を残して処理状況を開く / Keep input and open Activity",
+                ))
+                .disabled(frozen)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.persist(cx);
+                    this.session
+                        .update(cx, |session, cx| session.navigate(Route::Activity, cx));
+                }))
+                .into_any_element();
+            let panel = super::render_unknown_attempts_panel(
+                &unknown_attempts,
+                super::UnknownAttemptsPanelConfig {
+                    panel_id: "request-unknown-attempts",
+                    subtitle: Some(localized(
                         cx,
                         "処理状況を別に開かなくても、利用明細を確認したうえでここからマークして送信準備を続行できます。 / Acknowledge here after checking provider usage without opening Activity separately.",
-                    ),
-                ));
-            for (attempt_id, ordinal, created_at, title, kind_label) in &unknown_attempts {
-                let ack_id = attempt_id.clone();
-                panel = panel.child(
-                    row()
-                        .justify_between()
-                        .flex_wrap()
-                        .gap_2()
-                        .p_2()
-                        .rounded(px(6.))
-                        .border_1()
-                        .border_color(theme.border)
-                        .child(div().text_size(px(13.)).child(locale_format!(
-                            cx,
-                            "{title} · {kind_label} · 要求 {} · {}",
-                            "{title} · {kind_label} · request {} · {}",
-                            ordinal + 1,
-                            super::short_clock(created_at)
-                        )))
-                        .child(
-                            Button::new(format!("request-ack-unknown-{attempt_id}"))
-                                .label(localized(
-                                    cx,
-                                    "利用明細を確認した / Acknowledge provider usage",
-                                ))
-                                .disabled(frozen)
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.resolve_unknown(ack_id.clone(), cx)
-                                })),
-                        ),
-                );
-            }
-            let mut actions = row().flex_wrap().gap_2();
-            if unknown_attempts.len() > 1 {
-                actions = actions.child(
-                    Button::new("request-ack-all-unknown")
-                        .primary()
-                        .label(locale_format!(
-                            cx,
-                            "{} 件の利用明細を確認した",
-                            "Acknowledge all {}",
-                            unknown_attempts.len()
-                        ))
-                        .disabled(frozen)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.resolve_all_unknown(provider, cx)
-                        })),
-                );
-            }
-            actions = actions.child(
-                Button::new("request-open-activity")
-                    .label(localized(
-                        cx,
-                        "入力を残して処理状況を開く / Keep input and open Activity",
-                    ))
-                    .disabled(frozen)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.persist(cx);
-                        this.session
-                            .update(cx, |session, cx| session.navigate(Route::Activity, cx));
-                    })),
+                    )),
+                    ack_row_prefix: "request-ack-unknown",
+                    ack_row_label: localized(cx, "利用明細を確認した / Acknowledge provider usage"),
+                    ack_all_id: "request-ack-all-unknown",
+                    show_ack_all: true,
+                    disabled: frozen,
+                    extra_action: Some(open_activity),
+                },
+                move |ack_id, cx| {
+                    ack_view.update(cx, |this, cx| this.resolve_unknown(ack_id, cx));
+                },
+                Some(move |cx: &mut gpui_kit::App| {
+                    ack_all_view.update(cx, |this, cx| this.resolve_all_unknown(provider, cx));
+                }),
+                cx,
             );
-            content = content.child(panel.child(actions));
+            content = content.child(panel);
         }
         let mut blocked_reason = None;
         if let Some(quote) = &self.quote {
@@ -1555,14 +1511,24 @@ impl Render for RequestDialog {
         )
         .child(nav)
         .child(
-            gpui_kit::div()
-                .id("ai-request-scroll")
-                .test_support()
+            div()
+                .relative()
                 .flex_1()
                 .min_h_0()
-                .overflow_y_scroll()
-                .child(header)
-                .child(content),
+                .child(
+                    gpui_kit::div()
+                        .id("ai-request-scroll")
+                        .test_support()
+                        .size_full()
+                        .overflow_y_scroll()
+                        .track_scroll(&self.scroll)
+                        .child(header)
+                        .child(content),
+                )
+                .child(
+                    crate::ui::scrollbar::Scrollbar::vertical("ai-request-scrollbar", &self.scroll)
+                        .view(cx.entity_id()),
+                ),
         )
         .child(footer)
     }

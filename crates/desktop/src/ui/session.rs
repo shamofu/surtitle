@@ -119,6 +119,7 @@ pub(crate) enum Route {
 }
 
 #[derive(Debug, Clone)]
+#[allow(dead_code)]
 pub(crate) enum UiEvent {
     CloseStudyAi,
     PrepareCandidate(CandidateRequest),
@@ -159,6 +160,19 @@ pub(crate) enum UiEvent {
         language: Option<String>,
         media_id: Option<String>,
     },
+    OpenImport,
+    OpenCardEditor(Option<String>),
+    OpenSourceEditor {
+        key: crate::ui::source_editors::SourceKey,
+        kind: String,
+    },
+    OpenConfirm(crate::ui::modals::ConfirmModal),
+    CloseConfirm,
+    Toast {
+        kind: crate::ui::toasts::ToastKind,
+        title: Option<String>,
+        text: String,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -183,6 +197,7 @@ impl CandidateRequest {
 pub(crate) struct Session {
     pub backend: Backend,
     pub snapshot: Option<Arc<AppSnapshot>>,
+    japanese_while_loading: bool,
     pub player: PlayerState,
     pub error: Option<String>,
     pub preparation: Option<(String, surtitle_ai::PreparationProgress)>,
@@ -193,6 +208,7 @@ pub(crate) struct Session {
     pub study_memo: Option<StudyUiMemo>,
     pub review_return_route: Option<Route>,
     pub review_source: Option<String>,
+    pub(crate) modal_open: bool,
     checkpoint: Option<ChangeCheckpoint>,
     last_event: Option<(String, u64)>,
     refreshing: bool,
@@ -203,9 +219,15 @@ impl EventEmitter<UiEvent> for Session {}
 
 impl Session {
     pub fn new(backend: Backend, cx: &mut Context<Self>) -> Self {
+        let japanese_while_loading = backend
+            .state
+            .settings()
+            .map(|settings| settings.locale == "ja")
+            .unwrap_or(true);
         let mut this = Self {
             backend,
             snapshot: None,
+            japanese_while_loading,
             player: PlayerState::default(),
             error: None,
             preparation: None,
@@ -215,6 +237,7 @@ impl Session {
             study_memo: None,
             review_return_route: None,
             review_source: None,
+            modal_open: false,
             checkpoint: None,
             last_event: None,
             refreshing: false,
@@ -230,7 +253,9 @@ impl Session {
         if self
             .snapshot
             .as_ref()
-            .is_none_or(|snapshot| snapshot.settings.locale == "ja")
+            .map_or(self.japanese_while_loading, |snapshot| {
+                snapshot.settings.locale == "ja"
+            })
         {
             ja
         } else {
@@ -275,6 +300,47 @@ impl Session {
         cx: &mut Context<Self>,
     ) {
         cx.emit(UiEvent::StartReview { language, media_id });
+    }
+    #[allow(dead_code)]
+    pub fn open_import(&mut self, cx: &mut Context<Self>) {
+        cx.emit(UiEvent::OpenImport);
+    }
+    #[allow(dead_code)]
+    pub fn open_card_editor(&mut self, card_id: Option<String>, cx: &mut Context<Self>) {
+        cx.emit(UiEvent::OpenCardEditor(card_id));
+    }
+    #[allow(dead_code)]
+    pub fn open_source_editor(
+        &mut self,
+        key: super::source_editors::SourceKey,
+        kind: impl Into<String>,
+        cx: &mut Context<Self>,
+    ) {
+        cx.emit(UiEvent::OpenSourceEditor {
+            key,
+            kind: kind.into(),
+        });
+    }
+    #[allow(dead_code)]
+    pub fn open_confirm(&mut self, modal: super::modals::ConfirmModal, cx: &mut Context<Self>) {
+        cx.emit(UiEvent::OpenConfirm(modal));
+    }
+    #[allow(dead_code)]
+    pub fn close_confirm(&mut self, cx: &mut Context<Self>) {
+        cx.emit(UiEvent::CloseConfirm);
+    }
+    pub fn toast(
+        &mut self,
+        kind: super::toasts::ToastKind,
+        title: Option<String>,
+        text: impl Into<String>,
+        cx: &mut Context<Self>,
+    ) {
+        cx.emit(UiEvent::Toast {
+            kind,
+            title,
+            text: text.into(),
+        });
     }
     pub fn request_transfer(&mut self, cx: &mut Context<Self>) {
         cx.emit(UiEvent::Transfer);
@@ -329,7 +395,9 @@ impl Session {
         // flag reset. Start the new generation without inheriting that flag.
         self.refreshing = false;
         self.dirty = false;
-        self.snapshot = None;
+        if let Some(snapshot) = self.snapshot.take() {
+            self.japanese_while_loading = snapshot.settings.locale == "ja";
+        }
         self.checkpoint = None;
         self.last_event = None;
         self.error = None;

@@ -8,7 +8,9 @@ use gpui_kit::{
 
 type DisplayArea = (DisplayId, Bounds<Pixels>);
 mod host;
-pub(crate) use host::{activate, close_then, install, on_closed, request_close, set_close_guard};
+#[cfg(test)]
+use host::set_close_guard;
+use host::{install, on_closed, request_close};
 
 struct DialogContent<V: gpui_kit::Render> {
     view: gpui_kit::Entity<V>,
@@ -147,6 +149,7 @@ impl Default for Frame {
     }
 }
 
+#[cfg(feature = "e2e-test")]
 pub(crate) fn options(
     requested: Size<Pixels>,
     minimum: Option<Size<Pixels>>,
@@ -163,7 +166,7 @@ pub(crate) fn options(
     centered_options(requested, minimum, frame, owner, primary)
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, feature = "e2e-test"))]
 fn owner_display(cx: &App) -> Option<DisplayArea> {
     use windows_sys::Win32::{
         Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromWindow},
@@ -185,12 +188,12 @@ fn owner_display(cx: &App) -> Option<DisplayArea> {
         .map(|display| (display.id(), display.visible_bounds()))
 }
 
-#[cfg(not(windows))]
+#[cfg(all(not(windows), feature = "e2e-test"))]
 fn owner_display(_cx: &App) -> Option<DisplayArea> {
     None
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, feature = "e2e-test"))]
 fn native_frame(display: DisplayId) -> Option<Frame> {
     use windows_sys::Win32::{
         Foundation::RECT,
@@ -226,7 +229,7 @@ fn native_frame(display: DisplayId) -> Option<Frame> {
     })
 }
 
-#[cfg(not(windows))]
+#[cfg(all(not(windows), feature = "e2e-test"))]
 fn native_frame(_display: DisplayId) -> Option<Frame> {
     None
 }

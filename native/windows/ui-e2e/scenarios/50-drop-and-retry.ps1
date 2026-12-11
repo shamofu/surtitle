@@ -4,7 +4,9 @@ function Send-UiFileDrop {
     param([string[]]$Files)
     $window = Get-AppWindow
     Set-UiForeground $window
-    $anchor = Wait-Ui -Id library-your-data
+    $anchor = Wait-UiState {
+        (Find-Ui -Id library-your-data) ?? (Find-Ui -Id library-more)
+    } 'a visible Library toolbar drop target'
     $point = $anchor.GetClickablePoint()
     $hit = [Windows.Automation.AutomationElement]::FromPoint($point)
     if ($hit.Current.ProcessId -ne $script:UiApp.Id) { throw 'Library is not visible for the drop.' }
@@ -61,6 +63,7 @@ $originalId = $original.Current.AutomationId
 
 # Clear the completed import rows so the next drop re-validates the existing
 # file against the library. Only the empty file should need a retry.
+if (!(Find-Ui -Id library-add-media)) { Click-Ui -Id library-more }
 Click-Ui -Id library-add-media
 Click-Ui -Id import-clear
 Wait-UiGone -Id 'import-remove-*'

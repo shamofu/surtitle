@@ -249,6 +249,16 @@ function Show-UiTarget {
     $viewport = if ($ViewportId) { Wait-Ui -Id $ViewportId -Root $window }
     $scrollRoot = if ($viewport) { $viewport } else { $window }
     $frame = $window.Current.BoundingRectangle
+    if (!$viewport) {
+        $hwnd = [IntPtr]$window.Current.NativeWindowHandle
+        $client = [SurtitleUiDesktop+Rect]::new()
+        $origin = [SurtitleUiDesktop+Point]::new()
+        if (![SurtitleUiDesktop]::GetClientRect($hwnd, [ref]$client) -or
+            ![SurtitleUiDesktop]::ClientToScreen($hwnd, [ref]$origin)) {
+            throw "Cannot locate the Surtitle client area."
+        }
+        $frame = [Windows.Rect]::new($origin.X, $origin.Y, $client.Right, $client.Bottom)
+    }
     $name = $Element.Current.Name
     for ($step = 0; $step -le 14; $step++) {
         $bounds = $Element.Current.BoundingRectangle
@@ -263,7 +273,7 @@ function Show-UiTarget {
             if (!$frame -or $frame.IsEmpty) { throw "Scroll viewport '$ViewportId' has no bounds." }
             $inside = $frame.Contains($bounds)
         } else {
-            $inside = $center.Y -gt $frame.Top + 32 -and $center.Y -lt $frame.Bottom - 8
+            $inside = $frame.Contains($center)
         }
         if ($inside) {
             $hit = [Windows.Automation.AutomationElement]::FromPoint($center)
@@ -379,12 +389,19 @@ function Get-FileDialog {
     $candidate
 }
 
+function Test-UiFileDialogFieldFocus($Edit, [IntPtr]$Handle) {
+    if ([SurtitleUiDesktop]::GetForegroundWindow() -ne $Handle) { return $false }
+    $focused = [Windows.Automation.AutomationElement]::FocusedElement
+    $focused -and [Windows.Automation.Automation]::Compare($focused, $Edit)
+}
+
 function Complete-FileDialog {
     param([string[]]$Paths, [switch]$Cancel, [switch]$Save)
     $dialog = Wait-UiState { Get-FileDialog } 'the native Windows file dialog'
     if ($Cancel) {
         Click-Ui -Id 2 -Type Button -Root $dialog
     } else {
+        $dialogHandle = [IntPtr]$dialog.Current.NativeWindowHandle
         if (!$Paths -or ($Save -and $Paths.Count -ne 1)) { throw 'Invalid file selection.' }
         foreach ($path in $Paths) {
             if (![IO.Path]::IsPathFullyQualified($path)) { throw "A file dialog needs an absolute path: $path" }
@@ -410,31 +427,36 @@ function Complete-FileDialog {
             }
         } 'the native filename field'
         $text = if ($Paths.Count -eq 1) { $Paths[0] } else { ($Paths | ForEach-Object { '"' + $_ + '"' }) -join ' ' }
-        # A common dialog opened from another owned window need not receive
-        # foreground activation on the runner. Target its UIA edit directly in
-        # that case, never forwarding global keystrokes to a different window.
-        try { $edit.SetFocus() } catch [System.InvalidOperationException] { }
-        $focused = [Windows.Automation.AutomationElement]::FocusedElement
-        $physical = [SurtitleUiDesktop]::ForegroundPid() -eq $script:UiApp.Id -and
-            $focused -and [Windows.Automation.Automation]::Compare($focused, $edit)
-        if ($physical) {
+        $value = $edit.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern)
+        try {
+            $value.SetValue($text)
+        } catch [System.InvalidOperationException], [System.Runtime.InteropServices.COMException] {
+            if (![SurtitleUiDesktop]::IsWindowVisible($dialogHandle)) {
+                throw 'The native file dialog closed before its file name could be set.'
+            }
+            # A provider can refuse to edit the value. Fall back to physical
+            # input only while this exact picker and filename field own focus.
+            $edit.SetFocus()
+            if (!(Test-UiFileDialogFieldFocus $edit $dialogHandle)) { throw }
             Send-UiKeys '^a'
+            if (!(Test-UiFileDialogFieldFocus $edit $dialogHandle)) {
+                throw 'The native filename field lost focus before typing.'
+            }
             [SurtitleUiDesktop]::TypeUnicode($text)
-        } else {
-            $edit.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern).SetValue($text)
         }
         $null = Wait-UiState {
-            $edit.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern).Current.Value -ceq $text
+            if (![SurtitleUiDesktop]::IsWindowVisible($dialogHandle)) {
+                throw 'The native file dialog closed before the selected paths were confirmed.'
+            }
+            $value.Current.Value -ceq $text
         } 'selected paths in the native file name field'
-        $focused = [Windows.Automation.AutomationElement]::FocusedElement
-        if ([SurtitleUiDesktop]::ForegroundPid() -eq $script:UiApp.Id -and
-            $focused -and [Windows.Automation.Automation]::Compare($focused, $edit)) {
+        if (Test-UiFileDialogFieldFocus $edit $dialogHandle) {
             Send-UiKeys '{ENTER}'
         } else {
             # Depending on the shell version IDOK is a Button or SplitButton.
             # Resolve the actual HWND for this specific dialog and dispatch
             # BM_CLICK to that button if its UIA provider omits InvokePattern.
-            $ok = [SurtitleUiDesktop]::GetDlgItem([IntPtr]$dialog.Current.NativeWindowHandle, 1)
+            $ok = [SurtitleUiDesktop]::GetDlgItem($dialogHandle, 1)
             if ($ok -eq [IntPtr]::Zero) { throw 'The native file dialog has no default action.' }
             $button = [Windows.Automation.AutomationElement]::FromHandle($ok)
             if ($button.Current.ProcessId -ne $script:UiApp.Id -or ![SurtitleUiDesktop]::IsWindowEnabled($ok)) {

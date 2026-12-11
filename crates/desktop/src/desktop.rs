@@ -2,6 +2,7 @@
 use anyhow::{Context, Result, ensure};
 use std::path::{Path, PathBuf};
 
+#[cfg(any(test, feature = "e2e-test"))]
 pub(crate) mod dialog;
 mod geometry;
 #[cfg(windows)]

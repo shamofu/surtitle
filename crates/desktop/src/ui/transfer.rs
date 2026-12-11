@@ -1,9 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Owned native backup/export dialog. The root owns the combined save barrier.
+//! Backup and export modal. The root owns the combined save barrier.
 use super::{
     DesktopView,
+    scrollbar::Scrollbar,
     session::{Session, run},
-    style::{SegmentedControl, SegmentedOption, button, column, compact_button, muted, row, title},
+    style::{
+        RADIUS_MD, SegmentedControl, SegmentedOption, button, column, compact_button, dialog_title,
+        muted, row, surfaces,
+    },
 };
 use crate::{
     application::transfer::{RestorePreview, RestoreResult},
@@ -16,8 +20,8 @@ use gpui_kit::component::{
     ActiveTheme, Disableable, Icon, Sizable, alert::Alert, button::ButtonVariants, radio::Radio,
 };
 use gpui_kit::{
-    AnyWindowHandle, AppContext, Axis, Context, Entity, WeakEntity, Window, div, prelude::*, px,
-    size,
+    AnyWindowHandle, AppContext, Axis, Context, Entity, ScrollHandle, WeakEntity, Window, div,
+    prelude::*, px,
 };
 
 pub(crate) enum Request {
@@ -38,24 +42,11 @@ pub(crate) fn open(
     owner: WeakEntity<DesktopView>,
     session: Entity<Session>,
     media_id: Option<String>,
-    main_window: AnyWindowHandle,
+    window: &mut Window,
     cx: &mut gpui_kit::App,
-) -> anyhow::Result<(AnyWindowHandle, Entity<TransferDialog>)> {
-    let ja = session.read(cx).text("ja", "en") == "ja";
-    let t = move |ja_text: &'static str, en_text: &'static str| if ja { ja_text } else { en_text };
-    crate::desktop::dialog::open_window(
-        gpui_kit::WindowOptions {
-            titlebar: Some(gpui_kit::TitlebarOptions {
-                title: Some(t("Surtitle · 学習データ", "Surtitle · Learning data").into()),
-                ..Default::default()
-            }),
-            ..crate::desktop::dialog::options(size(px(720.), px(640.)), None, cx)
-        },
-        cx,
-        move |window, cx| {
-            cx.new(|cx| TransferDialog::new(owner, session, media_id, main_window, window, cx))
-        },
-    )
+) -> Entity<TransferDialog> {
+    let main_window = window.window_handle();
+    cx.new(|cx| TransferDialog::new(owner, session, media_id, main_window, cx))
 }
 
 pub(crate) struct TransferDialog {
@@ -72,6 +63,7 @@ pub(crate) struct TransferDialog {
     restored: Option<Vec<String>>,
     error: Option<String>,
     cancelled: bool,
+    scroll: ScrollHandle,
 }
 impl TransferDialog {
     fn new(
@@ -79,13 +71,8 @@ impl TransferDialog {
         session: Entity<Session>,
         media_id: Option<String>,
         main_window: AnyWindowHandle,
-        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let weak = cx.entity().downgrade();
-        crate::desktop::dialog::set_close_guard(window, cx, move |_, cx| {
-            weak.update(cx, |this, _| !this.busy).unwrap_or(true)
-        });
         cx.on_release(|this, cx| {
             if let Some(preview) = this.preview.take() {
                 let backend = this.session.read(cx).backend.clone();
@@ -110,7 +97,11 @@ impl TransferDialog {
             restored: None,
             error: None,
             cancelled: false,
+            scroll: ScrollHandle::new(),
         }
+    }
+    pub(in crate::ui) fn can_close(&self) -> bool {
+        !self.busy
     }
     fn choose(&mut self, cx: &mut Context<Self>) {
         if self.busy {
@@ -175,17 +166,52 @@ impl TransferDialog {
         cx.notify();
     }
     pub fn finish(&mut self, result: Result<Outcome, String>, cx: &mut Context<Self>) {
+        use super::toasts::ToastKind;
         self.busy = false;
-        match result {
+        let notification = match result {
             Ok(Outcome::Exported(paths)) => {
                 self.cancelled = paths.is_empty();
                 self.paths = paths;
+                (!self.cancelled).then_some((
+                    ToastKind::Success,
+                    "書き出しました",
+                    "Export complete",
+                ))
             }
             Ok(Outcome::Restored(result)) => {
                 self.preview = None;
+                self.media_id = None;
+                self.format = "zip";
+                self.paths.clear();
+                let notification = if result.warnings.is_empty() {
+                    (
+                        ToastKind::Success,
+                        "バックアップを復元しました",
+                        "Backup restored",
+                    )
+                } else {
+                    (
+                        ToastKind::Warning,
+                        "復元しました。確認が必要な項目があります",
+                        "Backup restored with warnings",
+                    )
+                };
                 self.restored = Some(result.warnings);
+                Some(notification)
             }
-            Err(error) => self.error = Some(error),
+            Err(error) => {
+                self.error = Some(error);
+                Some((
+                    ToastKind::Error,
+                    "処理を完了できませんでした",
+                    "Transfer failed",
+                ))
+            }
+        };
+        if let Some((kind, ja, en)) = notification {
+            self.session.update(cx, |session, cx| {
+                session.toast(kind, None, session.text(ja, en), cx);
+            });
         }
         cx.notify();
     }
@@ -193,7 +219,9 @@ impl TransferDialog {
 impl Render for TransferDialog {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let ja = self.session.read(cx).text("ja", "en") == "ja";
-        let wide = window.viewport_size().width >= px(600.);
+        let modal_width = (window.viewport_size().width - px(48.)).min(px(720.));
+        let wide = modal_width >= px(520.);
+        let tokens = surfaces(cx);
         let t =
             move |ja_text: &'static str, en_text: &'static str| if ja { ja_text } else { en_text };
         let tab_enter = if self.tab_generation == 0 {
@@ -207,45 +235,75 @@ impl Render for TransferDialog {
                 cx,
             )
         };
+        let header_title = t("学習データを持ち運ぶ", "Take your learning with you");
         column()
             .id("data-transfer")
             .size_full()
-            .overflow_y_scroll()
-            .p_6()
-            .gap_4()
-            .bg(cx.theme().background)
+            .min_h(px(0.))
+            .min_w(px(0.))
+            .gap_0()
+            .bg(tokens.flyout)
             .text_color(cx.theme().foreground)
-            .child(title("transfer-title", t(
-                "学習データを持ち運ぶ",
-                "Take your learning with you",
-            )))
-            .child({
-                let owner = cx.entity().downgrade();
-                SegmentedControl::new("transfer-mode")
-                    .self_start()
-                    .options([
-                        SegmentedOption::new("export-tab", t("書き出す", "Export")),
-                        SegmentedOption::new("restore-tab", t("復元する", "Restore")),
-                    ])
-                    .selected_index(Some(usize::from(self.restore_tab)))
-                    .disabled(self.busy)
-                    .accessibility_label(t("書き出し・復元の切替", "Switch export or restore"))
-                    .on_select(move |ix, _, cx| {
-                        let _ = owner.update(cx, |this, cx| {
-                            let next = ix == 1;
-                            if this.restore_tab != next {
-                                this.restore_tab = next;
-                                this.tab_generation = this.tab_generation.wrapping_add(1);
-                                cx.notify();
-                            }
-                        });
-                    })
-            })
-            .child(super::motion_controls::entrance_lift(
+            .child(
                 column()
-                    .w_full()
-                    .gap_4()
-                    .when(!self.restore_tab, |body| {
+                    .flex_shrink_0()
+                    .px_6()
+                    .pt_5()
+                    .pb_4()
+                    .gap_3()
+                    .border_b_1()
+                    .border_color(tokens.flyout_border)
+                    .child(
+                        dialog_title(header_title)
+                            .id("transfer-title")
+                            .role(Role::Heading)
+                            .aria_level(1)
+                            .aria_label(header_title),
+                    )
+                    .child({
+                        let owner = cx.entity().downgrade();
+                        SegmentedControl::new("transfer-mode")
+                            .self_start()
+                            .options([
+                                SegmentedOption::new("export-tab", t("書き出す", "Export")),
+                                SegmentedOption::new("restore-tab", t("復元する", "Restore")),
+                            ])
+                            .selected_index(Some(usize::from(self.restore_tab)))
+                            .disabled(self.busy)
+                            .accessibility_label(t("書き出し・復元の切替", "Switch export or restore"))
+                            .on_select(move |ix, _, cx| {
+                                let _ = owner.update(cx, |this, cx| {
+                                    let next = ix == 1;
+                                    if this.restore_tab != next {
+                                        this.restore_tab = next;
+                                        this.tab_generation = this.tab_generation.wrapping_add(1);
+                                        cx.notify();
+                                    }
+                                });
+                            })
+                    }),
+            )
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .min_w(px(0.))
+                    .child(
+                        column()
+                            .id("transfer-scroll")
+                            .size_full()
+                            .min_w(px(0.))
+                            .overflow_y_scroll()
+                            .track_scroll(&self.scroll)
+                            .p_6()
+                            .gap_4()
+                            .child(super::motion_controls::entrance_lift(
+                                column()
+                                    .w_full()
+                                    .min_w(px(0.))
+                                    .gap_4()
+                                    .when(!self.restore_tab, |body| {
                 let full_formats = [
                     (
                         "zip",
@@ -432,57 +490,77 @@ impl Render for TransferDialog {
             }),
                 tab_enter,
                 6.,
-            ))
-            .child(
-                column()
-                    .id("transfer-status")
-                    .min_h(px(48.))
-                    .flex_shrink_0()
-                    .gap_1()
-                    .when(self.busy, |body| {
-                        body.child(muted(t(
-                            "保存と処理が完了するまでお待ちください。",
-                            "Waiting for saving and processing to finish.",
-                        )))
-                    })
-                    .when(self.cancelled, |body| {
-                        body.child(muted(t("キャンセルしました。", "Cancelled.")))
-                    })
-                    .when_some(self.error.clone(), |body, error| {
-                        let danger = cx.theme().danger;
-                        body.child(
-                            row()
-                                .id("transfer-error")
-                                .test_support()
-                                .role(Role::Alert)
-                                .accessibility_id("transfer-error")
-                                .aria_label(error.clone())
-                                .w_full()
-                                .min_w_0()
-                                .items_start()
-                                .gap_2()
-                                .p_3()
-                                .rounded(cx.theme().radius)
-                                .border_1()
-                                .border_color(danger.opacity(0.35))
-                                .bg(danger.opacity(0.06))
-                                .text_color(danger)
-                                .text_sm()
-                                .child(Icon::new(IconName::CircleX).size_4().flex_shrink_0())
-                                .child(div().flex_1().min_w_0().whitespace_normal().child(error)),
-                        )
-                    }),
+            )),
+                    )
+                    .child(Scrollbar::vertical("transfer-scrollbar", &self.scroll)),
             )
             .child(
-                row().justify_end().child(
-                    button("close-transfer")
-                        .accessibility_id("close-transfer")
-                        .label(t("閉じる", "Close"))
-                        .disabled(self.busy)
-                        .on_click(|_, window, cx| {
-                            crate::desktop::dialog::request_close(window, cx);
-                        }),
-                ),
+                column()
+                    .flex_shrink_0()
+                    .min_w(px(0.))
+                    .px_6()
+                    .py_4()
+                    .gap_3()
+                    .border_t_1()
+                    .border_color(tokens.flyout_border)
+                    .child(
+                        column()
+                            .id("transfer-status")
+                            .min_h(px(36.))
+                            .min_w(px(0.))
+                            .flex_shrink_0()
+                            .gap_1()
+                            .when(self.busy, |body| {
+                                body.child(muted(t(
+                                    "保存と処理が完了するまでお待ちください。",
+                                    "Waiting for saving and processing to finish.",
+                                )))
+                            })
+                            .when(self.cancelled, |body| {
+                                body.child(muted(t("キャンセルしました。", "Cancelled.")))
+                            })
+                            .when_some(self.error.clone(), |body, error| {
+                                let danger = cx.theme().danger;
+                                body.child(
+                                    row()
+                                        .id("transfer-error")
+                                        .test_support()
+                                        .role(Role::Alert)
+                                        .accessibility_id("transfer-error")
+                                        .aria_label(error.clone())
+                                        .w_full()
+                                        .min_w_0()
+                                        .items_start()
+                                        .gap_2()
+                                        .p_3()
+                                        .rounded(px(RADIUS_MD))
+                                        .border_1()
+                                        .border_color(danger)
+                                        .bg(tokens.card)
+                                        .text_color(danger)
+                                        .text_sm()
+                                        .child(Icon::new(IconName::CircleX).size_4().flex_shrink_0())
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .whitespace_normal()
+                                                .child(error),
+                                        ),
+                                )
+                            }),
+                    )
+                    .child(
+                        row().justify_end().child(
+                            button("close-transfer")
+                                .accessibility_id("close-transfer")
+                                .label(t("閉じる", "Close"))
+                                .disabled(self.busy)
+                                .on_click(|_, window, cx| {
+                                    crate::ui::modals::request_close(window, cx);
+                                }),
+                        ),
+                    ),
             )
     }
 }

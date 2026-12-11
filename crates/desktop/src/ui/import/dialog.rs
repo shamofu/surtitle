@@ -10,7 +10,8 @@ use gpui_kit::component::{
     input::{Input, InputEditsEvent, InputState},
 };
 use gpui_kit::{
-    AppContext, Context, Entity, ExternalPaths, Subscription, Window, div, prelude::*, px,
+    AppContext, Context, Entity, ExternalPaths, ScrollHandle, Subscription, Window, div,
+    prelude::*, px,
 };
 use std::collections::BTreeMap;
 
@@ -41,6 +42,7 @@ pub(crate) struct ImportDialog {
     subscriptions: Vec<Subscription>,
     watch_path: std::sync::Arc<std::sync::Mutex<Option<String>>>,
     language_options: bool,
+    scroll: ScrollHandle,
 }
 impl ImportDialog {
     pub(super) fn new(
@@ -136,9 +138,22 @@ impl ImportDialog {
             subscriptions,
             watch_path: Default::default(),
             language_options: false,
+            scroll: ScrollHandle::new(),
         };
         this.sync(window, cx);
         this
+    }
+    pub(in crate::ui) fn can_close(&self, cx: &gpui_kit::App) -> bool {
+        let flush = self.workspace.read(cx).flush();
+        self.session
+            .read(cx)
+            .backend
+            .host
+            .runtime()
+            .spawn(async move {
+                let _ = flush.await;
+            });
+        true
     }
     pub(super) fn watch_files(
         &mut self,
@@ -201,7 +216,7 @@ impl ImportDialog {
         {
             *target = None;
             let session = self.session.clone();
-            crate::desktop::dialog::close_then(window, cx, move |cx| {
+            crate::ui::modals::close_then(window, cx, move |cx| {
                 session.update(cx, |session, cx| session.navigate(Route::Study(media), cx));
             });
         }
@@ -282,11 +297,12 @@ impl Render for ImportDialog {
                 )
             })
             .count();
-        column().id("import-dialog").size_full().p_5().bg(cx.theme().background).text_color(cx.theme().foreground)
+        let tokens = surfaces(cx);
+        column().id("import-dialog").size_full().min_h(px(0.)).min_w(px(0.)).p_5().bg(tokens.flyout).text_color(cx.theme().foreground)
             .border_2().border_color(cx.theme().transparent)
             .drag_over::<ExternalPaths>(|style, _, _, cx| style.border_2().border_color(cx.theme().primary))
             .on_drop(cx.listener(|this,paths:&ExternalPaths,_,cx|{this.workspace.update(cx,|workspace,cx|workspace.add(paths.paths().iter().map(|path|path.to_string_lossy().into_owned()).collect(),true,cx));}))
-            .child(title("import-title", t("作品を追加","Add video or audio")))
+            .child(dialog_title(t("作品を追加","Add video or audio")).id("import-title").role(gpui_kit::accesskit::Role::Heading).aria_level(1).aria_label(t("作品を追加","Add video or audio")))
             .child(muted(t("取り込みだけでは AI を実行しません。画面を閉じても取り込みと入力の保存は続きます。","Importing does not run AI. Work and autosave continue when this dialog closes.")))
 
             .child(row().flex_wrap()
@@ -391,13 +407,13 @@ impl Render for ImportDialog {
                 window,
                 cx,
             ))
-            .child(column().id("import-rows").flex_1().min_h(px(0.)).overflow_y_scroll().gap_2()
+            .child(div().relative().flex_1().min_h(px(0.)).child(column().id("import-rows").size_full().overflow_y_scroll().track_scroll(&self.scroll).gap_2()
                 .when(view.rows.is_empty(),|body|body.child(muted(t("追加するローカルファイルを選択してください。","Choose local files to add."))))
                 .children(view.rows.iter().map(|item|{
                     let id=item.id;let status=match item.status {Status::Checking|Status::Validating=>t("ファイルを確認中…","Checking file…"),Status::Ready=>t("タイトルを確認し、下のボタンで追加","Review title, then add below"),Status::Queued|Status::Importing=>t("追加中…","Adding…"),Status::Imported=>t("追加しました","Added"),Status::Existing=>t("追加済み（既存の作品を維持）","Already in library · original preserved"),Status::Invalid=>t("読み込めないファイルです","This file cannot be imported"),Status::Failed=>t("追加できませんでした","Import failed")};
                     let status_message = format!("{status}{}", item.reason.as_ref().map(|reason| format!(" · {}", reason_text(reason, ja))).unwrap_or_default());
                     let media=item.media_id.clone();let title_input=self.titles.get(&id).map(|binding|binding.state.clone());
-                    column().id(("import-row",id as usize)).test_support().flex_shrink_0().p_3().gap_1().bg(cx.theme().background).border_1().border_color(cx.theme().border)
+                    column().id(("import-row",id as usize)).test_support().flex_shrink_0().p_3().gap_1().rounded(px(RADIUS_SM)).bg(tokens.card).border_1().border_color(tokens.card_border)
                         .child(row().justify_between().child(div().font_semibold().child(file_name(&item.input_path)))
                             .child(compact_button(("remove-import",id as usize)).label(t("一覧から外す","Remove from list")).accessibility_id(format!("import-remove-{id}")).disabled(disabled||busy)
                                 .on_click(cx.listener(move|this,_,_,cx|{this.workspace.update(cx,|workspace,cx|workspace.remove(id,cx));}))))
@@ -407,8 +423,9 @@ impl Render for ImportDialog {
                             .child(div().id(("import-file-status", id as usize)).role(gpui_kit::accesskit::Role::Label).accessibility_id(format!("import-status-{id}")).aria_value(status_message.clone()).child(muted(status_message)))
                             .when_some(item.error.as_deref(),|body,error|body.child(div().text_color(cx.theme().danger).child(error_text(error, ja)))))
                         .child(div().h(px(36.)).children(media.map(|media|compact_button(("open-import",id as usize)).label(t("開く","Open")).accessibility_id(format!("import-open-{id}")).disabled(disabled)
-                            .on_click(cx.listener(move|this,_,window,cx|{let session=this.session.clone();let media=media.clone();crate::desktop::dialog::close_then(window,cx,move|cx|{session.update(cx,|session,cx|session.navigate(Route::Study(media),cx));});})))))
+                            .on_click(cx.listener(move|this,_,window,cx|{let session=this.session.clone();let media=media.clone();crate::ui::modals::close_then(window,cx,move|cx|{session.update(cx,|session,cx|session.navigate(Route::Study(media),cx));});})))))
                 })))
+                .child(crate::ui::scrollbar::Scrollbar::vertical("import-rows-scrollbar", &self.scroll)))
             .when(!view.rows.is_empty(), |body| {
                 body.child(muted(if busy {
                     format!("{}  {completed} / {}", t("ファイルを追加中", "Adding files"), view.rows.len())
@@ -419,7 +436,7 @@ impl Render for ImportDialog {
             .child(div().id("import-error").flex_shrink_0().min_w_0()
                 .children(view.error.as_deref().map(|error|div().text_color(cx.theme().danger).child(error_text(error, ja)))))
             .child(row().justify_between()
-                .child(button("close-import").label(t("閉じる","Close")).accessibility_id("import-close").on_click(|_,window,cx| { crate::desktop::dialog::request_close(window,cx); }))
+                .child(button("close-import").label(t("閉じる","Close")).accessibility_id("import-close").on_click(|_,window,cx| { crate::ui::modals::request_close(window,cx); }))
                 .child(row()
                     .when(view.retryable, |actions| {
                         actions.child(button("retry-import").label(t("保存・失敗したファイルを再試行","Retry saving or failed files")).accessibility_id("import-retry")

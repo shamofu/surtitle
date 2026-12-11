@@ -181,6 +181,24 @@ fn apply_window_icons(hwnd: HWND) {
         }
     }
 }
+fn disable_dwm_border(hwnd: HWND) {
+    use windows_sys::Win32::Graphics::Dwm::{
+        DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DwmSetWindowAttribute,
+    };
+    // DWM's one-pixel border overlaps the first row of our custom caption.
+    let color = DWMWA_COLOR_NONE;
+    let result = unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_BORDER_COLOR as u32,
+            (&raw const color).cast(),
+            std::mem::size_of_val(&color) as u32,
+        )
+    };
+    if result < 0 {
+        eprintln!("Could not disable the native window border: {result}");
+    }
+}
 pub(super) fn set_caption_theme(window: &Window, dark: bool) -> Result<()> {
     use windows_sys::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
     let hwnd = native_handle(window)?;
@@ -259,6 +277,60 @@ fn environment(hwnd: HWND, previous: Option<Placement>) -> Result<Environment> {
     })
 }
 
+fn frame_from_rectangles(outer: &RECT, client: &RECT, scale: f64) -> PhysicalSize<u32> {
+    let outer_w = i64::from(outer.right) - i64::from(outer.left);
+    let outer_h = i64::from(outer.bottom) - i64::from(outer.top);
+    let client_w = i64::from(client.right) - i64::from(client.left);
+    let client_h = i64::from(client.bottom) - i64::from(client.top);
+    PhysicalSize::new(
+        (((outer_w - client_w) as f64) * scale).round().max(0.) as u32,
+        (((outer_h - client_h) as f64) * scale).round().max(0.) as u32,
+    )
+}
+
+fn plan_window_bounds(
+    area: Environment,
+    requested: PhysicalSize<u32>,
+    position: PhysicalPosition<i32>,
+    frame: PhysicalSize<u32>,
+    insets: geometry::Insets,
+) -> geometry::Fit {
+    geometry::plan(
+        area,
+        requested,
+        PhysicalSize::new(
+            requested.width.saturating_add(frame.width),
+            requested.height.saturating_add(frame.height),
+        ),
+        position,
+        insets,
+    )
+}
+
+fn set_window_pos(
+    hwnd: HWND,
+    position: PhysicalPosition<i32>,
+    client_size: PhysicalSize<u32>,
+    frame: PhysicalSize<u32>,
+) -> Result<()> {
+    ensure!(
+        unsafe {
+            SetWindowPos(
+                hwnd,
+                std::ptr::null_mut(),
+                position.x,
+                position.y,
+                client_size.width.saturating_add(frame.width) as i32,
+                client_size.height.saturating_add(frame.height) as i32,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            )
+        } != 0,
+        "Could not fit the window: {}",
+        std::io::Error::last_os_error()
+    );
+    Ok(())
+}
+
 fn apply_geometry(
     window: &mut Window,
     area: Environment,
@@ -267,41 +339,34 @@ fn apply_geometry(
     cx: &mut App,
 ) -> Result<()> {
     let hwnd = native_handle(window)?;
+    let initial_scale = window_scale(hwnd);
     let (outer, client) = rectangles(hwnd)?;
-    let frame_scale = area.scale / window_scale(hwnd);
-    let frame = PhysicalSize::new(
-        ((outer.right - outer.left - client.right + client.left) as f64 * frame_scale)
-            .round()
-            .max(0.) as u32,
-        ((outer.bottom - outer.top - client.bottom + client.top) as f64 * frame_scale)
-            .round()
-            .max(0.) as u32,
-    );
-    let fitted = geometry::plan(
+    let frame_scale = area.scale / initial_scale;
+    let frame = frame_from_rectangles(&outer, &client, frame_scale);
+    let fitted = plan_window_bounds(
         area,
         requested,
-        PhysicalSize::new(
-            requested.width + frame.width,
-            requested.height + frame.height,
-        ),
         position,
+        frame,
         native::insets(hwnd).scaled(frame_scale),
     );
-    ensure!(
-        unsafe {
-            SetWindowPos(
-                hwnd,
-                std::ptr::null_mut(),
-                fitted.position.x,
-                fitted.position.y,
-                (fitted.size.width + frame.width) as i32,
-                (fitted.size.height + frame.height) as i32,
-                SWP_NOZORDER | SWP_NOACTIVATE,
-            )
-        } != 0,
-        "Could not fit the window: {}",
-        std::io::Error::last_os_error()
-    );
+    set_window_pos(hwnd, fitted.position, fitted.size, frame)?;
+    // Crossing monitors during restore can emit WM_DPICHANGED synchronously
+    // inside SetWindowPos; re-measure target-DPI frame and re-apply once.
+    let current_scale = window_scale(hwnd);
+    if (current_scale - initial_scale).abs() > 1e-6 {
+        let (outer, client) = rectangles(hwnd)?;
+        let target_scale = area.scale / current_scale;
+        let frame = frame_from_rectangles(&outer, &client, target_scale);
+        let fitted = plan_window_bounds(
+            area,
+            requested,
+            fitted.position,
+            frame,
+            native::insets(hwnd).scaled(target_scale),
+        );
+        set_window_pos(hwnd, fitted.position, fitted.size, frame)?;
+    }
     // SetWindowPos synchronously sends WM_SIZE while this Window/App is borrowed.
     // The backend updates its size, but GPUI's reentrant resize callback cannot
     // borrow App again. Read that updated size here before the next layout.
@@ -493,6 +558,7 @@ pub(super) fn run() -> Result<()> {
                         window_bounds: Some(WindowBounds::Windowed(bounds)),
                         titlebar: Some(gpui_kit::TitlebarOptions {
                             title: Some(crate::startup::identity().product_name.into()),
+                            appears_transparent: true,
                             ..Default::default()
                         }),
                         app_id: Some(crate::startup::identity().identifier.into()),
@@ -506,6 +572,7 @@ pub(super) fn run() -> Result<()> {
                         let setup = (|| -> Result<()> {
                             let hwnd = native_handle(window)?;
                             apply_window_icons(hwnd);
+                            disable_dwm_border(hwnd);
                             // DComp puts GPUI above the video child. Keep the
                             // opaque parent backing paintable beneath that child.
                             native::install_hwnd(hwnd)?;
@@ -620,4 +687,101 @@ pub(super) fn run() -> Result<()> {
         return Err(error);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        Environment, PhysicalPosition, PhysicalSize, RECT, frame_from_rectangles, geometry,
+        plan_window_bounds,
+    };
+
+    #[test]
+    fn transparent_titlebar_multi_dpi_frame_and_restore_geometry() {
+        for (scale, border, inset) in [
+            (1.0_f64, 8, 7),
+            (1.25_f64, 10, 9),
+            (1.5_f64, 12, 11),
+            (2.0_f64, 16, 14),
+        ] {
+            // Transparent titlebar keeps client.top flush with outer.top; only
+            // left, right, and bottom resize borders contribute to outer - client.
+            let client_w = (1440.0_f64 * scale).round() as i32;
+            let client_h = (900.0_f64 * scale).round() as i32;
+            let outer = RECT {
+                left: 100 - border,
+                top: 100,
+                right: 100 + client_w + border,
+                bottom: 100 + client_h + border,
+            };
+            let client = RECT {
+                left: 0,
+                top: 0,
+                right: client_w,
+                bottom: client_h,
+            };
+            let frame = frame_from_rectangles(&outer, &client, 1.0);
+            assert_eq!(
+                frame,
+                PhysicalSize::new((border * 2) as u32, border as u32),
+                "scale {scale}"
+            );
+
+            // Cross-DPI scaling from 1.0 base rectangles matches the target DPI frame.
+            let base_outer = RECT {
+                left: -8,
+                top: 0,
+                right: 1440 + 8,
+                bottom: 900 + 8,
+            };
+            let base_client = RECT {
+                left: 0,
+                top: 0,
+                right: 1440,
+                bottom: 900,
+            };
+            assert_eq!(
+                frame_from_rectangles(&base_outer, &base_client, scale),
+                frame,
+                "cross-DPI scale {scale}"
+            );
+
+            let area = Environment {
+                origin: PhysicalPosition::new(0, 0),
+                size: PhysicalSize::new(
+                    (1920.0_f64 * scale).round() as u32,
+                    (1040.0_f64 * scale).round() as u32,
+                ),
+                scale,
+            };
+            let insets = geometry::Insets {
+                left: inset,
+                top: 0,
+                right: inset,
+                bottom: inset,
+            };
+            let requested = PhysicalSize::new(client_w as u32, client_h as u32);
+            let fit = plan_window_bounds(
+                area,
+                requested,
+                PhysicalPosition::new(-(inset as i32), 0),
+                frame,
+                insets,
+            );
+            assert_eq!(fit.size, requested, "scale {scale}");
+            assert_eq!(
+                fit.position,
+                PhysicalPosition::new(-(inset as i32), 0),
+                "top edge must align flush at origin.y with zero OS caption inset (scale {scale})"
+            );
+            assert_eq!(
+                fit.minimum,
+                PhysicalSize::new(
+                    (840.0 * scale).floor() as u32,
+                    (443.0 * scale).floor() as u32,
+                ),
+                "scale {scale}"
+            );
+        }
+    }
 }

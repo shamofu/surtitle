@@ -9,6 +9,8 @@ pub(crate) const EXIT: Duration = Duration::from_millis(190);
 pub(crate) const PANEL: Duration = Duration::from_millis(260);
 pub(crate) const DISCLOSE_ENTER: Duration = Duration::from_millis(240);
 pub(crate) const DISCLOSE_EXIT: Duration = Duration::from_millis(180);
+pub(crate) const UNROLL_OPEN: Duration = Duration::from_millis(167);
+pub(crate) const UNROLL_CLOSE: Duration = Duration::from_millis(83);
 pub(crate) const PROGRESS: Duration = Duration::from_millis(160);
 pub(crate) const COLOR: Duration = Duration::from_millis(160);
 pub(crate) const ENTRANCE: Duration = Duration::from_millis(200);
@@ -26,6 +28,9 @@ pub(crate) fn exiting_easing() -> Easing {
 }
 pub(crate) fn resizing_easing() -> Easing {
     Easing::cubic_bezier(0.65, 0., 0.35, 1.).unwrap()
+}
+pub(crate) fn linear_easing() -> Easing {
+    Easing::Linear
 }
 
 pub(crate) fn enter(duration: Duration) -> Transition {

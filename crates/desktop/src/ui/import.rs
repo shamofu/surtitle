@@ -12,7 +12,7 @@ use std::{collections::BTreeMap, sync::Arc, time::Duration};
 use surtitle_core::workspace::{ArchiveUiDraft, SaveUiDraft, UiDraft};
 
 mod dialog;
-mod languages;
+use super::languages;
 mod workspace;
 pub(super) use dialog::ImportDialog;
 pub(in crate::ui) use dialog::error_text;
@@ -126,7 +126,8 @@ pub(super) struct ImportWorkspace {
 pub(super) struct WatchFiles(pub Option<Vec<String>>);
 impl gpui_kit::EventEmitter<WatchFiles> for ImportWorkspace {}
 impl ImportWorkspace {
-    pub fn new(backend: Backend, cx: &mut Context<Self>) -> Self {
+    pub fn new(session: Entity<Session>, cx: &mut Context<Self>) -> Self {
+        let backend = session.read(cx).backend.clone();
         let shared = Workspace::new(backend.generation.clone());
         backend
             .host
@@ -140,7 +141,19 @@ impl ImportWorkspace {
                     .await;
                 if workspace
                     .update(cx, |workspace, cx| {
-                        let changed = workspace.shared.view().change;
+                        let (changed, added) = workspace.shared.poll_changes();
+                        if added > 0 {
+                            session.update(cx, |session, cx| {
+                                let message = if session.text("ja", "en") == "ja" {
+                                    format!("教材を{added}件追加しました")
+                                } else if added == 1 {
+                                    "Added 1 item to the library".into()
+                                } else {
+                                    format!("Added {added} items to the library")
+                                };
+                                session.toast(super::toasts::ToastKind::Success, None, message, cx);
+                            });
+                        }
                         if previous != changed {
                             previous = changed;
                             cx.notify();
@@ -251,25 +264,8 @@ impl ImportWorkspace {
 pub(super) fn open(
     session: Entity<Session>,
     workspace: Entity<ImportWorkspace>,
+    window: &mut gpui_kit::Window,
     cx: &mut gpui_kit::App,
-) -> anyhow::Result<gpui_kit::AnyWindowHandle> {
-    let title = session
-        .read(cx)
-        .text("Surtitle · 作品を追加", "Surtitle · Add media");
-    crate::desktop::dialog::open_window(
-        gpui_kit::WindowOptions {
-            titlebar: Some(gpui_kit::TitlebarOptions {
-                title: Some(title.into()),
-                ..Default::default()
-            }),
-            ..crate::desktop::dialog::options(
-                gpui_kit::size(gpui_kit::px(850.), gpui_kit::px(720.)),
-                None,
-                cx,
-            )
-        },
-        cx,
-        move |window, cx| cx.new(|cx| ImportDialog::new(session, workspace, window, cx)),
-    )
-    .map(|(window, _)| window)
+) -> Entity<ImportDialog> {
+    cx.new(|cx| ImportDialog::new(session, workspace, window, cx))
 }

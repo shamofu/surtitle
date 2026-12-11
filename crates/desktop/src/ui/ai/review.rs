@@ -15,20 +15,17 @@ use crate::{
     },
     commands,
     ui::{
+        scrollbar::Scrollbar,
         session::{Session, UiEvent, run},
-        style::{column, row},
+        style::{RADIUS_SM, TEXT_CAPTION, column, reading_line_height, row, surfaces},
     },
 };
-use gpui_kit::component::{
-    ActiveTheme, Sizable,
-    button::ButtonVariants,
-    input::{Textarea, TextareaState},
-    progress::Progress,
-};
+use gpui_kit::component::{ActiveTheme, Sizable, button::ButtonVariants, progress::Progress};
 use gpui_kit::{
-    AppContext, Context, Entity, Subscription, WeakEntity, Window, div, prelude::*, px,
+    AppContext, Context, Entity, FontFallbacks, ScrollHandle, SharedString, Subscription,
+    WeakEntity, Window, div, font, prelude::*, px,
 };
-use std::{collections::BTreeMap, future::Future, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, future::Future, rc::Rc, sync::Arc, time::Duration};
 use surtitle_ai::{BoundaryChoice, TranscriptRangeSelection, TranscriptResultReview};
 struct Loaded {
     quote: AiQuote,
@@ -48,6 +45,19 @@ struct BoundCandidate {
     cues: Vec<surtitle_core::SubtitleSegment>,
     media_signature: String,
 }
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum SavedTranslationPart {
+    Summary,
+    Cue(usize),
+    Footer,
+}
+
+#[derive(Clone, Copy)]
+struct SavedTranslationRow {
+    result: usize,
+    part: SavedTranslationPart,
+}
 impl std::ops::Deref for BoundCandidate {
     type Target = VocabularyCandidate;
     fn deref(&self) -> &Self::Target {
@@ -62,7 +72,18 @@ pub(super) struct ReviewDialog {
     job: String,
     stage: Option<super::WorkStage>,
     source_media: Option<String>,
-    result_page: usize,
+    scroll: ScrollHandle,
+    saved_list: gpui_kit::ListState,
+    saved_keys: Vec<(u32, SavedTranslationPart)>,
+    saved_rows: Vec<SavedTranslationRow>,
+    #[cfg(all(test, feature = "e2e-test"))]
+    rendered_saved_rows: Rc<std::cell::Cell<usize>>,
+    candidates_list: gpui_kit::ListState,
+    candidates_keys: Vec<String>,
+    candidate_indices: Rc<[usize]>,
+    segments_list: gpui_kit::ListState,
+    segments_keys: Vec<String>,
+    list_japanese: bool,
     quote: Option<Arc<AiQuote>>,
     pending_quote: Option<Arc<AiQuote>>,
     refresh_pending: bool,
@@ -73,7 +94,8 @@ pub(super) struct ReviewDialog {
     review: Option<Arc<TranscriptReview>>,
     runtime: Option<crate::application::ai::runtime::RuntimeSnapshot>,
     details: BTreeMap<u32, TranscriptResultReview>,
-    evidence: Option<(u32, Entity<TextareaState>)>,
+    evidence: Option<(u32, SharedString)>,
+    evidence_scroll: ScrollHandle,
     pending_evidence: Option<(u32, String)>,
     forms: BTreeMap<String, Entity<ManualForm>>,
     selected: Option<String>,
@@ -121,6 +143,7 @@ impl ReviewDialog {
         cx: &mut Context<Self>,
     ) -> Self {
         let generation = store.generation();
+        let list_japanese = session.read(cx).text("ja", "en") == "ja";
         let observed = cx.observe(&session, |_, _, cx| cx.notify());
         let changed = cx.subscribe(&session, |this, _, event: &UiEvent, cx| {
             use crate::application::changes::ChangeDomain;
@@ -151,7 +174,18 @@ impl ReviewDialog {
             job,
             stage: None,
             source_media: None,
-            result_page: 0,
+            scroll: ScrollHandle::new(),
+            saved_list: gpui_kit::ListState::new(0, gpui_kit::ListAlignment::Top, px(600.)),
+            saved_keys: Vec::new(),
+            saved_rows: Vec::new(),
+            #[cfg(all(test, feature = "e2e-test"))]
+            rendered_saved_rows: Default::default(),
+            candidates_list: gpui_kit::ListState::new(0, gpui_kit::ListAlignment::Top, px(600.)),
+            candidates_keys: Vec::new(),
+            candidate_indices: Rc::default(),
+            segments_list: gpui_kit::ListState::new(0, gpui_kit::ListAlignment::Top, px(600.)),
+            segments_keys: Vec::new(),
+            list_japanese,
             quote: None,
             pending_quote: None,
             refresh_pending: false,
@@ -163,6 +197,7 @@ impl ReviewDialog {
             runtime: None,
             details: BTreeMap::new(),
             evidence: None,
+            evidence_scroll: ScrollHandle::new(),
             pending_evidence: None,
             forms: BTreeMap::new(),
             selected: None,
@@ -284,6 +319,7 @@ impl ReviewDialog {
                         this.saved = loaded.saved;
                         this.candidates = loaded.candidates;
                         this.review = loaded.review.map(Arc::new);
+                        this.sync_result_lists();
                         this.runtime = loaded.runtime;
                         this.error = loaded.review_error;
                     }
@@ -297,8 +333,95 @@ impl ReviewDialog {
     }
     pub fn adopt(&mut self, review: TranscriptReview, cx: &mut Context<Self>) {
         self.review = Some(Arc::new(review));
+        self.sync_segment_list();
         self.session.update(cx, |session, cx| session.refresh(cx));
         cx.notify();
+    }
+
+    fn sync_result_lists(&mut self) {
+        self.sync_saved_list();
+        self.candidate_indices = self
+            .quote
+            .as_ref()
+            .into_iter()
+            .flat_map(|quote| {
+                self.candidates
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, candidate)| {
+                        candidate.start_ms < quote.end_ms && candidate.end_ms > quote.start_ms
+                    })
+                    .map(|(index, _)| index)
+            })
+            .collect();
+        super::sync_virtual_list(
+            &self.candidates_list,
+            &mut self.candidates_keys,
+            self.candidate_indices
+                .iter()
+                .map(|index| self.candidates[*index].id.clone())
+                .collect(),
+            false,
+        );
+        self.sync_segment_list();
+    }
+
+    fn sync_saved_list(&mut self) {
+        self.saved_rows.clear();
+        for (result, saved) in self.saved.iter().enumerate() {
+            self.saved_rows.push(SavedTranslationRow {
+                result,
+                part: SavedTranslationPart::Summary,
+            });
+            self.saved_rows
+                .extend(
+                    (0..saved.translations.len()).map(|index| SavedTranslationRow {
+                        result,
+                        part: SavedTranslationPart::Cue(index),
+                    }),
+                );
+            if self.saved.len() > 1 || saved.blocked_reason.is_some() {
+                self.saved_rows.push(SavedTranslationRow {
+                    result,
+                    part: SavedTranslationPart::Footer,
+                });
+            }
+        }
+        super::sync_virtual_list(
+            &self.saved_list,
+            &mut self.saved_keys,
+            self.saved_rows
+                .iter()
+                .map(|row| (self.saved[row.result].ordinal, row.part))
+                .collect(),
+            false,
+        );
+    }
+
+    #[cfg(all(test, feature = "e2e-test"))]
+    pub(super) fn replace_saved_translations(
+        &mut self,
+        saved: Vec<SavedAiResult>,
+        cx: &mut Context<Self>,
+    ) {
+        self.saved = saved;
+        self.sync_saved_list();
+        cx.notify();
+    }
+
+    #[cfg(all(test, feature = "e2e-test"))]
+    pub(super) fn saved_list_observation(&self) -> (gpui_kit::ListState, usize) {
+        (self.saved_list.clone(), self.rendered_saved_rows.get())
+    }
+
+    fn sync_segment_list(&mut self) {
+        let keys = self
+            .review
+            .iter()
+            .flat_map(|review| &review.draft.segments)
+            .map(|cue| cue.id.clone())
+            .collect();
+        super::sync_virtual_list(&self.segments_list, &mut self.segments_keys, keys, false);
     }
     fn perform<T: Send + 'static>(
         &mut self,
@@ -508,12 +631,12 @@ impl ReviewDialog {
             },
         );
     }
-    fn apply_translation_button(
-        &self,
+    fn apply_translation_button_for(
+        view: Entity<ReviewDialog>,
         index: usize,
         ordinal: u32,
         disabled: bool,
-        cx: &Context<Self>,
+        cx: &gpui_kit::App,
     ) -> Button {
         Button::new(("apply-saved-translation", index))
             .self_start()
@@ -522,8 +645,116 @@ impl ReviewDialog {
                 "字幕の訳文を更新（追加送信なし） / Update subtitle translations locally",
             ))
             .disabled(disabled)
-            .on_click(cx.listener(move |this, _, _, cx| this.apply_saved(ordinal, cx)))
+            .on_click(move |_, _, cx| {
+                view.update(cx, |this, cx| this.apply_saved(ordinal, cx));
+            })
     }
+
+    fn render_saved_translation_row(
+        index: usize,
+        view: &Entity<ReviewDialog>,
+        disabled: bool,
+        cx: &gpui_kit::App,
+    ) -> gpui_kit::AnyElement {
+        let this = view.read(cx);
+        let row = this.saved_rows[index];
+        let result = &this.saved[row.result];
+        let ordinal = result.ordinal;
+        let surface = surfaces(cx);
+        let last = this
+            .saved_rows
+            .get(index + 1)
+            .is_none_or(|next| next.result != row.result);
+        let card = column()
+            .px_3()
+            .bg(surface.card)
+            .border_l_1()
+            .border_r_1()
+            .border_color(surface.card_border)
+            .when(row.part == SavedTranslationPart::Summary, |row| {
+                row.border_t_1()
+                    .rounded_tl(px(RADIUS_SM))
+                    .rounded_tr(px(RADIUS_SM))
+                    .pt_3()
+            })
+            .when(last, |row| {
+                row.border_b_1()
+                    .rounded_bl(px(RADIUS_SM))
+                    .rounded_br(px(RADIUS_SM))
+                    .pb_3()
+            });
+        let card = match row.part {
+            SavedTranslationPart::Summary => card.child(super::readable_text(
+                format!("ai-translation-{ordinal}-summary"),
+                locale_format!(
+                    cx,
+                    "保存済み翻訳 #{} · {}（原文と時刻は保持）",
+                    "Saved translation #{} · {} (source text and timing stay the same)",
+                    ordinal + 1,
+                    if result.applied {
+                        localized(cx, "適用済み / applied")
+                    } else {
+                        localized(cx, "未適用 / not applied")
+                    }
+                ),
+            )),
+            SavedTranslationPart::Cue(index) => {
+                let cue = &result.translations[index];
+                let id = format!("ai-translation-{ordinal}-{index}");
+                card.font(font(cx.theme().mono_font_family.clone()))
+                    .child(super::readable_text(
+                        format!("{id}-range"),
+                        format!(
+                            "{}—{}",
+                            policy::timestamp(cue.start_ms),
+                            policy::timestamp(cue.end_ms)
+                        ),
+                    ))
+                    .child(Self::selectable_translation_text(
+                        format!("{id}-source"),
+                        &cue.source,
+                    ))
+                    .child(Self::selectable_translation_text(
+                        format!("{id}-text"),
+                        &cue.translation,
+                    ))
+            }
+            SavedTranslationPart::Footer => card
+                .when_some(result.blocked_reason.clone(), |row, reason| {
+                    row.child(
+                        super::readable_text(format!("ai-translation-{ordinal}-blocked"), reason)
+                            .text_color(cx.theme().danger),
+                    )
+                })
+                .when(this.saved.len() > 1, |row_el| {
+                    row_el.child(Self::apply_translation_button_for(
+                        view.clone(),
+                        row.result,
+                        ordinal,
+                        disabled || !result.can_apply,
+                        cx,
+                    ))
+                }),
+        };
+        div()
+            .w_full()
+            .when(last, |row| row.pb_2())
+            .child(card)
+            .into_any_element()
+    }
+
+    fn selectable_translation_text(id: String, text: &str) -> impl IntoElement {
+        let selection_id = format!("{id}-selection");
+        let text = SharedString::from(text.to_owned());
+        div()
+            .id(id.clone())
+            .test_support()
+            .role(gpui_kit::accesskit::Role::Label)
+            .accessibility_id(id)
+            .aria_value(text.clone())
+            .child(gpui_kit::base::SelectableText::new(selection_id, text))
+    }
+
     fn apply_saved(&mut self, ordinal: u32, cx: &mut Context<Self>) {
         let backend = self.session.read(cx).backend.clone();
         let state = backend.state.clone();
@@ -971,11 +1202,43 @@ impl ReviewDialog {
                 cx,
                 "選択した字幕・保存応答の詳細 / Selected transcript or saved response",
             );
+            let surface = surfaces(cx);
+            let mut mono = font(cx.theme().mono_font_family.clone());
+            mono.fallbacks = Some(FontFallbacks::from_fonts(vec![
+                "Cascadia Code".to_owned(),
+                "Consolas".to_owned(),
+            ]));
             section = section.child(label.clone()).child(
-                Textarea::new(evidence)
-                    .aria_label(label)
-                    .readonly(true)
-                    .h(px(280.)),
+                div()
+                    .relative()
+                    .w_full()
+                    .h(px(280.))
+                    .rounded(px(RADIUS_SM))
+                    .border_1()
+                    .border_color(surface.card_border)
+                    .bg(surface.card)
+                    .child(
+                        div()
+                            .id(("review-evidence-scroll", ordinal as usize))
+                            .size_full()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.evidence_scroll)
+                            .p_3()
+                            .font(mono)
+                            .text_size(px(TEXT_CAPTION))
+                            .line_height(reading_line_height())
+                            .child(gpui_kit::base::SelectableText::new(
+                                ("review-evidence-text", ordinal as usize),
+                                evidence.clone(),
+                            )),
+                    )
+                    .child(
+                        Scrollbar::vertical(
+                            ("review-evidence-scrollbar", ordinal as usize),
+                            &self.evidence_scroll,
+                        )
+                        .view(cx.entity_id()),
+                    ),
             );
         }
         section
@@ -1077,6 +1340,13 @@ enum ReviewAction {
 }
 impl Render for ReviewDialog {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let japanese = self.session.read(cx).text("ja", "en") == "ja";
+        if self.list_japanese != japanese {
+            self.list_japanese = japanese;
+            self.saved_list.remeasure();
+            self.candidates_list.remeasure();
+            self.segments_list.remeasure();
+        }
         if let Some(review) = self.review.clone()
             && let Some(target) = self.recovery_target.take()
         {
@@ -1127,10 +1397,8 @@ impl Render for ReviewDialog {
             }
         }
         if let Some((ordinal, text)) = self.pending_evidence.take() {
-            self.evidence = Some((
-                ordinal,
-                cx.new(|cx| TextareaState::new(window, cx).default_value(text)),
-            ));
+            self.evidence = Some((ordinal, text.into()));
+            self.evidence_scroll = ScrollHandle::new();
         }
         let theme = cx.theme().clone();
         let disabled = self.busy || (self.store.frozen() || self.store.retired(self.generation));
@@ -1390,7 +1658,7 @@ impl Render for ReviewDialog {
         }
         let mut quote_blocked = None;
         if let Some(quote) = approval.as_ref().or(self.quote.as_ref()) {
-            let unknown_attempts: Vec<_> = session
+            let unknown_attempts: Vec<super::UnknownAttemptRow> = session
                 .snapshot
                 .as_ref()
                 .and_then(|s| s.usage.get(&quote.provider))
@@ -1398,76 +1666,46 @@ impl Render for ReviewDialog {
                     b.unknown_attempts
                         .iter()
                         .filter(|a| approval.is_some() || a.job_id == self.job)
-                        .map(|a| (a.id.clone(), a.ordinal, a.created_at.clone()))
+                        .map(|a| super::UnknownAttemptRow {
+                            id: a.id.clone(),
+                            label: locale_format!(
+                                cx,
+                                "要求 {} · {}",
+                                "Request {} · {}",
+                                a.ordinal + 1,
+                                super::short_clock(&a.created_at)
+                            ),
+                        })
                         .collect()
                 })
                 .unwrap_or_default();
             if !unknown_attempts.is_empty() {
                 let provider = quote.provider;
-                let mut panel = column()
-                    .id("review-unknown-attempts")
-                    .test_support()
-                    .p_3()
-                    .gap_2()
-                    .rounded(px(8.))
-                    .border_1()
-                    .border_color(theme.danger)
-                    .bg(theme.secondary)
-                    .child(
-                        div()
-                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                            .text_color(theme.danger)
-                            .child(locale_format!(
-                                cx,
-                                "結果不明の要求が {} 件あります（利用明細を確認してください）",
-                                "{} request(s) with unknown outcomes (acknowledge here)",
-                                unknown_attempts.len()
-                            )),
-                    );
-                for (attempt_id, ordinal, created_at) in &unknown_attempts {
-                    let ack_id = attempt_id.clone();
-                    panel = panel.child(
-                        row()
-                            .justify_between()
-                            .flex_wrap()
-                            .gap_2()
-                            .child(div().text_size(px(13.)).child(locale_format!(
-                                cx,
-                                "要求 {} · {}",
-                                "Request {} · {}",
-                                ordinal + 1,
-                                super::short_clock(created_at)
-                            )))
-                            .child(
-                                Button::new(format!("review-ack-unknown-{attempt_id}"))
-                                    .label(localized(
-                                        cx,
-                                        "利用明細を確認した / Acknowledge provider usage",
-                                    ))
-                                    .disabled(disabled)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.resolve_unknown(ack_id.clone(), cx)
-                                    })),
-                            ),
-                    );
-                }
-                if approval.is_some() && unknown_attempts.len() > 1 {
-                    panel = panel.child(
-                        Button::new("review-ack-all-unknown")
-                            .self_start()
-                            .primary()
-                            .label(locale_format!(
-                                cx,
-                                "{} 件の利用明細を確認した",
-                                "Acknowledge all {}",
-                                unknown_attempts.len()
-                            ))
-                            .disabled(disabled)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.resolve_all_unknown(provider, cx)
-                            })),
-                    );
-                }
+                let ack_view = cx.entity();
+                let ack_all_view = cx.entity();
+                let panel = super::render_unknown_attempts_panel(
+                    &unknown_attempts,
+                    super::UnknownAttemptsPanelConfig {
+                        panel_id: "review-unknown-attempts",
+                        subtitle: None,
+                        ack_row_prefix: "review-ack-unknown",
+                        ack_row_label: localized(
+                            cx,
+                            "利用明細を確認した / Acknowledge provider usage",
+                        ),
+                        ack_all_id: "review-ack-all-unknown",
+                        show_ack_all: approval.is_some(),
+                        disabled,
+                        extra_action: None,
+                    },
+                    move |ack_id, cx| {
+                        ack_view.update(cx, |this, cx| this.resolve_unknown(ack_id, cx));
+                    },
+                    Some(move |cx: &mut gpui_kit::App| {
+                        ack_all_view.update(cx, |this, cx| this.resolve_all_unknown(provider, cx));
+                    }),
+                    cx,
+                );
                 content = content.child(panel);
             }
         }
@@ -1506,217 +1744,216 @@ impl Render for ReviewDialog {
                 content = content.child(super::readable_text("ai-review-empty-suggestions", localized(cx,
                     "この範囲で保存できる提案はありません。 / There are no suggestions to save for this range.")));
             }
-            const PER_PAGE: usize = 4;
-            let items = self
-                .review
-                .as_ref()
-                .map_or(0, |r| r.draft.segments.len())
-                .max(self.saved.len())
-                .max(self.candidates.len());
-            let pages = items.div_ceil(PER_PAGE).max(1);
-            self.result_page = self.result_page.min(pages - 1);
-            let offset = self.result_page * PER_PAGE;
-            if pages > 1 {
+            if !self.saved_rows.is_empty() {
+                let list_height = if self.saved.len() > 2 { 440. } else { 320. };
+                let view = cx.entity();
+                #[cfg(all(test, feature = "e2e-test"))]
+                let rendered_rows = {
+                    self.rendered_saved_rows.set(0);
+                    self.rendered_saved_rows.clone()
+                };
                 content = content.child(
-                    row()
-                        .flex_wrap()
-                        .gap_2()
-                        .child(
-                            Button::new("previous-ai-results")
-                                .label(localized(cx, "前へ / Previous"))
-                                .disabled(self.result_page == 0)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.result_page = this.result_page.saturating_sub(1);
-                                    cx.notify();
-                                })),
-                        )
-                        .child(format!("{} / {pages}", self.result_page + 1))
-                        .child(
-                            Button::new("next-ai-results")
-                                .label(localized(cx, "次へ / Next"))
-                                .disabled(self.result_page + 1 >= pages)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.result_page += 1;
-                                    cx.notify();
-                                })),
-                        ),
-                );
-            }
-            for (index, result) in self.saved.iter().enumerate().skip(offset).take(PER_PAGE) {
-                let ordinal = result.ordinal;
-                let mut section = column().border_1().border_color(theme.border).p_3().child(
-                    super::readable_text(
-                        format!("ai-translation-{ordinal}-summary"),
-                        locale_format!(
-                            cx,
-                            "保存済み翻訳 #{} · {}（原文と時刻は保持）",
-                            "Saved translation #{} · {} (source text and timing stay the same)",
-                            ordinal + 1,
-                            if result.applied {
-                                localized(cx, "適用済み / applied")
-                            } else {
-                                localized(cx, "未適用 / not applied")
-                            }
-                        ),
+                    super::keyboard_list(
+                        "ai-review-saved-scroll",
+                        localized(cx, "保存済み翻訳 / Saved translations"),
+                        &self.saved_list,
+                        window,
+                        cx,
+                    )
+                    .relative()
+                    .w_full()
+                    .min_h(px(180.))
+                    .h(px(list_height))
+                    .child(
+                        gpui_kit::list(self.saved_list.clone(), move |index, _window, cx| {
+                            #[cfg(all(test, feature = "e2e-test"))]
+                            rendered_rows.set(rendered_rows.get() + 1);
+                            Self::render_saved_translation_row(index, &view, disabled, cx)
+                        })
+                        .size_full(),
+                    )
+                    .child(
+                        Scrollbar::vertical_list("ai-review-saved-scrollbar", &self.saved_list)
+                            .view(cx.entity_id()),
                     ),
                 );
-                for (row, text) in result.translations.iter().enumerate() {
-                    let id = format!("ai-translation-{ordinal}-{row}");
-                    section = section.child(
-                        column()
-                            .gap_0()
-                            .child(super::readable_text(
-                                format!("{id}-range"),
-                                format!(
-                                    "{}—{}",
-                                    policy::timestamp(text.start_ms),
-                                    policy::timestamp(text.end_ms)
-                                ),
-                            ))
-                            .child(super::readable_text(
-                                format!("{id}-source"),
-                                text.source.clone(),
-                            ))
-                            .child(super::readable_text(
-                                format!("{id}-text"),
-                                text.translation.clone(),
-                            )),
-                    );
-                }
-                if let Some(reason) = &result.blocked_reason {
-                    section = section.child(div().text_color(theme.danger).child(reason.clone()));
-                }
-                if self.saved.len() > 1 {
-                    section = section.child(self.apply_translation_button(
-                        index,
-                        ordinal,
-                        disabled || !result.can_apply,
-                        cx,
-                    ));
-                }
-                content = content.child(section);
             }
-            if let Some(quote) = &self.quote {
-                for (index, candidate) in self
-                    .candidates
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, c)| c.start_ms < quote.end_ms && c.end_ms > quote.start_ms)
-                    .skip(offset)
-                    .take(PER_PAGE)
-                {
-                    let example_saved = self
-                        .saved_candidate_examples
-                        .get(&candidate.id)
-                        .is_some_and(|id| {
-                            session.snapshot.as_ref().is_some_and(|snapshot| {
-                                snapshot.cards.iter().any(|card| {
-                                    card.examples.iter().any(|example| &example.id == id)
-                                })
-                            })
-                        });
-                    let receipt = self.candidate_receipt.as_ref().filter(|receipt| {
-                        receipt.candidate == candidate.id
-                            && session.snapshot.as_ref().is_some_and(|s| {
-                                s.candidates
-                                    .iter()
-                                    .any(|draft| draft.draft.id == receipt.reference.id)
-                            })
-                    });
-                    content = content.child(
-                        column()
-                            .p_3()
-                            .border_1()
-                            .border_color(theme.border)
-                            .child(
-                                div()
-                                    .text_size(px(crate::ui::style::TEXT_SUBHEADING))
-                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                    .child(super::readable_text(
-                                        format!("ai-suggestion-{}-phrase", candidate.id),
-                                        candidate.term.clone(),
-                                    )),
-                            )
-                            .child(super::readable_text(
-                                format!("ai-suggestion-{}-meaning", candidate.id),
-                                candidate.meaning.clone(),
-                            ))
-                            .child(super::readable_text(
-                                format!("ai-suggestion-{}-example", candidate.id),
-                                candidate.example.clone(),
-                            ))
-                            .child(super::readable_text(
-                                format!("ai-suggestion-{}-explanation", candidate.id),
-                                candidate.explanation.clone(),
-                            ))
-                            .when_some(candidate.translation.clone(), |row, translation| {
-                                row.child(super::readable_text(
-                                    format!("ai-suggestion-{}-translation", candidate.id),
-                                    translation,
-                                ))
-                            })
-                            .child(locale_format!(
-                                cx,
-                                "元の字幕 {}件 · {}–{}",
-                                "{} source cues · {}–{}",
-                                candidate.source_cue_ids.len(),
-                                policy::timestamp(candidate.start_ms),
-                                policy::timestamp(candidate.end_ms)
-                            ))
-                            .child(
-                                row()
-                                    .flex_wrap()
-                                    .gap_2()
-                                    .child(
-                                        Button::new(("save-ai-vocabulary", index))
-                                            .label(if example_saved {
-                                                localized(
-                                                    cx,
-                                                    "用例は保存済み / Example already saved",
-                                                )
-                                            } else if receipt.is_some() {
-                                                localized(
-                                                    cx,
-                                                    "候補に保存済み / Saved to candidates",
-                                                )
-                                            } else {
-                                                localized(cx, "候補に保存 / Save to candidates")
+            let filtered_indices = self.candidate_indices.clone();
+            if !filtered_indices.is_empty() {
+                let list_height = if filtered_indices.len() > 2 {
+                    440.
+                } else {
+                    320.
+                };
+                let view = cx.entity();
+                content = content.child(
+                    super::keyboard_list(
+                        "ai-review-candidates-scroll",
+                        localized(cx, "語彙の提案 / Vocabulary suggestions"),
+                        &self.candidates_list,
+                        window,
+                        cx,
+                    )
+                        .relative()
+                        .w_full()
+                        .min_h(px(180.))
+                        .h(px(list_height))
+                        .child(gpui_kit::list(
+                            self.candidates_list.clone(),
+                            move |list_ix, _window, cx| {
+                                let Some(&index) = filtered_indices.get(list_ix) else {
+                                    return div().into_any_element();
+                                };
+                                let this = view.read(cx);
+                                let Some(candidate) = this.candidates.get(index) else {
+                                    return div().into_any_element();
+                                };
+                                let session = this.session.read(cx);
+                                let surface = surfaces(cx);
+                                let example_saved = this
+                                    .saved_candidate_examples
+                                    .get(&candidate.id)
+                                    .is_some_and(|id| {
+                                        session.snapshot.as_ref().is_some_and(|snapshot| {
+                                            snapshot.cards.iter().any(|card| {
+                                                card.examples.iter().any(|example| &example.id == id)
                                             })
-                                            .disabled(
-                                                disabled || receipt.is_some() || example_saved,
-                                            )
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.save_candidate(index, cx)
-                                            })),
+                                        })
+                                    });
+                                let receipt = this.candidate_receipt.as_ref().filter(|receipt| {
+                                    receipt.candidate == candidate.id
+                                        && session.snapshot.as_ref().is_some_and(|s| {
+                                            s.candidates
+                                                .iter()
+                                                .any(|draft| draft.draft.id == receipt.reference.id)
+                                        })
+                                });
+                                let save_view = view.clone();
+                                let undo_view = view.clone();
+                                let card = column()
+                                    .p_3()
+                                    .border_1()
+                                    .border_color(surface.card_border)
+                                    .bg(surface.card)
+                                    .rounded(px(RADIUS_SM))
+                                    .child(
+                                        div()
+                                            .text_size(px(crate::ui::style::TEXT_SUBHEADING))
+                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                            .child(super::readable_text(
+                                                format!("ai-suggestion-{}-phrase", candidate.id),
+                                                candidate.term.clone(),
+                                            )),
                                     )
-                                    .when(
-                                        receipt.is_some_and(|receipt| {
-                                            receipt.created
-                                                && session.snapshot.as_ref().is_some_and(|s| {
-                                                    s.candidates.iter().any(|d| {
-                                                        d.draft.id == receipt.reference.id
-                                                            && d.draft.version
-                                                                == receipt.reference.version
-                                                    })
-                                                })
-                                        }),
-                                        |row| {
-                                            row.child(
-                                                Button::new(("undo-ai-candidate", index))
-                                                    .label(localized(
-                                                        cx,
-                                                        "保存を取り消す / Undo save",
-                                                    ))
-                                                    .disabled(disabled)
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.undo_candidate(cx)
-                                                    })),
-                                            )
+                                    .child(super::readable_text(
+                                        format!("ai-suggestion-{}-meaning", candidate.id),
+                                        candidate.meaning.clone(),
+                                    ))
+                                    .child(super::readable_text(
+                                        format!("ai-suggestion-{}-example", candidate.id),
+                                        candidate.example.clone(),
+                                    ))
+                                    .child(super::readable_text(
+                                        format!("ai-suggestion-{}-explanation", candidate.id),
+                                        candidate.explanation.clone(),
+                                    ))
+                                    .when_some(
+                                        candidate.translation.clone(),
+                                        |row, translation| {
+                                            row.child(super::readable_text(
+                                                format!(
+                                                    "ai-suggestion-{}-translation",
+                                                    candidate.id
+                                                ),
+                                                translation,
+                                            ))
                                         },
-                                    ),
-                            ),
-                    );
-                }
+                                    )
+                                    .child(locale_format!(
+                                        cx,
+                                        "元の字幕 {}件 · {}–{}",
+                                        "{} source cues · {}–{}",
+                                        candidate.source_cue_ids.len(),
+                                        policy::timestamp(candidate.start_ms),
+                                        policy::timestamp(candidate.end_ms)
+                                    ))
+                                    .child(
+                                        row()
+                                            .flex_wrap()
+                                            .gap_2()
+                                            .child(
+                                                Button::new(("save-ai-vocabulary", index))
+                                                    .label(if example_saved {
+                                                        localized(
+                                                            cx,
+                                                            "用例は保存済み / Example already saved",
+                                                        )
+                                                    } else if receipt.is_some() {
+                                                        localized(
+                                                            cx,
+                                                            "候補に保存済み / Saved to candidates",
+                                                        )
+                                                    } else {
+                                                        localized(
+                                                            cx,
+                                                            "候補に保存 / Save to candidates",
+                                                        )
+                                                    })
+                                                    .disabled(
+                                                        disabled
+                                                            || receipt.is_some()
+                                                            || example_saved,
+                                                    )
+                                                    .on_click(move |_, _, cx| {
+                                                        save_view.update(cx, |this, cx| {
+                                                            this.save_candidate(index, cx)
+                                                        });
+                                                    }),
+                                            )
+                                            .when(
+                                                receipt.is_some_and(|receipt| {
+                                                    receipt.created
+                                                        && session.snapshot.as_ref().is_some_and(
+                                                            |s| {
+                                                                s.candidates.iter().any(|d| {
+                                                                    d.draft.id
+                                                                        == receipt.reference.id
+                                                                        && d.draft.version
+                                                                            == receipt
+                                                                                .reference
+                                                                                .version
+                                                                })
+                                                            },
+                                                        )
+                                                }),
+                                                |row| {
+                                                    row.child(
+                                                        Button::new(("undo-ai-candidate", index))
+                                                            .label(localized(
+                                                                cx,
+                                                                "保存を取り消す / Undo save",
+                                                            ))
+                                                            .disabled(disabled)
+                                                            .on_click(move |_, _, cx| {
+                                                                undo_view.update(cx, |this, cx| {
+                                                                    this.undo_candidate(cx)
+                                                                });
+                                                            }),
+                                                    )
+                                                },
+                                            ),
+                                    );
+                                div().w_full().pb_2().child(card).into_any_element()
+                            },
+                        ).size_full())
+                        .child(
+                            Scrollbar::vertical_list(
+                                "ai-review-candidates-scrollbar",
+                                &self.candidates_list,
+                            )
+                            .view(cx.entity_id()),
+                        ),
+                );
             }
             if let Some(review) = self.review.clone() {
                 let draft = &review.draft;
@@ -2143,70 +2380,96 @@ impl Render for ReviewDialog {
                     cx,
                     "全体のプレビュー / Complete subtitle preview",
                 )));
-                let owner = self.owner.clone();
-                content = content.child(
-                    column().gap_2().children(
-                        draft
-                            .segments
-                            .iter()
-                            .enumerate()
-                            .skip(offset)
-                            .take(PER_PAGE)
-                            .map(|(index, cue)| {
-                                let job = review.job_id.clone();
-                                let cue_id = cue.id.clone();
-                                let owner = owner.clone();
-                                let status_label = localized(
-                                    cx,
-                                    match cue.status.as_str() {
-                                        "draft" => "下書き / Draft",
-                                        "confirmed" => "本文あり / Text available",
-                                        "edited" => "編集済み / Edited",
-                                        other => other,
-                                    },
-                                );
-                                let precision_label =
-                                    super::timing_precision_label(&cue.timing_precision, cx);
-                                column()
-                                    .gap_2()
-                                    .border_b_1()
-                                    .border_color(theme.border)
-                                    .py_2()
-                                    .child(
-                                        column()
-                                            .w_full()
-                                            .child(format!(
-                                                "{}–{} · {status_label} · {precision_label}",
-                                                policy::timestamp(cue.start_ms),
-                                                policy::timestamp(cue.end_ms)
-                                            ))
-                                            .child(super::readable_text(
-                                                format!("ai-transcript-{}-text", cue.id),
-                                                cue.text.clone(),
-                                            )),
-                                    )
-                                    .child(
-                                        Button::new(("study-received-cue", index))
-                                            .label(localized(
-                                                cx,
-                                                "この一節から学ぶ / Study this excerpt",
-                                            ))
-                                            .disabled(disabled)
-                                            .on_click(move |_, window, cx| {
-                                                let _ = owner.update(cx, |owner, cx| {
-                                                    owner.prepare_draft_study(
-                                                        job.clone(),
-                                                        Some(vec![cue_id.clone()]),
-                                                        None,
-                                                        window,
-                                                        cx,
-                                                    )
-                                                });
-                                            }),
-                                    )
-                            }),
-                    ),
-                );
+                if !draft.segments.is_empty() {
+                    let owner = self.owner.clone();
+                    let review_arc = review.clone();
+                    let list_height = if draft.segments.len() > 3 { 440. } else { 320. };
+                    content = content.child(
+                        super::keyboard_list(
+                            "ai-review-segments-scroll",
+                            localized(cx, "全体のプレビュー / Complete subtitle preview"),
+                            &self.segments_list,
+                            window,
+                            cx,
+                        )
+                        .relative()
+                        .w_full()
+                        .min_h(px(180.))
+                        .h(px(list_height))
+                        .child(
+                            gpui_kit::list(
+                                self.segments_list.clone(),
+                                move |index, _window, cx| {
+                                    let Some(cue) = review_arc.draft.segments.get(index) else {
+                                        return div().into_any_element();
+                                    };
+                                    let theme = cx.theme();
+                                    let job = review_arc.job_id.clone();
+                                    let cue_id = cue.id.clone();
+                                    let owner = owner.clone();
+                                    let status_label = localized(
+                                        cx,
+                                        match cue.status.as_str() {
+                                            "draft" => "下書き / Draft",
+                                            "confirmed" => "本文あり / Text available",
+                                            "edited" => "編集済み / Edited",
+                                            other => other,
+                                        },
+                                    );
+                                    let precision_label =
+                                        super::timing_precision_label(&cue.timing_precision, cx);
+                                    column()
+                                        .w_full()
+                                        .gap_2()
+                                        .border_b_1()
+                                        .border_color(theme.border)
+                                        .py_2()
+                                        .child(
+                                            column()
+                                                .w_full()
+                                                .child(format!(
+                                                    "{}–{} · {status_label} · {precision_label}",
+                                                    policy::timestamp(cue.start_ms),
+                                                    policy::timestamp(cue.end_ms)
+                                                ))
+                                                .child(super::readable_text(
+                                                    format!("ai-transcript-{}-text", cue.id),
+                                                    cue.text.clone(),
+                                                )),
+                                        )
+                                        .child(
+                                            Button::new(("study-received-cue", index))
+                                                .label(localized(
+                                                    cx,
+                                                    "この一節から学ぶ / Study this excerpt",
+                                                ))
+                                                .disabled(disabled)
+                                                .on_click(move |_, window, cx| {
+                                                    let _ = owner.update(cx, |owner, cx| {
+                                                        owner.prepare_draft_study(
+                                                            job.clone(),
+                                                            Some(vec![cue_id.clone()]),
+                                                            None,
+                                                            window,
+                                                            cx,
+                                                        )
+                                                    });
+                                                }),
+                                        )
+                                        .into_any_element()
+                                },
+                            )
+                            .size_full(),
+                        )
+                        .child(
+                            Scrollbar::vertical_list(
+                                "ai-review-segments-scrollbar",
+                                &self.segments_list,
+                            )
+                            .view(cx.entity_id()),
+                        ),
+                    );
+                }
             }
             if let Some(id) = &self.selected
                 && let Some(form) = self.forms.get(id)
@@ -2386,8 +2649,14 @@ impl Render for ReviewDialog {
         } else if stage == WorkStage::Results && self.saved.len() == 1 {
             let result = &self.saved[0];
             footer_actions = footer_actions.child(
-                self.apply_translation_button(0, result.ordinal, disabled || !result.can_apply, cx)
-                    .primary(),
+                Self::apply_translation_button_for(
+                    cx.entity(),
+                    0,
+                    result.ordinal,
+                    disabled || !result.can_apply,
+                    cx,
+                )
+                .primary(),
             );
         } else if stage == WorkStage::Results
             && let Some(review) = &self.review
@@ -2440,10 +2709,10 @@ impl Render for ReviewDialog {
         .child({
             let scroll = div()
                 .id("ai-review-scroll")
-                .flex_1()
-                .min_h_0()
-                .overflow_y_scroll();
-            if unapproved {
+                .size_full()
+                .overflow_y_scroll()
+                .track_scroll(&self.scroll);
+            let inner = if unapproved {
                 scroll.child(header.child(actions)).child(content)
             } else {
                 let (scroll, details) = if stage == WorkStage::Running {
@@ -2456,7 +2725,10 @@ impl Render for ReviewDialog {
                     label: localized(cx, "処理の詳細と操作 / Job details and actions"),
                     content: details,
                 })
-            }
+            };
+            div().relative().flex_1().min_h_0().child(inner).child(
+                Scrollbar::vertical("ai-review-scrollbar", &self.scroll).view(cx.entity_id()),
+            )
         })
         .child(footer)
     }

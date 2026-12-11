@@ -169,6 +169,9 @@ impl Mpv {
             let wait: Wait = *lib.get(b"mpv_wait_event\0")?;
             let compose = gpui_windows::window_frame_update(parent)
                 .is_some_and(|owner| owner.supports_composition_video());
+            #[cfg(feature = "e2e-test")]
+            let compose =
+                compose && std::env::var("SURTITLE_E2E_CHILD_VIDEO").as_deref() != Ok("1");
             let public_render = compose && render::available(&lib)?;
             let composition = (compose && !public_render)
                 .then(|| {
@@ -503,7 +506,7 @@ impl Mpv {
                 .value
                 .as_ref()
                 .map(|v| v.aspect);
-            let bounds = composition_bounds(b, aspect);
+            let bounds = child_video_bounds(b, aspect);
             let child = self.child as isize;
             ensure!(
                 frame_update.stage(move || {
@@ -996,11 +999,8 @@ fn display_aspect(width: f64, height: f64, rotation: f64) -> Option<f64> {
     (aspect.is_finite() && aspect > 0.).then_some(aspect)
 }
 
-fn composition_bounds(viewport: &Bounds, aspect: Option<f64>) -> Bounds {
+fn child_video_bounds(viewport: &Bounds, aspect: Option<f64>) -> Bounds {
     let mut fitted = viewport.clone();
-    // The ordered GPUI composition layer owns popup opacity and clipping. A
-    // second native popup hole could outlive its fading/sliding GPUI overlay.
-    fitted.occlusions.clear();
     let [left, top, width, height] = regions::physical_bounds(viewport);
     let scale = viewport.scale_factor;
     let viewport_clip = SurfaceRect {
@@ -1250,14 +1250,14 @@ mod surface_tests {
     fn composition_child_keeps_display_aspect_during_width_motion_and_resize() {
         let aspect = display_aspect(640., 360., 0.).unwrap();
         for width in [1200., 1100., 900., 800., 700.] {
-            let fitted = composition_bounds(&viewport(width), Some(aspect));
+            let fitted = child_video_bounds(&viewport(width), Some(aspect));
             let [left, top, width_px, height_px] = regions::physical_bounds(&fitted);
             assert_eq!([width_px, height_px], [580, 326]);
             assert_eq!(left, 20 + ((width as i32 - 580) / 2));
             assert_eq!(top, 40);
         }
         for width in [550., 500., 400., 200.] {
-            let fitted = composition_bounds(&viewport(width), Some(aspect));
+            let fitted = child_video_bounds(&viewport(width), Some(aspect));
             let [left, top, width_px, height_px] = regions::physical_bounds(&fitted);
             assert_eq!(width_px, width as i32);
             assert_eq!(left, 20);
@@ -1267,7 +1267,7 @@ mod surface_tests {
     }
 
     #[test]
-    fn composition_fit_uses_display_rotation_clips_and_owns_overlay_visibility() {
+    fn child_window_fit_preserves_display_rotation_clips_and_overlay_holes() {
         assert_eq!(display_aspect(768., 576., 0.), Some(4. / 3.));
         assert_eq!(display_aspect(640., 360., 90.), Some(9. / 16.));
         assert_eq!(display_aspect(640., 360., 270.), Some(9. / 16.));
@@ -1285,32 +1285,26 @@ mod surface_tests {
             });
             original.occlusions.push(SurfaceOcclusion {
                 rect: SurfaceRect {
-                    x: 200.,
+                    x: 435.,
                     y: 80.,
                     width: 100.,
                     height: 80.,
                 },
                 border_radius: 12.,
             });
-            let fitted = composition_bounds(&original, display_aspect(640., 360., 90.));
+            let fitted = child_video_bounds(&original, display_aspect(640., 360., 90.));
             let [_, _, width_px, height_px] = regions::physical_bounds(&fitted);
             assert!((width_px as f64 - height_px as f64 * 9. / 16.).abs() <= 0.5);
             assert_eq!(height_px, regions::physical_bounds(&original)[3]);
-            assert!(
-                fitted.occlusions.is_empty(),
-                "GPUI owns every overlay, not a stale native hole"
-            );
+            let mut uncovered = fitted.clone();
+            uncovered.occlusions.clear();
+            assert_ne!(regions::shape(&fitted), regions::shape(&uncovered));
             let clip = fitted.clip.unwrap();
             assert_eq!(
                 [clip.x, clip.y, clip.width, clip.height],
                 [100., 60., 500., 280.]
             );
-            assert_eq!(
-                original.occlusions.len(),
-                1,
-                "standalone bounds remain unchanged"
-            );
-            let audio = composition_bounds(&original, None);
+            let audio = child_video_bounds(&original, None);
             assert_eq!(
                 regions::physical_bounds(&audio),
                 regions::physical_bounds(&original)
@@ -1323,7 +1317,7 @@ mod surface_tests {
             width: 100.,
             height: 100.,
         });
-        let clip = composition_bounds(&clipped, None).clip.unwrap();
+        let clip = child_video_bounds(&clipped, None).clip.unwrap();
         assert_eq!(
             [clip.x, clip.y, clip.width, clip.height],
             [20., 40., 80., 60.]

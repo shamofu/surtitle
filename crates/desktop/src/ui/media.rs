@@ -3,6 +3,8 @@
 use super::{
     DesktopView,
     editors::EditorRegistry,
+    modals::ConfirmModal,
+    scrollbar::Scrollbar,
     session::{Session, run},
     style::*,
 };
@@ -12,8 +14,10 @@ use gpui_kit::component::{
     ActiveTheme, Disableable, Icon, Sizable, alert::Alert, button::ButtonVariants, spinner::Spinner,
 };
 use gpui_kit::{
-    AppContext, Context, Entity, TestSupportExt, WeakEntity, Window, div, prelude::*, px, size,
+    AppContext, Context, Entity, ScrollHandle, TestSupportExt, WeakEntity, Window, div, prelude::*,
+    px,
 };
+use std::rc::Rc;
 use surtitle_core::SubtitleVersion;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -29,15 +33,15 @@ pub(crate) async fn execute(
     backend: super::session::Backend,
     media: String,
     action: Action,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     match action {
-        Action::Relink => commands::library::relink_media(&backend.state, media).await,
+        Action::Relink => return commands::library::relink_media(&backend.state, media).await,
         Action::Remove => {
             commands::library::remove_media(backend.host, &backend.state, media).await
         }
-        Action::Import => commands::subtitles::import_subtitles(&backend.state, media, Some(true))
-            .await
-            .map(|_| ()),
+        Action::Import => {
+            return commands::subtitles::import_subtitles(&backend.state, media, Some(true)).await;
+        }
         Action::Audio(index) => {
             commands::media_tools::select_audio_stream(
                 backend.host,
@@ -62,6 +66,7 @@ pub(crate) async fn execute(
             commands::subtitles::restore_subtitle_version(&backend.state, media, id)
         }
     }
+    .map(|()| true)
 }
 pub(crate) fn open(
     owner: WeakEntity<DesktopView>,
@@ -69,8 +74,8 @@ pub(crate) fn open(
     editors: Entity<EditorRegistry>,
     id: String,
     cx: &mut gpui_kit::App,
-) -> anyhow::Result<()> {
-    open_source(owner, session, editors, id, None, cx).map(|_| ())
+) -> Entity<MediaView> {
+    open_source(owner, session, editors, id, None, cx)
 }
 
 pub(crate) fn open_embedded(
@@ -80,8 +85,8 @@ pub(crate) fn open_embedded(
     id: String,
     stream_index: u32,
     cx: &mut gpui_kit::App,
-) -> anyhow::Result<()> {
-    open_source(owner, session, editors, id, Some(stream_index), cx).map(|_| ())
+) -> Entity<MediaView> {
+    open_source(owner, session, editors, id, Some(stream_index), cx)
 }
 
 #[cfg(test)]
@@ -92,14 +97,14 @@ pub(super) fn open_with_streams(
     id: String,
     streams: Vec<MediaStream>,
     cx: &mut gpui_kit::App,
-) -> anyhow::Result<(gpui_kit::AnyWindowHandle, Entity<MediaView>)> {
-    let (dialog, view) = open_source(owner, session, editors, id, None, cx)?;
+) -> Entity<MediaView> {
+    let view = open_source(owner, session, editors, id, None, cx);
     view.update(cx, |view, cx| {
         view.streams = streams;
         view.streams_loaded = true;
         cx.notify();
     });
-    Ok((dialog, view))
+    view
 }
 
 fn open_source(
@@ -109,29 +114,15 @@ fn open_source(
     id: String,
     requested_stream: Option<u32>,
     cx: &mut gpui_kit::App,
-) -> anyhow::Result<(gpui_kit::AnyWindowHandle, Entity<MediaView>)> {
-    let ja = session.read(cx).text("ja", "en") == "ja";
-    let t = move |ja_text: &'static str, en_text: &'static str| if ja { ja_text } else { en_text };
-    crate::desktop::dialog::open_window(
-        gpui_kit::WindowOptions {
-            titlebar: Some(gpui_kit::TitlebarOptions {
-                title: Some(t("Surtitle · 教材の管理", "Surtitle · Manage media").into()),
-                ..Default::default()
-            }),
-            ..crate::desktop::dialog::options(size(px(780.), px(700.)), None, cx)
-        },
-        cx,
-        move |window, cx| {
-            cx.new(|cx| {
-                let mut view = MediaView::new(owner, session, editors, id, window, cx);
-                view.requested_stream = requested_stream;
-                if requested_stream.is_some() {
-                    view.inspect(cx);
-                }
-                view
-            })
-        },
-    )
+) -> Entity<MediaView> {
+    cx.new(|cx| {
+        let mut view = MediaView::new(owner, session, editors, id, cx);
+        view.requested_stream = requested_stream;
+        if requested_stream.is_some() {
+            view.inspect(cx);
+        }
+        view
+    })
 }
 pub(crate) struct MediaView {
     owner: WeakEntity<DesktopView>,
@@ -146,9 +137,8 @@ pub(crate) struct MediaView {
     busy: bool,
     inspecting: bool,
     removed: bool,
-    confirm: Option<Action>,
+    scroll: ScrollHandle,
     error: Option<String>,
-    notice: Option<String>,
     generation: u64,
     source_path: Option<String>,
     _subscriptions: Vec<gpui_kit::Subscription>,
@@ -159,14 +149,8 @@ impl MediaView {
         session: Entity<Session>,
         editors: Entity<EditorRegistry>,
         id: String,
-        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let weak = cx.entity().downgrade();
-        crate::desktop::dialog::set_close_guard(window, cx, move |_, cx| {
-            weak.update(cx, |this, cx| !this.busy || this.retired(cx))
-                .unwrap_or(true)
-        });
         let generation = session
             .read(cx)
             .backend
@@ -190,9 +174,9 @@ impl MediaView {
                 if this.retired(cx) || path != this.source_path {
                     this.streams.clear();
                     this.streams_loaded = false;
-                    this.confirm = None;
                     this.requested_stream = None;
                     this.source_path = path;
+                    this.session.update(cx, |s, cx| s.close_confirm(cx));
                 }
                 cx.notify();
             }
@@ -210,15 +194,17 @@ impl MediaView {
             busy: false,
             inspecting: false,
             removed: false,
-            confirm: None,
+            scroll: ScrollHandle::new(),
             error: None,
-            notice: None,
             generation,
             source_path,
             _subscriptions: vec![changed],
         };
         this.versions(cx);
         this
+    }
+    pub(in crate::ui) fn can_close(&self, cx: &gpui_kit::App) -> bool {
+        !self.busy || self.retired(cx)
     }
     fn versions(&mut self, cx: &mut Context<Self>) {
         self.versions_loaded = false;
@@ -273,7 +259,7 @@ impl MediaView {
                                     && stream.kind == "subtitle"
                                     && stream.supported_text
                             }) {
-                                this.confirm = Some(Action::Embedded(index));
+                                this.request_confirm(Action::Embedded(index), cx);
                             } else {
                                 this.error = Some(this.session.read(cx).text(
                                     "選択した字幕を取り込めません。利用できる字幕ソースを選んでください。",
@@ -287,15 +273,99 @@ impl MediaView {
             },
         );
     }
+    fn request_confirm(&mut self, action: Action, cx: &mut Context<Self>) {
+        let ja = self.session.read(cx).text("ja", "en") == "ja";
+        let t =
+            move |ja_text: &'static str, en_text: &'static str| if ja { ja_text } else { en_text };
+        let media_name = self
+            .session
+            .read(cx)
+            .snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.media.iter().find(|media| media.id == self.id))
+            .map(|media| media.title.clone())
+            .unwrap_or_else(|| t("教材", "Media").into());
+        let detail = match &action {
+            Action::Embedded(index) => format!(
+                "{} #{index}",
+                t("切り替える字幕トラック", "Subtitle track to use")
+            ),
+            Action::RestoreVersion(id) => self
+                .versions
+                .iter()
+                .find(|version| &version.id == id)
+                .map(|version| {
+                    format!(
+                        "{} · {}",
+                        format_timestamp(&version.created_at),
+                        version_label(&version.label, ja)
+                    )
+                })
+                .unwrap_or_else(|| id.clone()),
+            Action::Import => t(
+                "SRT / WebVTT の字幕ファイルを選択します。",
+                "Choose an SRT / WebVTT subtitle file.",
+            )
+            .into(),
+            _ => String::new(),
+        };
+        let message = if action == Action::Remove {
+            t(
+                "教材と字幕を除外します。元のファイルと保存したフレーズ・音声・復習履歴は残ります。",
+                "Remove media and subtitles; original files, phrases, clips and reviews stay.",
+            )
+        } else {
+            t(
+                "現在の字幕を置き換えます。前の履歴は保存されます。",
+                "Replace the current subtitles; the previous edition is retained.",
+            )
+        };
+        let body = if detail.is_empty() {
+            message.to_owned()
+        } else {
+            format!("{detail}\n\n{message}")
+        };
+        let confirm_label = if action == Action::Remove {
+            t("ライブラリから除外する", "Remove from library")
+        } else if action == Action::Import {
+            t("字幕ファイルを選ぶ", "Choose subtitle file")
+        } else {
+            t("この字幕へ切り替える", "Use these subtitles")
+        };
+        let view = cx.entity().downgrade();
+        let confirmed_action = action.clone();
+        let modal = ConfirmModal {
+            id: "media-confirm-modal",
+            title: media_name.into(),
+            body: body.into(),
+            confirm_id: "confirm-media-change",
+            confirm_label: confirm_label.into(),
+            cancel_id: "cancel-media-change",
+            cancel_label: t("キャンセル", "Cancel").into(),
+            destructive: action == Action::Remove,
+            on_confirm: Rc::new(move |_, cx| {
+                let _ = view.update(cx, |this, cx| {
+                    this.execute_action(confirmed_action.clone(), cx);
+                });
+            }),
+        };
+        self.session
+            .update(cx, |session, cx| session.open_confirm(modal, cx));
+    }
+
     fn action(&mut self, action: Action, cx: &mut Context<Self>) {
         if self.busy || self.removed || self.editors.read(cx).frozen() || self.retired(cx) {
             return;
         }
-        if !matches!(action, Action::Relink | Action::Audio(_))
-            && self.confirm.as_ref() != Some(&action)
-        {
-            self.confirm = Some(action);
-            cx.notify();
+        if !matches!(action, Action::Relink | Action::Audio(_)) {
+            self.request_confirm(action, cx);
+            return;
+        }
+        self.execute_action(action, cx);
+    }
+
+    fn execute_action(&mut self, action: Action, cx: &mut Context<Self>) {
+        if self.busy || self.removed || self.editors.read(cx).frozen() || self.retired(cx) {
             return;
         }
         let view = cx.entity().downgrade();
@@ -314,23 +384,39 @@ impl MediaView {
         }
         cx.notify();
     }
-    pub fn finish(&mut self, action: Action, result: Result<(), String>, cx: &mut Context<Self>) {
+    pub fn finish(&mut self, action: Action, result: Result<bool, String>, cx: &mut Context<Self>) {
         self.busy = false;
         self.inspecting = false;
-        self.confirm = None;
-        if action == Action::Relink {
-            self.streams.clear();
-            self.streams_loaded = false;
-        }
         match result {
-            Ok(()) => {
+            Ok(false) => {}
+            Ok(true) => {
+                if action == Action::Relink {
+                    self.streams.clear();
+                    self.streams_loaded = false;
+                }
                 self.removed = action == Action::Remove;
-                self.notice = Some(
-                    self.session
-                        .read(cx)
-                        .text("処理が完了しました", "Finished")
-                        .into(),
-                );
+                let (ja, en) = match action {
+                    Action::Relink => ("教材ファイルを変更しました", "Media file updated"),
+                    Action::Remove => (
+                        "ライブラリから除外しました",
+                        "Media removed from the library",
+                    ),
+                    Action::Import | Action::Embedded(_) => {
+                        ("字幕を取り込みました", "Subtitles imported")
+                    }
+                    Action::Audio(_) => ("音声トラックを変更しました", "Audio track updated"),
+                    Action::RestoreVersion(_) => {
+                        ("字幕を切り替えました", "Subtitle version changed")
+                    }
+                };
+                self.session.update(cx, |session, cx| {
+                    session.toast(
+                        super::toasts::ToastKind::Success,
+                        None,
+                        session.text(ja, en),
+                        cx,
+                    )
+                });
                 if !self.removed {
                     self.versions(cx);
                 }
@@ -359,6 +445,7 @@ impl Render for MediaView {
             .as_ref()
             .map(|media| media.title.clone())
             .unwrap_or_else(|| t("教材", "Media").into());
+        let tokens = surfaces(cx);
         let no_subtitles =
             self.streams_loaded && !self.streams.iter().any(|stream| stream.kind == "subtitle");
         let unsupported_subtitles = self.streams_loaded
@@ -367,99 +454,34 @@ impl Render for MediaView {
                 .streams
                 .iter()
                 .any(|stream| stream.kind == "subtitle" && stream.supported_text);
-        column().id("media-management").size_full().overflow_y_scroll().p_5().gap_3().bg(cx.theme().background).text_color(cx.theme().foreground)
-        .child(title("media-title", media_name.clone()))
-        .when_some(media.clone(),|body,media|body.child(muted(media.path)))
+        column().id("media-management").size_full().min_h(px(0.)).min_w(px(0.)).gap_0().bg(tokens.flyout).text_color(cx.theme().foreground)
+        .child(
+            column()
+                .flex_shrink_0()
+                .px_6()
+                .pt_5()
+                .pb_4()
+                .gap_1()
+                .border_b_1()
+                .border_color(tokens.flyout_border)
+                .child(dialog_title(media_name.clone()).id("media-title").role(gpui_kit::accesskit::Role::Heading).aria_level(1).aria_label(media_name))
+                .when_some(media.clone(), |body, media| body.child(muted(media.path))),
+        )
+        .child(
+            div()
+                .relative()
+                .flex_1()
+                .min_h(px(0.))
+                .min_w(px(0.))
+                .child(
+                    column()
+                        .id("media-scroll")
+                        .size_full()
+                        .overflow_y_scroll()
+                        .track_scroll(&self.scroll)
+                        .p_6()
+                        .gap_3()
         .when(self.retired(cx),|body|body.child(muted(t("データが復元されました。この画面を閉じて開き直してください。", "Data was restored; close and reopen this window."))))
-        .children(super::motion_controls::collapsible_reveal(
-            "media-confirm-reveal",
-            self.confirm.clone().map(|action| {
-                column()
-                    .p_4()
-                    .rounded(px(8.))
-                    .border_1()
-                    .border_color(if action == Action::Remove {
-                        cx.theme().danger
-                    } else {
-                        cx.theme().border
-                    })
-                    .child(
-                        div()
-                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                            .child(media_name.clone()),
-                    )
-                    .child(muted(match &action {
-                        Action::Embedded(index) => format!(
-                            "{} #{index}",
-                            t("切り替える字幕トラック", "Subtitle track to use")
-                        ),
-                        Action::RestoreVersion(id) => self
-                            .versions
-                            .iter()
-                            .find(|version| &version.id == id)
-                            .map(|version| {
-                                format!(
-                                    "{} · {}",
-                                    format_timestamp(&version.created_at),
-                                    version_label(&version.label, ja)
-                                )
-                            })
-                            .unwrap_or_else(|| id.clone()),
-                        Action::Import => t(
-                            "SRT / WebVTT の字幕ファイルを選択します。",
-                            "Choose an SRT / WebVTT subtitle file.",
-                        )
-                        .into(),
-                        _ => String::new(),
-                    }))
-                    .child(div().child(if action == Action::Remove {
-                        t(
-                            "教材と字幕を除外します。元のファイルと保存したフレーズ・音声・復習履歴は残ります。",
-                            "Remove media and subtitles; original files, phrases, clips and reviews stay.",
-                        )
-                    } else {
-                        t(
-                            "現在の字幕を置き換えます。前の履歴は保存されます。",
-                            "Replace the current subtitles; the previous edition is retained.",
-                        )
-                    }))
-                    .child(
-                        row()
-                            .justify_end()
-                            .child(
-                                button("cancel-media-change")
-                                    .accessibility_id("cancel-media-change")
-                                    .label(t("キャンセル", "Cancel"))
-                                    .disabled(disabled)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.confirm = None;
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                button("confirm-media-change")
-                                    .accessibility_id("confirm-media-change")
-                                    .when(action == Action::Remove, |button| button.danger())
-                                    .when(action != Action::Remove, |button| button.primary())
-                                    .label(if action == Action::Remove {
-                                        t("ライブラリから除外する", "Remove from library")
-                                    } else if action == Action::Import {
-                                        t("字幕ファイルを選ぶ", "Choose subtitle file")
-                                    } else {
-                                        t("この字幕へ切り替える", "Use these subtitles")
-                                    })
-                                    .disabled(disabled)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.action(action.clone(), cx)
-                                    })),
-                            ),
-                    )
-                    .into_any_element()
-            }),
-            false,
-            window,
-            cx,
-        ))
         .child(row().flex_wrap()
             .child(button("media-relink").accessibility_id("media-relink").label(t("ファイルを再指定", "Relink file")).disabled(disabled).on_click(cx.listener(|this,_,_,cx|this.action(Action::Relink,cx))))
             .child(button("media-streams").accessibility_id("media-streams").label(t("音声・字幕トラックを確認", "Inspect tracks")).disabled(disabled).on_click(cx.listener(|this,_,_,cx|this.inspect(cx))))
@@ -492,7 +514,7 @@ impl Render for MediaView {
                         media_id: media.id.clone(), kind: super::ai::AiKind::Transcription,
                         start_ms: 0, end_ms: media.duration_ms, focus_term: None,
                     };
-                    crate::desktop::dialog::close_then(window, cx, move |cx| {
+                    crate::ui::modals::close_then(window, cx, move |cx| {
                         session.update(cx, |session, cx| session.request_ai(intent, vec![], cx));
                     });
                 })))))
@@ -524,7 +546,7 @@ impl Render for MediaView {
             let id=version.id.clone();row().child(div().flex_1().child(format!("{} · {} · {} {}",format_timestamp(&version.created_at),version_label(&version.label, ja),version.segments.len(),t("行", "rows"))))
             .child(compact_button(("restore-subtitles",index)).accessibility_id(format!("restore-subtitles-{index}")).label(t("この字幕へ切り替える", "Use these subtitles")).disabled(disabled).on_click(cx.listener(move|this,_,_,cx|this.action(Action::RestoreVersion(id.clone()),cx))))
         }))
-        .child(row().pt_4().border_t_1().border_color(cx.theme().border).child(button("remove-media").danger().accessibility_id("remove-media").label(t("ライブラリから除外", "Remove from library")).disabled(disabled).on_click(cx.listener(|this,_,_,cx|this.action(Action::Remove,cx)))))
+        .child(row().pt_4().border_t_1().border_color(tokens.flyout_border).child(button("remove-media").danger().accessibility_id("remove-media").label(t("ライブラリから除外", "Remove from library")).disabled(disabled).on_click(cx.listener(|this,_,_,cx|this.action(Action::Remove,cx)))))
         .children(super::motion_controls::collapsible_reveal(
             "media-error-reveal",
             self.error
@@ -533,17 +555,28 @@ impl Render for MediaView {
             false,
             window,
             cx,
-        ))
-        .children(super::motion_controls::collapsible_reveal(
-            "media-notice-reveal",
-            self.notice
-                .clone()
-                .map(|notice| muted(notice).into_any_element()),
-            false,
-            window,
-            cx,
-        ))
-        .child(row().justify_end().child(button("close-media").accessibility_id("close-media").label(t("閉じる", "Close")).disabled(self.busy).on_click(|_,window,cx| { crate::desktop::dialog::request_close(window,cx); })))
+        )),
+                )
+                .child(Scrollbar::vertical("media-scrollbar", &self.scroll)),
+        )
+        .child(
+            row()
+                .flex_shrink_0()
+                .justify_end()
+                .px_6()
+                .py_4()
+                .border_t_1()
+                .border_color(tokens.flyout_border)
+                .child(
+                    button("close-media")
+                        .accessibility_id("close-media")
+                        .label(t("閉じる", "Close"))
+                        .disabled(self.busy)
+                        .on_click(|_, window, cx| {
+                            crate::ui::modals::request_close(window, cx);
+                        }),
+                ),
+        )
     }
 }
 

@@ -25,7 +25,8 @@ public static class SurtitleStudyWindowMetrics {
     $transform.Resize($width + $outer.Width - $client.Right, $height + $outer.Height - $client.Bottom)
     $null = Wait-UiState {
         [SurtitleStudyWindowMetrics]::GetClientRect($hwnd, [ref]$client) -and
-            [Math]::Abs($client.Right - $width) -le 2 -and [Math]::Abs($client.Bottom - $height) -le 2
+            $client.Right -ge $width -and $client.Right -le $width + 2 -and
+            [Math]::Abs($client.Bottom - $height) -le 2
     } 'an 840 by 443 logical pixel client area'
 }
 
@@ -52,7 +53,8 @@ with sqlite3.connect(uri, uri=True) as db:
     if (!$script:UiApp.WaitForExit(10000)) { throw 'The interrupted fixture process did not exit.' }
 
     Start-UiApp -AiScenario 'success'
-    Click-Ui -Id 'nav-activity'
+    Set-CompactStudyWindow
+    Click-Ui -Id nav-activity -Enabled
     $unknown = Wait-Ui -Id 'unknown-state-*' -Name "Unknown outcome · $script:MainTitle · *" -LikeName
     $unknownId = $unknown.Current.AutomationId
     $acknowledge = Wait-Ui -Name 'Acknowledge outcome' -Type Button -Enabled
@@ -64,7 +66,7 @@ with sqlite3.connect(uri, uri=True) as db:
     if (Find-Ui -Id 'activity-close') { Click-Ui -Id 'activity-close' }
     Restart-UiApp
     $null = Wait-Ui -Id 'study-*' -Name $script:MainTitle -Type Button
-    Click-Ui -Id 'nav-activity'
+    Click-Ui -Id nav-activity -Enabled
     $null = Wait-Ui -Id 'activity-close' -Enabled
     if (Find-Ui -Name 'Acknowledge outcome' -Type Button) {
         throw 'Acknowledgement of the interrupted request did not survive restart.'

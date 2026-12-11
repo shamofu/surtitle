@@ -157,6 +157,34 @@ impl Harness {
         cx: &mut TestAppContext,
         dispatch: impl Fn(crate::runtime::MainThreadTask) -> anyhow::Result<()> + Send + Sync + 'static,
     ) -> Self {
+        let this = Self::start_with_dispatch(cx, dispatch);
+        this.wait(cx, "initial snapshot and settings editor", |view, app| {
+            view.session.read(app).snapshot.is_some()
+                && !view.editors.read(app).pending()
+                && view
+                    .editors
+                    .read(app)
+                    .key_for("settings", "default")
+                    .and_then(|key| view.editors.read(app).view(&key))
+                    .is_some_and(|editor| editor.ready)
+        });
+        let backend = cx.read(|app| this.view.read(app).session.read(app).backend.clone());
+        let in_flight = backend.in_flight.clone();
+        let ready = backend
+            .host
+            .runtime()
+            .spawn(async move { in_flight.drained().await });
+        this.wait(cx, "initial route data callbacks", |_, _| {
+            ready.is_finished()
+        });
+        backend.host.runtime().block_on(ready).unwrap();
+        this
+    }
+
+    fn start_with_dispatch(
+        cx: &mut TestAppContext,
+        dispatch: impl Fn(crate::runtime::MainThreadTask) -> anyhow::Result<()> + Send + Sync + 'static,
+    ) -> Self {
         // These integration tests intentionally combine the fake GUI executor
         // with real Tokio/SQLite IO; the scheduler's supported parking mode
         // permits worker-thread wakeups without pretending IO is deterministic.
@@ -220,34 +248,13 @@ impl Harness {
             )
             .unwrap()
         });
-        let this = Self {
+        Self {
             window,
             view,
             state,
             host,
             root,
-        };
-        this.wait(cx, "initial snapshot and settings editor", |view, app| {
-            view.session.read(app).snapshot.is_some()
-                && !view.editors.read(app).pending()
-                && view
-                    .editors
-                    .read(app)
-                    .key_for("settings", "default")
-                    .and_then(|key| view.editors.read(app).view(&key))
-                    .is_some_and(|editor| editor.ready)
-        });
-        let backend = cx.read(|app| this.view.read(app).session.read(app).backend.clone());
-        let in_flight = backend.in_flight.clone();
-        let ready = backend
-            .host
-            .runtime()
-            .spawn(async move { in_flight.drained().await });
-        this.wait(cx, "initial route data callbacks", |_, _| {
-            ready.is_finished()
-        });
-        backend.host.runtime().block_on(ready).unwrap();
-        this
+        }
     }
 
     fn wait(
@@ -924,7 +931,7 @@ fn long_review_answer_can_scroll_to_a_rating_and_persist_the_review(cx: &mut Tes
         // Scroll actual saved answer content, without assuming whether grading
         // is below the answer or held in a fixed footer. No audio is played.
         window.scroll(
-            "review-answer-scroll",
+            "review-content-scroll",
             ScrollDelta::Pixels(point(px(0.), px(-100_000.))),
             app,
         );
@@ -1249,15 +1256,10 @@ fn study_route_search_marked_rows_and_long_text_keep_the_selected_source(cx: &mu
         window.click("edit-subtitle", app)
     })
     .unwrap();
-    harness.wait(cx, "selected source editor window", |_, app| {
-        app.windows().len() == 2
+    harness.wait(cx, "selected source editor modal", |root, app| {
+        root.session.read(app).modal_open && app.windows().len() == 1
     });
-    let dialog = cx.read(|app| {
-        app.windows()
-            .into_iter()
-            .find(|window| *window != harness.window)
-            .unwrap()
-    });
+    let dialog = harness.window;
     harness.wait_window(cx, dialog, "selected source text loaded", |window| {
         window
             .try_find_by_label("Subtitle")
@@ -1322,13 +1324,10 @@ fn study_export_opens_subtitle_formats_for_the_current_media(cx: &mut TestAppCon
         window.click("study-export", app)
     })
     .unwrap();
-    harness.wait(cx, "media export dialog", |_, app| app.windows().len() == 2);
-    let dialog = cx.read(|app| {
-        app.windows()
-            .into_iter()
-            .find(|window| *window != harness.window)
-            .unwrap()
+    harness.wait(cx, "media export modal", |root, app| {
+        root.session.read(app).modal_open && app.windows().len() == 1
     });
+    let dialog = harness.window;
     harness.wait_window(cx, dialog, "media subtitle export formats", |window| {
         window.try_find("srt").is_some() && window.try_find("vtt").is_some()
     });

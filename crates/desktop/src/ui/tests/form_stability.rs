@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::*;
+use crate::application::operations::OperationContext;
+use gpui_kit::component::ActiveTheme;
 use gpui_kit::test::TestEventExt;
 
 fn settings_window(harness: &Harness, width: f32, cx: &mut TestAppContext) -> AnyWindowHandle {
@@ -57,6 +59,229 @@ fn locale(harness: &Harness, value: &str, cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn notebook_search_keeps_the_visible_hint_and_keyboard_shortcut(cx: &mut TestAppContext) {
+    let harness = Harness::open(cx);
+    harness.route(cx, "cards");
+    let shortcut =
+        gpui_kit::component::kbd::Kbd::format(&gpui_kit::Keystroke::parse("ctrl-f").unwrap());
+    for (locale_id, placeholder, accessible_label) in [
+        (
+            "en",
+            "Search notebook",
+            "Search phrases, translations, notes",
+        ),
+        ("ja", "ノートを検索", "表現・訳・解説を検索"),
+    ] {
+        locale(&harness, locale_id, cx);
+        for (width, height) in [(840., 443.), (1024., 720.), (1600., 1000.)] {
+            cx.simulate_window_resize(harness.window, size(px(width), px(height)));
+            harness.route(cx, "notebook-cards");
+            cx.update_window(harness.window, |_, window, app| {
+                window.render_frame(app);
+                super::keyboard::tab_to(window, app, "cards-export");
+                let field = window.find("card-search");
+                assert!(field.visible());
+                assert_eq!(field.placeholder(), Some(placeholder));
+                assert_eq!(field.label(), Some(accessible_label));
+                assert_eq!(field.focused(), Some(false));
+                let editor = window.within("card-search").find("input-state").bounds();
+                let shortcut_visible =
+                    gpui_kit::base::test_support::texts(window)
+                        .into_iter()
+                        .any(|text| {
+                            text.visible()
+                                && text.text() == shortcut
+                                && text
+                                    .path()
+                                    .contains(&gpui_kit::ElementId::from("card-search"))
+                                && text.bounds().left() >= editor.right()
+                        });
+                assert!(shortcut_visible, "{locale_id} at {width}px");
+                let run = gpui_kit::TextRun {
+                    len: placeholder.len(),
+                    font: gpui_kit::font(app.theme().font_family.clone()),
+                    color: app.theme().foreground,
+                    ..Default::default()
+                };
+                let text = window.text_system().shape_line(
+                    placeholder.into(),
+                    window.rem_size() * 0.875,
+                    &[run],
+                    None,
+                );
+                assert!(text.width <= editor.size.width, "{locale_id} at {width}px");
+
+                window.press("ctrl-f", app);
+                assert_eq!(window.find("card-search").focused(), Some(true));
+                window.input("at home", app);
+                assert_eq!(window.find("card-search").value(), Some("at home"));
+                window.press("ctrl-a", app);
+                window.press("backspace", app);
+                assert_eq!(window.find("card-search").value(), Some(""));
+            })
+            .unwrap();
+        }
+    }
+    harness.close(cx);
+}
+
+#[gpui_kit::test]
+fn settings_tool_progress_switches_when_the_total_becomes_known(cx: &mut TestAppContext) {
+    let harness = Harness::open(cx);
+    harness.route(cx, "settings");
+    cx.update_window(harness.window, |_, window, app| {
+        window.render_frame(app);
+        window.click("settings-tab-tools", app);
+    })
+    .unwrap();
+    let operation = harness
+        .state
+        .test_operations()
+        .start(
+            "tool_download",
+            "FFmpeg download",
+            OperationContext {
+                tool_id: Some("ffmpeg"),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let reporter = operation.reporter();
+    let progress_id = format!("tool-operation-progress-ffmpeg-{}", reporter.id());
+    let bar = cx.read(|app| *app.theme().tokens.progress_bar);
+    let paints_progress = |window: &Window, fraction: f32, start_fraction: f32| {
+        let Some(progress) = window.try_find(progress_id.clone()) else {
+            return false;
+        };
+        assert_eq!(progress.role(), Some(gpui_kit::Role::ProgressIndicator));
+        assert_eq!(progress.label(), Some("FFmpeg download"));
+        assert!(progress.visible());
+        let bounds = progress.bounds();
+        let scale = window.scale_factor();
+        window.painted_quads().into_iter().any(|quad| {
+            quad.background.as_solid() == Some(bar)
+                && (px(quad.bounds.origin.y.0 / scale) - bounds.top()).abs() <= px(1.)
+                && (px(quad.bounds.origin.x.0 / scale)
+                    - (bounds.left() + bounds.size.width * start_fraction))
+                    .abs()
+                    <= px(1.)
+                && (px(quad.bounds.size.width.0 / scale) - bounds.size.width * fraction).abs()
+                    <= px(1.)
+        })
+    };
+
+    reporter.progress("downloading", Some(60), None, Some("bytes"));
+    harness.wait_window(
+        cx,
+        harness.window,
+        "indeterminate tool progress",
+        |window| paints_progress(window, 0.35, 0.325),
+    );
+    let before = bounds(cx, harness.window, &progress_id);
+
+    reporter.progress("downloading", Some(60), Some(100), Some("bytes"));
+    harness.wait_window(cx, harness.window, "60% tool progress", |window| {
+        paints_progress(window, 0.6, 0.)
+    });
+    assert_eq!(bounds(cx, harness.window, &progress_id), before);
+
+    operation.finish(&Ok(()), false, None);
+    harness.wait_window(
+        cx,
+        harness.window,
+        "finished tool progress clears",
+        |window| window.try_find(progress_id.clone()).is_none(),
+    );
+    harness.close(cx);
+}
+
+#[gpui_kit::test]
+fn recovery_copies_only_the_selected_part_of_saved_input(cx: &mut TestAppContext) {
+    const SAVED: &str = "89.123456789012345678901234567890";
+    let harness = Harness::open(cx);
+    commands::ui_drafts::save_ui_draft(
+        &harness.state,
+        surtitle_core::workspace::SaveUiDraft {
+            kind: "settings".into(),
+            entity_id: "default".into(),
+            expected_revision: 0,
+            fields: [("retentionInput".into(), SAVED.into())].into(),
+        },
+    )
+    .unwrap();
+    harness.update(cx, |root, window, cx| root.open_recovery(window, cx));
+    harness.wait_window(cx, harness.window, "saved recovery input", |window| {
+        window.try_find("recovery-content").is_some_and(|document| {
+            document.visible() && document.value().is_some_and(|s| s.contains(SAVED))
+        })
+    });
+    cx.update_window(harness.window, |_, window, app| {
+        let document = window.find("recovery-content");
+        let raw = document.value().unwrap();
+        let bounds = document.bounds();
+        let first_line = bounds.top() + px(20.);
+        window.drag(
+            point(bounds.left() + px(13.), first_line),
+            point(bounds.left() + px(172.), first_line),
+            app,
+        );
+        let selected = gpui_kit::base::TextSelection::selected_text(window, app);
+        assert!(selected.contains("89."), "selected text: {selected:?}");
+        assert!(selected.len() < raw.len() && raw.contains(&selected));
+        window.press("ctrl-c", app);
+        assert_eq!(
+            app.read_from_clipboard().and_then(|item| item.text()),
+            Some(selected)
+        );
+    })
+    .unwrap();
+    harness.close(cx);
+}
+
+#[gpui_kit::test]
+fn settings_language_picker_searches_both_names_and_keeps_custom_codes(cx: &mut TestAppContext) {
+    let harness = Harness::open(cx);
+    locale(&harness, "en", cx);
+    let window = settings_window(&harness, 1024., cx);
+    harness.wait_window(cx, window, "settings language loaded", |window| {
+        window
+            .try_find("settings-learningLanguage")
+            .is_some_and(|field| field.value() == Some("en") && field.disabled() != Some(true))
+    });
+    cx.update_window(window, |_, window, app| {
+        window.click("language-options-learningLanguage", app);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(window, |_, window, app| window.input("イタリア", app))
+        .unwrap();
+    cx.executor().advance_clock(Duration::from_millis(250));
+    cx.run_until_parked();
+    cx.update_window(window, |_, window, app| {
+        window.render_frame(app);
+        window.press("down", app);
+        window.press("enter", app);
+    })
+    .unwrap();
+    harness.wait_window(cx, window, "language selection committed", |window| {
+        window.find("settings-learningLanguage").value() == Some("it")
+    });
+    cx.update_window(window, |_, window, app| {
+        window.click("settings-learningLanguage", app);
+        window.press("ctrl-a", app);
+        window.input("pt-BR", app);
+        window.press("tab", app);
+    })
+    .unwrap();
+    harness.wait_window(cx, window, "custom language code survives blur", |window| {
+        window.find("settings-learningLanguage").value() == Some("pt-BR")
+    });
+    cx.update_window(window, |_, window, _| window.remove_window())
+        .unwrap();
+    harness.close(cx);
+}
+
+#[gpui_kit::test]
 fn settings_validation_does_not_move_later_fields(cx: &mut TestAppContext) {
     let harness = Harness::open(cx);
     for language in ["en", "ja"] {
@@ -97,22 +322,26 @@ fn import_language_search_keeps_file_controls_in_place(cx: &mut TestAppContext) 
     for language in ["en", "ja"] {
         locale(&harness, language, cx);
         for width in [480., 1000.] {
-            let dialog = harness.update(cx, |root, _, cx| {
-                let backend = root.session.read(cx).backend.clone();
-                let workspace = cx.new(|cx| import::ImportWorkspace::new(backend, cx));
-                import::open(root.session.clone(), workspace, cx).unwrap()
+            harness.update(cx, |root, window, cx| {
+                let workspace = cx.new(|cx| import::ImportWorkspace::new(root.session.clone(), cx));
+                let dialog = import::open(root.session.clone(), workspace, window, cx);
+                root.modals.update(cx, |modals, cx| {
+                    modals.open_primary(modals::ActiveModal::Import(dialog), window, cx);
+                });
             });
-            cx.simulate_window_resize(dialog, size(px(width), px(780.)));
-            harness.wait_window(cx, dialog, "import ready", |window| {
-                window.find("import-pick").disabled() != Some(true)
+            cx.simulate_window_resize(harness.window, size(px(width), px(780.)));
+            harness.wait_window(cx, harness.window, "import ready", |window| {
+                window
+                    .try_find("import-pick")
+                    .is_some_and(|node| node.disabled() != Some(true))
             });
-            cx.update_window(dialog, |_, window, app| {
+            cx.update_window(harness.window, |_, window, app| {
                 window.click("import-language-options", app)
             })
             .unwrap();
-            let before = bounds(cx, dialog, "import-pick");
+            let before = bounds(cx, harness.window, "import-pick");
             for text in ["", "language-with-no-match", "a", "en"] {
-                cx.update_window(dialog, |_, window, app| {
+                cx.update_window(harness.window, |_, window, app| {
                     let label = if language == "ja" {
                         "学習する言語"
                     } else {
@@ -128,7 +357,7 @@ fn import_language_search_keeps_file_controls_in_place(cx: &mut TestAppContext) 
                     }
                 })
                 .unwrap();
-                harness.wait_window(cx, dialog, "language search updated", |window| {
+                harness.wait_window(cx, harness.window, "language search updated", |window| {
                     window
                         .find_by_label(if language == "ja" {
                             "学習する言語"
@@ -140,12 +369,17 @@ fn import_language_search_keeps_file_controls_in_place(cx: &mut TestAppContext) 
                 });
                 assert_eq!(
                     before,
-                    bounds(cx, dialog, "import-pick"),
+                    bounds(cx, harness.window, "import-pick"),
                     "suggestions moved file picker: {language}, {text}"
                 );
             }
-            cx.update_window(dialog, |_, window, _| window.remove_window())
-                .unwrap();
+            cx.update_window(harness.window, |_, window, app| {
+                assert!(modals::request_close(window, app));
+            })
+            .unwrap();
+            harness.wait(cx, "import modal closed", |root, app| {
+                !root.modals.read(app).is_open()
+            });
         }
     }
     harness.close(cx);
@@ -172,43 +406,44 @@ fn source_save_completion_keeps_action_bounds(cx: &mut TestAppContext) {
                 )
                 .unwrap();
             });
-            let dialog = cx.read(|app| {
-                app.windows()
-                    .into_iter()
-                    .find(|window| *window != harness.window)
-                    .unwrap()
+            harness.wait(cx, "source modal opened", |root, app| {
+                app.windows().len() == 1 && root.modals.read(app).is_open()
             });
-            cx.simulate_window_resize(dialog, size(px(width), px(780.)));
-            harness.wait_window(cx, dialog, "source ready", |window| {
-                window.find("save-source").disabled() != Some(true)
+            cx.simulate_window_resize(harness.window, size(px(width), px(780.)));
+            harness.wait_window(cx, harness.window, "source ready", |window| {
+                window
+                    .try_find("save-source")
+                    .is_some_and(|node| node.disabled() != Some(true))
             });
-            let before_close = bounds(cx, dialog, "close-source");
-            let before_save = bounds(cx, dialog, "save-source");
-            let before_viewport = bounds(cx, dialog, "source-editor-scroll");
+            let before_close = bounds(cx, harness.window, "close-source");
+            let before_save = bounds(cx, harness.window, "save-source");
+            let before_viewport = bounds(cx, harness.window, "source-editor-scroll");
             let lock =
                 rusqlite::Connection::open(harness.root.path().join("data-v1/learning.sqlite"))
                     .unwrap();
             lock.execute_batch("BEGIN IMMEDIATE").unwrap();
-            cx.update_window(dialog, |_, window, app| window.click("save-source", app))
-                .unwrap();
-            harness.wait_window(cx, dialog, "source save in flight", |window| {
+            cx.update_window(harness.window, |_, window, app| {
+                window.click("save-source", app)
+            })
+            .unwrap();
+            harness.wait_window(cx, harness.window, "source save in flight", |window| {
                 window.find("save-source").disabled() == Some(true)
                     && window.find("close-source").disabled() == Some(true)
             });
             assert_eq!(
                 before_close,
-                bounds(cx, dialog, "close-source"),
+                bounds(cx, harness.window, "close-source"),
                 "save in flight moved close: {language}, {width}"
             );
-            assert_eq!(before_save, bounds(cx, dialog, "save-source"));
+            assert_eq!(before_save, bounds(cx, harness.window, "save-source"));
             assert_eq!(
                 before_viewport,
-                bounds(cx, dialog, "source-editor-scroll"),
+                bounds(cx, harness.window, "source-editor-scroll"),
                 "save in flight resized editor viewport: {language}, {width}"
             );
             lock.execute_batch("ROLLBACK").unwrap();
-            harness.wait(cx, "clean source save closes dialog", |_, app| {
-                app.windows().len() == 1
+            harness.wait(cx, "clean source save closes modal", |root, app| {
+                app.windows().len() == 1 && !root.modals.read(app).is_open()
             });
             harness.close(cx);
         }
@@ -313,13 +548,15 @@ fn completed_imports_preserve_row_bounds(cx: &mut TestAppContext) {
     for language in ["en", "ja"] {
         locale(&harness, language, cx);
         for width in [480., 1000.] {
-            let (dialog, workspace) = harness.update(cx, |root, _, cx| {
-                let backend = root.session.read(cx).backend.clone();
-                let workspace = cx.new(|cx| import::ImportWorkspace::new(backend, cx));
-                let dialog = import::open(root.session.clone(), workspace.clone(), cx).unwrap();
-                (dialog, workspace)
+            let workspace = harness.update(cx, |root, window, cx| {
+                let workspace = cx.new(|cx| import::ImportWorkspace::new(root.session.clone(), cx));
+                let dialog = import::open(root.session.clone(), workspace.clone(), window, cx);
+                root.modals.update(cx, |modals, cx| {
+                    modals.open_primary(modals::ActiveModal::Import(dialog), window, cx);
+                });
+                workspace
             });
-            cx.simulate_window_resize(dialog, size(px(width), px(1000.)));
+            cx.simulate_window_resize(harness.window, size(px(width), px(1000.)));
             harness.wait(cx, "import workspace ready", |_, app| {
                 workspace.read(app).view().ready
             });
@@ -358,7 +595,7 @@ fn completed_imports_preserve_row_bounds(cx: &mut TestAppContext) {
                     .collect()
             });
             let measure = |cx: &mut TestAppContext| {
-                cx.update_window(dialog, |_, window, app| {
+                cx.update_window(harness.window, |_, window, app| {
                     window.render_frame(app);
                     row_ids
                         .iter()
@@ -382,8 +619,13 @@ fn completed_imports_preserve_row_bounds(cx: &mut TestAppContext) {
                 measure(cx),
                 "completed rows moved: {language}, {width}"
             );
-            cx.update_window(dialog, |_, window, _| window.remove_window())
-                .unwrap();
+            cx.update_window(harness.window, |_, window, app| {
+                assert!(modals::request_close(window, app));
+            })
+            .unwrap();
+            harness.wait(cx, "import modal closed", |root, app| {
+                !root.modals.read(app).is_open()
+            });
         }
     }
     harness.close(cx);

@@ -69,11 +69,18 @@ pub(in crate::ui) fn destination_picker(
     cx: &gpui_kit::App,
     on_select: impl Fn(String, &mut Window, &mut gpui_kit::App) + 'static,
 ) -> gpui_kit::AnyElement {
+    let surfaces = super::super::style::surfaces(cx);
     let query = search.read(cx).value().trim().to_lowercase();
     let mut choices = column()
         .id("card-destinations")
         .max_h(px(240.))
-        .overflow_y_scroll();
+        .overflow_y_scroll()
+        .gap_1()
+        .p_1()
+        .rounded(px(RADIUS_SM))
+        .bg(surfaces.card)
+        .border_1()
+        .border_color(surfaces.card_border);
     let select = std::rc::Rc::new(on_select);
     let mut contexts = BTreeMap::new();
     let mut matches = Vec::new();

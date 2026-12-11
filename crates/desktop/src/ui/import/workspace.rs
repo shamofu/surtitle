@@ -100,6 +100,7 @@ pub(crate) struct View {
 }
 struct Model {
     view: View,
+    added_since_notice: usize,
     revision: u64,
     version: u64,
     persisted: u64,
@@ -212,6 +213,7 @@ impl Model {
             return;
         }
         self.retired = true;
+        self.added_since_notice = 0;
         self.view.frozen = true;
         self.persistence_error = Some(ERR_WORKSPACE_CHANGED.into());
         for row in &mut self.view.rows {
@@ -350,6 +352,7 @@ impl Workspace {
     pub fn new(generation: Arc<AtomicU64>) -> Arc<Self> {
         Arc::new(Self {
             model: Mutex::new(Model {
+                added_since_notice: 0,
                 view: View {
                     ready: false,
                     learning: "en".into(),
@@ -385,6 +388,15 @@ impl Workspace {
     }
     pub fn view(&self) -> View {
         self.model.lock().unwrap().view.clone()
+    }
+    pub fn poll_changes(&self) -> (u64, usize) {
+        let mut model = self.model.lock().unwrap();
+        let added = if model.view.busy {
+            0
+        } else {
+            std::mem::take(&mut model.added_since_notice)
+        };
+        (model.view.change, added)
     }
     fn update(&self, f: impl FnOnce(&mut Model)) {
         f(&mut self.model.lock().unwrap());
@@ -581,6 +593,7 @@ impl Workspace {
             model.generation = self.generation.load(Ordering::Acquire);
             model.retired = false;
             model.restored = true;
+            model.added_since_notice = 0;
             model.view.ready = false;
             model.view.error = None;
             model.load_failed = false;
@@ -845,6 +858,7 @@ impl Workspace {
                                 Ok(result) => {
                                     row.media_id = Some(result.media_id);
                                     row.status = if result.created {
+                                        model.added_since_notice += 1;
                                         Status::Imported
                                     } else {
                                         Status::Existing

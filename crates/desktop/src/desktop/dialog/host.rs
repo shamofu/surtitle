@@ -26,6 +26,7 @@ fn host(window: &Window, cx: &App) -> Option<Rc<RefCell<Host>>> {
         .get(&window.window_handle().window_id())
         .cloned()
 }
+#[cfg(test)]
 pub(crate) fn set_close_guard(
     window: &Window,
     cx: &App,
@@ -149,11 +150,8 @@ pub(crate) fn install_with_error(
 /// Returns whether a request was queued (false for duplicate/closed requests).
 /// Guard evaluation is deferred out of the caller's entity borrow. Refused
 /// continuations are discarded, never retained for an unrelated later close.
-pub(crate) fn close_then(
-    window: &mut Window,
-    cx: &mut App,
-    after: impl FnOnce(&mut App) + 'static,
-) -> bool {
+#[cfg(test)]
+fn close_then(window: &mut Window, cx: &mut App, after: impl FnOnce(&mut App) + 'static) -> bool {
     queue_close(window, cx, Some(Box::new(after)))
 }
 pub(crate) fn request_close(window: &mut Window, cx: &mut App) -> bool {
@@ -212,7 +210,8 @@ fn close(window: &mut Window, cx: &mut App, after: Option<AfterClose>) -> bool {
 }
 /// Cancel a queued close before its guard accepts it. A hidden window is
 /// shown only after the renderer submits its first frame.
-pub(crate) fn activate(window: &mut Window, cx: &mut App) {
+#[cfg(test)]
+fn activate(window: &mut Window, cx: &mut App) {
     if let Some(shared) = host(window, cx) {
         let mut state = shared.borrow_mut();
         state.pending_close = false;

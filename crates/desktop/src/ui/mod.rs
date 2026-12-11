@@ -2,17 +2,23 @@
 mod activity_window;
 pub(crate) mod ai;
 pub(crate) mod assets;
+pub(crate) mod caption;
 mod captions;
 mod cards;
 pub(crate) mod editors;
+pub(crate) mod icon_motion;
 mod import;
 mod in_flight;
 mod keyboard;
+mod languages;
 mod library;
 mod media;
+pub(crate) mod modals;
 pub(crate) mod motion;
-mod motion_controls;
+pub(crate) mod motion_controls;
+pub(crate) mod nav_indicator;
 mod recovery;
+pub(crate) mod scrollbar;
 pub(crate) mod session;
 mod settings;
 mod source_editors;
@@ -21,6 +27,7 @@ mod study;
 pub(crate) mod style;
 #[cfg(test)]
 mod tests;
+pub(crate) mod toasts;
 mod transfer;
 
 use crate::{
@@ -29,18 +36,17 @@ use crate::{
 };
 use editors::{EditorRegistry, FlushPurpose};
 use gpui_kit::assets::IconName;
-use gpui_kit::base::TestSupportExt;
-use gpui_kit::component::button::{ButtonCustomVariant, ButtonVariants};
+use gpui_kit::base::{DeferredPopover, GlobalState, TestSupportExt};
 use gpui_kit::component::{
-    ActiveTheme, Icon, Sizable, Theme, ThemeMode, WindowExt, alert::Alert, badge::Badge,
-    spinner::Spinner,
+    ActiveTheme, Sizable, Theme, ThemeMode, WindowExt,
+    alert::Alert,
+    menu::{PopupMenu, PopupMenuItem},
 };
 use gpui_kit::{
-    AppContext, Context, Entity, FontWeight, Subscription, Window, div, prelude::*, px,
+    AppContext, Context, DismissEvent, Entity, Focusable, Subscription, Window, div, prelude::*, px,
 };
 use session::{Backend, Route, Session, UiEvent};
 use std::{path::PathBuf, sync::mpsc::Receiver, time::Duration};
-use style::Button;
 
 fn format_date_time(date_time: time::OffsetDateTime) -> String {
     format!(
@@ -56,6 +62,12 @@ fn format_local_date_time(instant: time::OffsetDateTime) -> String {
     format_date_time(instant.checked_to_offset(offset).unwrap_or(instant))
 }
 
+struct TitleBarMenu {
+    menu: Entity<PopupMenu>,
+    _deferred: DeferredPopover,
+    _dismiss: Subscription,
+}
+
 pub(crate) struct DesktopView {
     session: Entity<Session>,
     library: Entity<library::LibraryView>,
@@ -68,14 +80,17 @@ pub(crate) struct DesktopView {
     ai: Entity<ai::AiView>,
     route: Route,
     last_study_media: Option<String>,
-    last_nav_index: usize,
     motion_viewport: Option<gpui_kit::Size<gpui_kit::Pixels>>,
     navigation_focus: [gpui_kit::FocusHandle; 4],
     page_focus: gpui_kit::FocusHandle,
+    title_bar: caption::TitleBarRow,
+    title_bar_menu: Option<TitleBarMenu>,
+    theme_focus: gpui_kit::FocusHandle,
+    modals: Entity<modals::ModalHost>,
+    toasts: Entity<toasts::ToastHost>,
     close_pending: bool,
     close_ready: bool,
     transfer_pending: bool,
-    recovery: Option<(gpui_kit::AnyWindowHandle, Entity<recovery::RecoveryView>)>,
     recovery_subscription: Option<Subscription>,
     activity_open: bool,
     activity_drawer: Entity<activity_window::ActivityDrawer>,
@@ -122,6 +137,10 @@ impl DesktopView {
         let settings =
             cx.new(|cx| settings::SettingsView::new(session.clone(), editors.clone(), window, cx));
         let ai = cx.new(|cx| ai::AiView::new(session.clone(), editors.clone(), window, cx));
+        let title_bar = caption::TitleBarRow::new();
+        let modals = cx.new(|cx| modals::ModalHost::new(session.clone(), window, cx));
+        let toasts = cx.new(|cx| toasts::ToastHost::new(session.clone(), cx));
+        let modals_observer = cx.observe(&modals, |_, _, cx| cx.notify());
         let subscription =
             cx.subscribe_in(&session, window, |this, _, event: &UiEvent, window, cx| {
                 if let UiEvent::Navigate(route) = event {
@@ -179,31 +198,24 @@ impl DesktopView {
                     this.ai
                         .update(cx, |ai, cx| ai.open_job(job_id.clone(), window, cx));
                 }
-                if let UiEvent::ManageMedia(id) = event
-                    && let Err(error) = media::open(
-                        cx.entity().downgrade(),
-                        this.session.clone(),
-                        this.editors.clone(),
-                        id.clone(),
-                        cx,
-                    )
-                {
-                    this.error = Some(error.to_string());
+                if let UiEvent::ManageMedia(id) = event {
+                    this.open_media(id.clone(), None, window, cx);
                 }
                 if let UiEvent::ManageSubtitles {
                     media_id,
                     stream_index,
                 } = event
-                    && let Err(error) = media::open_embedded(
-                        cx.entity().downgrade(),
-                        this.session.clone(),
-                        this.editors.clone(),
-                        media_id.clone(),
-                        *stream_index,
-                        cx,
-                    )
                 {
-                    this.error = Some(error.to_string());
+                    this.open_media(media_id.clone(), Some(*stream_index), window, cx);
+                }
+                if matches!(event, UiEvent::OpenImport) {
+                    this.open_import(window, cx);
+                }
+                if let UiEvent::OpenCardEditor(Some(id)) = event {
+                    this.open_card_editor(id.clone(), window, cx);
+                }
+                if let UiEvent::OpenSourceEditor { key, .. } = event {
+                    this.open_source_editor(key.clone(), window, cx);
                 }
                 if let UiEvent::RebindAi {
                     continuation_id,
@@ -316,14 +328,17 @@ impl DesktopView {
             ai,
             route: Route::Library,
             last_study_media: None,
-            last_nav_index: 0,
             motion_viewport: None,
             navigation_focus: std::array::from_fn(|_| cx.focus_handle()),
             page_focus: cx.focus_handle(),
+            title_bar,
+            title_bar_menu: None,
+            theme_focus: cx.focus_handle(),
+            modals,
+            toasts,
             close_pending: false,
             close_ready: false,
             transfer_pending: false,
-            recovery: None,
             recovery_subscription: None,
             activity_open: false,
             activity_drawer,
@@ -336,6 +351,7 @@ impl DesktopView {
                 appearance,
                 activation,
                 activity_errors,
+                modals_observer,
             ],
         }
     }
@@ -622,6 +638,92 @@ impl DesktopView {
             self.open_activity(window, cx);
         }
     }
+    fn toggle_title_bar_menu(
+        &mut self,
+        was_open: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // A press on More can dismiss the open menu before it reaches the trigger.
+        if self.title_bar_menu.is_some() != was_open {
+            return;
+        }
+        if was_open {
+            self.title_bar_menu = None;
+            self.activity_focus.focus(window, cx);
+            cx.notify();
+            return;
+        }
+        let session = self.session.read(cx);
+        let more_label = session.text("その他", "More").to_owned();
+        let activity_label = session.text("処理状況", "Activity").to_owned();
+        let theme_label = session
+            .text("テーマを切り替える", "Toggle theme")
+            .to_owned();
+        let theme_icon = caption::theme_icon(cx);
+        let owner = cx.weak_entity();
+        let menu = PopupMenu::build(window, cx, |menu, _, _| {
+            menu.accessibility_label(more_label)
+                .action_context(self.activity_focus.clone())
+                .item(
+                    PopupMenuItem::new(activity_label)
+                        .icon(IconName::Activity)
+                        .checked(self.activity_open)
+                        .on_click({
+                            let owner = owner.clone();
+                            move |_, window, cx| {
+                                let _ =
+                                    owner.update(cx, |this, cx| this.toggle_activity(window, cx));
+                            }
+                        }),
+                )
+                .item(PopupMenuItem::new(theme_label).icon(theme_icon).on_click(
+                    move |_, window, cx| {
+                        let _ = owner.update(cx, |this, cx| this.toggle_theme(window, cx));
+                    },
+                ))
+        });
+        let dismiss = cx.subscribe_in(&menu, window, |this, _, _: &DismissEvent, _, cx| {
+            this.title_bar_menu = None;
+            cx.notify();
+        });
+        menu.focus_handle(cx).focus(window, cx);
+        self.title_bar_menu = Some(TitleBarMenu {
+            menu,
+            _deferred: GlobalState::register_deferred_popover(cx),
+            _dismiss: dismiss,
+        });
+        cx.notify();
+    }
+
+    fn toggle_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings
+            .update(cx, |settings, cx| settings.toggle_theme(window, cx));
+    }
+
+    fn dismiss_title_bar_menu_on_resize(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let menu = self.title_bar_menu.take();
+        let menu_focus = menu.as_ref().map(|menu| menu.menu.focus_handle(cx));
+        let focused = window.focused(cx);
+        let fullscreen = window.is_fullscreen();
+        if menu_focus.is_some() && menu_focus == focused
+            || (fullscreen || caption::uses_more_menu(window.viewport_size().width))
+                && self.theme_focus.is_focused(window)
+            || fullscreen && self.activity_focus.is_focused(window)
+        {
+            let target = if fullscreen {
+                self.page_focus.clone()
+            } else {
+                self.activity_focus.clone()
+            };
+            window.defer(cx, move |window, cx| {
+                if window.focused(cx) == focused {
+                    target.focus(window, cx);
+                }
+            });
+        }
+    }
+
     fn close_activity(&mut self, restore_focus: bool, window: &mut Window, cx: &mut Context<Self>) {
         if !self.activity_open {
             return;
@@ -633,7 +735,11 @@ impl DesktopView {
         };
         self.ai.update(cx, |ai, cx| ai.return_from_index(media, cx));
         if restore_focus {
-            self.activity_focus.focus(window, cx);
+            if window.is_fullscreen() {
+                self.page_focus.focus(window, cx);
+            } else {
+                self.activity_focus.focus(window, cx);
+            }
         }
         cx.notify();
     }
@@ -667,6 +773,73 @@ impl DesktopView {
             }
         }
     }
+    fn open_import(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.editors.read(cx).frozen() {
+            return;
+        }
+        let imports = self.library.read(cx).imports().clone();
+        let dialog = import::open(self.session.clone(), imports, window, cx);
+        self.modals.update(cx, |modals, cx| {
+            modals.open_primary(modals::ActiveModal::Import(dialog), window, cx);
+        });
+    }
+    fn open_media(
+        &mut self,
+        id: String,
+        stream_index: Option<u32>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.editors.read(cx).frozen() {
+            return;
+        }
+        let view = match stream_index {
+            Some(index) => media::open_embedded(
+                cx.entity().downgrade(),
+                self.session.clone(),
+                self.editors.clone(),
+                id,
+                index,
+                cx,
+            ),
+            None => media::open(
+                cx.entity().downgrade(),
+                self.session.clone(),
+                self.editors.clone(),
+                id,
+                cx,
+            ),
+        };
+        self.modals.update(cx, |modals, cx| {
+            modals.open_primary(modals::ActiveModal::Media(view), window, cx);
+        });
+    }
+    fn open_card_editor(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        if self.editors.read(cx).frozen() {
+            return;
+        }
+        let form = cx.new(|cx| {
+            cards::CardForm::new(id, self.session.clone(), self.editors.clone(), window, cx)
+        });
+        self.modals.update(cx, |modals, cx| {
+            modals.open_primary(modals::ActiveModal::CardEditor(form), window, cx);
+        });
+    }
+    fn open_source_editor(
+        &mut self,
+        key: source_editors::SourceKey,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.editors.read(cx).frozen() {
+            return;
+        }
+        let form =
+            source_form::open_modal(self.session.clone(), self.sources.clone(), key, window, cx);
+        self.modals.update(cx, |modals, cx| {
+            modals.open_primary(modals::ActiveModal::SourceEditor(form), window, cx);
+        });
+    }
     fn open_transfer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.editors.read(cx).frozen() {
             return;
@@ -675,28 +848,25 @@ impl DesktopView {
             Route::Study(id) => Some(id.clone()),
             _ => None,
         };
-        if let Err(error) = transfer::open(
+        let dialog = transfer::open(
             cx.entity().downgrade(),
             self.session.clone(),
             media_id,
-            window.window_handle(),
+            window,
             cx,
-        ) {
-            self.error = Some(error.to_string());
-            cx.notify();
-        }
+        );
+        self.modals.update(cx, |modals, cx| {
+            modals.open_primary(modals::ActiveModal::Transfer(dialog), window, cx);
+        });
     }
     fn open_recovery(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.editors.read(cx).frozen() {
             return;
         }
-        if let Some((handle, _)) = self.recovery.as_ref()
-            && handle
-                .update(cx, |_, window, cx| {
-                    crate::desktop::dialog::activate(window, cx)
-                })
-                .is_ok()
-        {
+        if matches!(
+            self.modals.read(cx).primary,
+            Some(modals::ActiveModal::Recovery(_))
+        ) {
             return;
         }
         match recovery::open(
@@ -705,7 +875,7 @@ impl DesktopView {
             self.sources.clone(),
             cx,
         ) {
-            Ok((handle, view)) => {
+            Ok(view) => {
                 self.recovery_subscription = Some(cx.subscribe_in(
                     &view,
                     window,
@@ -723,7 +893,9 @@ impl DesktopView {
                         }
                     },
                 ));
-                self.recovery = Some((handle, view));
+                self.modals.update(cx, |modals, cx| {
+                    modals.open_primary(modals::ActiveModal::Recovery(view), window, cx);
+                });
             }
             Err(error) => self.error = Some(error.to_string()),
         }
@@ -739,6 +911,10 @@ impl DesktopView {
         if self.editors.read(cx).frozen() {
             return;
         }
+        self.modals.update(cx, |modals, cx| {
+            modals.close_confirm(window, cx);
+            modals.close_primary(window, cx);
+        });
         match draft.kind.as_str() {
             "settings" => self.navigate(Route::Settings, window, cx),
             "card" => {
@@ -969,20 +1145,21 @@ impl DesktopView {
             && matches!(&self.route,Route::Study(current) if current==&id);
         let task = backend.host.runtime().clone().spawn(async move {
             flush.await?;
-            media::execute(backend.clone(), media_id.clone(), applying).await?;
-            if reload {
+            let changed = media::execute(backend.clone(), media_id.clone(), applying).await?;
+            if changed && reload {
                 crate::commands::playback::load_media(backend.host, &backend.state, media_id)
                     .await?;
             }
-            Ok(())
+            Ok(changed)
         });
         cx.spawn(async move |this, cx| {
             let mut result = task.await.unwrap_or_else(|error| Err(error.to_string()));
             let _ = this.update(cx, |this, cx| {
-                if result.is_ok() && action == media::Action::Remove {
+                if matches!(result, Ok(true)) && action == media::Action::Remove {
                     result = this
                         .sources
-                        .update(cx, |sources, cx| sources.retire_media(&id, cx));
+                        .update(cx, |sources, cx| sources.retire_media(&id, cx))
+                        .map(|()| true);
                     if this.last_study_media.as_deref() == Some(id.as_str()) {
                         this.last_study_media = None;
                     }
@@ -1017,7 +1194,11 @@ impl DesktopView {
             .update(cx, |library, cx| library.invalidate_after_restore(cx))?;
         self.study.take();
         self.last_study_media = None;
-        self.last_nav_index = 0;
+        self.recovery_subscription = None;
+        let return_focus = (self.route != Route::Library).then(|| self.navigation_focus[0].clone());
+        self.modals.update(cx, |modals, cx| {
+            modals.reset_after_restore(return_focus, window, cx);
+        });
         let _ = self.session.read(cx).backend.state.hide_player_surface();
         self.route = Route::Library;
         self.cards = cx.new(|cx| {
@@ -1047,7 +1228,7 @@ impl DesktopView {
 }
 impl Render for DesktopView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let route_index = match self.route {
+        let route_index: Option<usize> = match self.route {
             Route::Library => Some(0),
             Route::Cards => Some(1),
             Route::Review => Some(2),
@@ -1059,6 +1240,9 @@ impl Render for DesktopView {
             .motion_viewport
             .is_some_and(|previous| previous != viewport);
         self.motion_viewport = Some(viewport);
+        if resized || window.is_fullscreen() {
+            self.dismiss_title_bar_menu_on_resize(window, cx);
+        }
         let content = if let Some(index) = route_index {
             let view = match index {
                 1 => self.cards.clone().into_any_element(),
@@ -1100,53 +1284,6 @@ impl Render for DesktopView {
             cx,
         );
         let drawer_width = (f32::from(viewport.width) * 0.42).clamp(360., 520.);
-        if let Some(index) = route_index {
-            self.last_nav_index = index;
-        }
-        let selection = motion::spring_value(
-            "main-selection",
-            self.last_nav_index as f32,
-            cx.theme().motion.spring_move,
-            resized,
-            window,
-            cx,
-        );
-        let indicator_reveal = motion::reveal(
-            "main-selection-reveal",
-            route_index.is_some(),
-            if resized {
-                Duration::ZERO
-            } else if route_index.is_some() {
-                motion::ENTER
-            } else {
-                motion::EXIT
-            },
-            motion::resizing_easing(),
-            window,
-            cx,
-        );
-        let nav_text_colors = {
-            let primary = cx.theme().primary;
-            let muted = cx.theme().muted_foreground;
-            let color_duration = if resized {
-                Duration::ZERO
-            } else {
-                motion::COLOR
-            };
-            std::array::from_fn::<_, 4, _>(|index| {
-                motion::color(
-                    ("main-nav-text", index),
-                    if route_index == Some(index) {
-                        primary
-                    } else {
-                        muted
-                    },
-                    color_duration,
-                    window,
-                    cx,
-                )
-            })
-        };
         let session = self.session.read(cx);
         let now = session.utc_now();
         let due = session.snapshot.as_ref().map_or(0, |snapshot| {
@@ -1163,37 +1300,21 @@ impl Render for DesktopView {
         });
         let activity = activity_window::ActivityStatus::read(session);
         let activity_label = activity.label(session);
-        let compact = window.viewport_size().width < px(1100.);
-        let icon_navigation = window.viewport_size().width < px(850.);
-        let back_to_study = if !matches!(self.route, Route::Study(_)) && !icon_navigation {
-            self.last_study_media.as_ref().and_then(|id| {
-                session
-                    .snapshot
-                    .as_ref()?
-                    .media
-                    .iter()
-                    .find(|media| media.id == *id)
-                    .map(|media| (id.clone(), media.title.clone()))
+        let back_to_study = (!matches!(self.route, Route::Study(_)))
+            .then(|| {
+                self.last_study_media.as_ref().and_then(|id| {
+                    session
+                        .snapshot
+                        .as_ref()?
+                        .media
+                        .iter()
+                        .find(|media| media.id == *id)
+                        .map(|media| (id.clone(), media.title.clone()))
+                })
             })
-        } else {
-            None
-        };
+            .flatten();
         let shell_error = self.error.clone().or(session.error.clone());
         let shell_error_dismiss = session.text("エラーを閉じる", "Dismiss error").to_owned();
-        let back_to_study_reveal = motion::reveal(
-            "back-to-study-reveal",
-            back_to_study.is_some(),
-            if resized {
-                Duration::ZERO
-            } else if back_to_study.is_some() {
-                motion::ENTER
-            } else {
-                motion::EXIT
-            },
-            motion::resizing_easing(),
-            window,
-            cx,
-        );
         let shell_error_content = shell_error.map(|error| {
             style::row()
                 .justify_between()
@@ -1234,8 +1355,63 @@ impl Render for DesktopView {
             window,
             cx,
         );
-        let session = self.session.read(cx);
-        let theme = cx.theme();
+        let ja = self.session.read(cx).text("ja", "en") == "ja";
+        let owner = cx.entity().downgrade();
+        let title_bar_element = (!window.is_fullscreen()).then(|| {
+            let props = caption::TitleBarProps {
+                route: &self.route,
+                due,
+                ja,
+                resized,
+                navigation_focus: &self.navigation_focus,
+                activity_focus: &self.activity_focus,
+                theme_focus: &self.theme_focus,
+                activity: caption::TitleBarActivity {
+                    open: self.activity_open,
+                    running: activity.running,
+                    attention: activity.attention,
+                    has_problem: activity.problem.is_some(),
+                    label: activity_label.into(),
+                },
+                back_to_study,
+                more_menu: self.title_bar_menu.as_ref().map(|menu| menu.menu.clone()),
+                actions: caption::TitleBarActions {
+                    on_navigate: std::rc::Rc::new({
+                        let owner = owner.clone();
+                        move |route, window, cx| {
+                            let _ = owner.update(cx, |this, cx| {
+                                if route == Route::Review {
+                                    this.session.update(cx, |session, cx| {
+                                        session.clear_review_scope(cx);
+                                    });
+                                }
+                                this.navigate(route, window, cx);
+                            });
+                        }
+                    }),
+                    on_toggle_activity: std::rc::Rc::new({
+                        let owner = owner.clone();
+                        move |window, cx| {
+                            let _ = owner.update(cx, |this, cx| {
+                                this.toggle_activity(window, cx);
+                            });
+                        }
+                    }),
+                    on_toggle_theme: std::rc::Rc::new({
+                        let owner = owner.clone();
+                        move |window, cx| {
+                            let _ = owner.update(cx, |this, cx| this.toggle_theme(window, cx));
+                        }
+                    }),
+                    on_toggle_more: std::rc::Rc::new(move |was_open, window, cx| {
+                        let _ = owner.update(cx, |this, cx| {
+                            this.toggle_title_bar_menu(was_open, window, cx)
+                        });
+                    }),
+                },
+            };
+            self.title_bar.render(props, window, cx).into_any_element()
+        });
         div()
             .track_focus(&self.page_focus)
             .size_full()
@@ -1249,6 +1425,8 @@ impl Render for DesktopView {
                         && event.keystroke.key == "escape"
                         && event.keystroke.modifiers == Default::default()
                         && !event.prefer_character_input
+                        && !this.modals.read(cx).is_open()
+                        && this.title_bar_menu.is_none()
                         && gpui_kit::base::active_focus_trap(window, cx).is_none()
                         && window.focused_input(cx).is_none()
                     {
@@ -1268,301 +1446,7 @@ impl Render for DesktopView {
                     }
                 }),
             )
-            .when(!window.is_fullscreen(), |root| {
-                root.child(
-                    style::row()
-                        .h(px(56.))
-                        .flex_shrink_0()
-                        .w_full()
-                        .px(px(if compact { 16. } else { 24. }))
-                        .gap(px(if compact { 16. } else { 32. }))
-                        .border_b_1()
-                        .border_color(theme.border)
-                        .bg(theme.popover)
-                        .child(
-                            Button::new("home-brand")
-                                .ghost()
-                                .h(px(40.))
-                                .p_0()
-                                .accessibility_label(
-                                    session.text("Surtitle ホーム", "Surtitle home"),
-                                )
-                                .child(style::row().gap(px(8.)).child(style::brand()).when(
-                                    !icon_navigation,
-                                    |row| {
-                                        row.child(
-                                            div()
-                                                .text_size(px(22.))
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .child("surtitle"),
-                                        )
-                                    },
-                                ))
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.navigate(Route::Library, window, cx)
-                                })),
-                        )
-                        .child(
-                            style::row()
-                                .relative()
-                                .w(px(if icon_navigation {
-                                    360.
-                                } else if compact {
-                                    448.
-                                } else {
-                                    544.
-                                }))
-                                .h_full()
-                                .gap_0()
-                                .children(
-                                    [
-                                        (
-                                            "library",
-                                            session.text("作品", "Library"),
-                                            Route::Library,
-                                            IconName::LibraryBig,
-                                        ),
-                                        (
-                                            "cards",
-                                            session.text("学習ノート", "Study notebook"),
-                                            Route::Cards,
-                                            IconName::Layers,
-                                        ),
-                                        (
-                                            "review",
-                                            session.text("復習", "Review"),
-                                            Route::Review,
-                                            IconName::BookOpen,
-                                        ),
-                                        (
-                                            "settings",
-                                            session.text("設定", "Settings"),
-                                            Route::Settings,
-                                            IconName::Settings2,
-                                        ),
-                                    ]
-                                    .into_iter()
-                                    .map(
-                                        |(id, label, route, icon)| {
-                                            let selected = self.route == route;
-                                            let focus_index = match route {
-                                                Route::Library => 0,
-                                                Route::Cards => 1,
-                                                Route::Review => 2,
-                                                Route::Settings => 3,
-                                                _ => unreachable!(),
-                                            };
-                                            let text = nav_text_colors[focus_index];
-                                            let nav_icon = if id == "review" && due > 0 {
-                                                Badge::new()
-                                                    .count(due)
-                                                    .max(99)
-                                                    .color(theme.primary)
-                                                    .child(Icon::new(icon).size(px(18.)))
-                                                    .into_any_element()
-                                            } else {
-                                                Icon::new(icon).size(px(18.)).into_any_element()
-                                            };
-                                            Button::new(id)
-                                                .track_focus(&self.navigation_focus[focus_index])
-                                                .custom(
-                                                    ButtonCustomVariant::new(cx)
-                                                        .color(theme.transparent)
-                                                        .foreground(text)
-                                                        .hover(theme.background)
-                                                        .active(theme.accent),
-                                                )
-                                                .surface_colors(
-                                                    theme.transparent,
-                                                    theme.background,
-                                                    theme.accent,
-                                                )
-                                                .text_color(text)
-                                                .flex_1()
-                                                .h_full()
-                                                .rounded(px(0.))
-                                                .px(px(if icon_navigation { 3. } else { 12. }))
-                                                .border_b(px(3.))
-                                                .border_color(theme.transparent)
-                                                .toggled(selected)
-                                                .accessibility_label(if selected {
-                                                    format!(
-                                                        "{label} ({})",
-                                                        session
-                                                            .text("現在のページ", "Current page")
-                                                    )
-                                                } else {
-                                                    label.to_owned()
-                                                })
-                                                .child(
-                                                    style::row()
-                                                        .gap(px(if icon_navigation {
-                                                            2.
-                                                        } else {
-                                                            8.
-                                                        }))
-                                                        .text_size(px(style::TEXT_LABEL))
-                                                        .font_weight(FontWeight::MEDIUM)
-                                                        .child(nav_icon)
-                                                        .when(
-                                                            !icon_navigation || id != "settings",
-                                                            |row| row.child(label),
-                                                        ),
-                                                )
-                                                .accessibility_id(format!("nav-{id}"))
-                                                .on_click(cx.listener(
-                                                    move |this, _, window, cx| {
-                                                        if route == Route::Review {
-                                                            this.session.update(
-                                                                cx,
-                                                                |session, cx| {
-                                                                    session.clear_review_scope(cx);
-                                                                },
-                                                            );
-                                                        }
-                                                        this.navigate(route.clone(), window, cx)
-                                                    },
-                                                ))
-                                        },
-                                    ),
-                                )
-                                .when(indicator_reveal > 0., |navigation| {
-                                    navigation.child(
-                                        div()
-                                            .id("main-selection-indicator")
-                                            .test_support()
-                                            .absolute()
-                                            .bottom_0()
-                                            .h(px(3.))
-                                            .left(gpui_kit::relative(
-                                                (selection + 0.5 * (1. - indicator_reveal)) / 4.,
-                                            ))
-                                            .w(gpui_kit::relative(0.25 * indicator_reveal))
-                                            .opacity(indicator_reveal)
-                                            .bg(theme.primary),
-                                    )
-                                }),
-                        )
-                        .child(
-                            style::row()
-                                .flex_1()
-                                .justify_end()
-                                .gap(px(8.))
-                                .when_some(back_to_study, |row, (media_id, media_title)| {
-                                    row.child(motion_controls::entrance_lift(
-                                        style::compact_button("back-to-study")
-                                            .ghost()
-                                            .px(px(8.))
-                                            .label(session.text("学習に戻る", "Back to Study"))
-                                            .tooltip(media_title)
-                                            .accessibility_id("back-to-study")
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                this.navigate(
-                                                    Route::Study(media_id.clone()),
-                                                    window,
-                                                    cx,
-                                                )
-                                            })),
-                                        back_to_study_reveal,
-                                        4.,
-                                    ))
-                                })
-                                .child(
-                                    style::button("activity")
-                                        .ghost()
-                                        .toggled(self.activity_open)
-                                        .when(self.activity_open, |button| {
-                                            button.text_color(theme.primary)
-                                        })
-                                        .track_focus(&self.activity_focus)
-                                        .accessibility_label(activity_label.clone())
-                                        .tooltip(activity_label)
-                                        .child(
-                                            style::row()
-                                                .gap(px(8.))
-                                                .child({
-                                                    let glyph = if activity.running > 0
-                                                        && activity.problem.is_none()
-                                                    {
-                                                        Spinner::new()
-                                                            .icon(Icon::new(IconName::RefreshCw))
-                                                            .with_size(px(17.))
-                                                            .into_any_element()
-                                                    } else {
-                                                        Icon::new(IconName::Activity)
-                                                            .size(px(17.))
-                                                            .when(
-                                                                activity.problem.is_some(),
-                                                                |icon| {
-                                                                    icon.text_color(theme.danger)
-                                                                },
-                                                            )
-                                                            .when(
-                                                                activity.problem.is_none()
-                                                                    && activity.attention > 0,
-                                                                |icon| {
-                                                                    icon.text_color(theme.warning)
-                                                                },
-                                                            )
-                                                            .into_any_element()
-                                                    };
-                                                    let indicator_color =
-                                                        if activity.problem.is_some() {
-                                                            theme.danger
-                                                        } else if activity.attention > 0 {
-                                                            theme.warning
-                                                        } else {
-                                                            theme.primary
-                                                        };
-                                                    if activity.running > 0 {
-                                                        Badge::new()
-                                                            .count(activity.running)
-                                                            .max(99)
-                                                            .color(indicator_color)
-                                                            .child(glyph)
-                                                            .into_any_element()
-                                                    } else if activity.problem.is_some()
-                                                        || activity.attention > 0
-                                                    {
-                                                        Badge::new()
-                                                            .dot()
-                                                            .color(indicator_color)
-                                                            .child(glyph)
-                                                            .into_any_element()
-                                                    } else {
-                                                        glyph
-                                                    }
-                                                })
-                                                .when(!compact, |row| {
-                                                    row.child(session.text("処理状況", "Activity"))
-                                                }),
-                                        )
-                                        .accessibility_id("nav-activity")
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.toggle_activity(window, cx)
-                                        })),
-                                )
-                                .child(
-                                    style::icon_button(
-                                        "theme-toggle",
-                                        if theme.mode.is_dark() {
-                                            IconName::Sun
-                                        } else {
-                                            IconName::Moon
-                                        },
-                                        session.text("テーマを切り替える", "Toggle theme"),
-                                    )
-                                    .on_click(cx.listener(
-                                        |this, _, window, cx| {
-                                            this.settings.update(cx, |settings, cx| {
-                                                settings.toggle_theme(window, cx)
-                                            });
-                                        },
-                                    )),
-                                ),
-                        ),
-                )
-            })
+            .children(title_bar_element)
             .child(
                 style::column()
                     .flex_1()
@@ -1614,5 +1498,7 @@ impl Render for DesktopView {
                     )
                     .when_some(shell_error_banner, |body, banner| body.child(banner)),
             )
+            .child(self.modals.clone())
+            .child(self.toasts.clone())
     }
 }

@@ -216,7 +216,7 @@ impl Render for NativeHost {
                     )
                     .child(Button::new("dialog").label("ダイアログを開く").on_click(
                         |_, window, cx| {
-                            let result = gpui_kit::open_window(
+                            let result = crate::desktop::dialog::open_window(
                                 WindowOptions {
                                     titlebar: Some(gpui_kit::TitlebarOptions {
                                         title: Some("Surtitle · Dialog".into()),
@@ -284,6 +284,7 @@ fn pixel_fixture(viewport: impl IntoElement, tick: usize, scale: f32) -> impl In
             .bg(rgb(0xff00ff))
             .child(rect(4, 4, 312, 152).bg(rgb(0x000000)))
             .child(rect(8, 16, width, 90).flex().flex_col().child(viewport))
+            .child(rect(110, 83, 4, 14).bg(rgb(0x0000ff)))
             .child(rect(8 + marker_width / 2 - 2, 114, 4, 12).bg(rgb(0xffffff)))
             .child(rect(8, 5, 8, 8).bg(rgb(if split { 0xff0000 } else { 0x00ffff }))),
     )

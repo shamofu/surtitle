@@ -710,7 +710,7 @@ fn fullscreen_settles_companion_and_reopens_at_responsive_inner_width(cx: &mut T
     .unwrap();
     advance(&harness, cx, 310);
     cx.update_window(harness.window, |_, window, _| {
-        assert_eq!(window.find("subtitle-panel").bounds().size.width, px(320.));
+        assert_eq!(window.find("subtitle-panel").bounds().size.width, px(348.));
         assert!(window.find("subtitle-search").visible());
     })
     .unwrap();

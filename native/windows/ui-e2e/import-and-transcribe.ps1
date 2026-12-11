@@ -7,12 +7,16 @@ function Assert-UiAtStart {
     }
 }
 
-function Open-UiTranscriptionReview {
+function Register-UiFixtureMedia {
     Click-Ui -Id 'library-empty-action'
     Complete-FileDialog -Paths @($script:FixtureVideo)
     # Exercise the reported first-open race: never play or reopen the imported
     # movie in order to make its duration available to local audio preparation.
     Assert-UiAtStart
+}
+
+function Open-UiTranscriptionReview {
+    Register-UiFixtureMedia
     if (!(Find-Ui -Id 'empty-ai-transcription')) {
         Click-Ui -Id 'study-rail-transcript'
     }
@@ -36,15 +40,7 @@ function Open-UiTranscriptionReview {
     Assert-UiSendCount 0 0
 }
 
-function Test-UiTranscription {
-    # Start with zero media. Cancelling the OS chooser must not add a library row.
-    Click-Ui -Id 'library-empty-action' -Physical
-    Complete-FileDialog -Cancel
-    Click-Ui -Id 'import-close'
-    Wait-UiGone -Id 'import-close'
-    $null = Wait-Ui -Id 'library-empty-action' -Enabled
-    if (Find-Ui -Id 'study-*' -Type Button) { throw 'Cancelling the chooser registered a movie.' }
-
+function Apply-UiFixtureTranscription {
     Open-UiTranscriptionReview
     Click-Ui -Id 'approve-ai-quote'
 
@@ -54,6 +50,19 @@ function Test-UiTranscription {
     $null = Wait-Ui -Id 'adopt-transcript-review' -Name 'Applied to subtitles'
     Assert-UiSendCount 1 1
     Click-Ui -Id 'study-rail-transcript'
+    $null = Wait-Ui -Id 'cue-play-*' -Enabled
+}
+
+function Test-UiTranscription {
+    # Start with zero media. Cancelling the OS chooser must not add a library row.
+    Click-Ui -Id 'library-empty-action' -Physical
+    Complete-FileDialog -Cancel
+    Click-Ui -Id 'import-close'
+    Wait-UiGone -Id 'import-close'
+    $null = Wait-Ui -Id 'library-empty-action' -Enabled
+    if (Find-Ui -Id 'study-*' -Type Button) { throw 'Cancelling the chooser registered a movie.' }
+
+    Apply-UiFixtureTranscription
     Click-Ui -Id 'cue-play-*'
     # A narrow window shows either the transcript or the player. Use its
     # visible Watch tab to read the actual synchronized caption.
@@ -62,6 +71,46 @@ function Test-UiTranscription {
     $null = Wait-Ui -Id 'caption-accessible-text' -Name 'Mock subtitle 1.'
     Click-Ui -Name 'Save as candidate' -Type Button
     $null = Wait-Ui -Name 'Open notebook (B)' -Type Button -Enabled
+}
+
+function Open-UiFixtureManagement {
+    Click-Ui -Id nav-library
+    $item = Wait-Ui -Id 'study-*' -Name $script:MainTitle -Type Button -Enabled
+    $mediaId = $item.Current.AutomationId.Substring('study-'.Length)
+    Click-Ui -Id "manage-media-$mediaId"
+}
+
+function Set-UiFixtureSubtitles([string]$Line) {
+    $subtitle = Join-Path $script:ProfileDir 'prepared subtitles.srt'
+    [IO.File]::WriteAllText($subtitle, "1`r`n00:00:00,000 --> 00:00:02,000`r`n$Line`r`n")
+    Open-UiFixtureManagement
+    Click-Ui -Id media-subtitles -Enabled
+    Click-Ui -Id confirm-media-change -Enabled
+    Complete-FileDialog -Paths @($subtitle)
+    Click-Ui -Id close-media -Enabled
+    Wait-UiGone -Id close-media
+    Click-Ui -Id 'study-*' -Name $script:MainTitle -Type Button
+    $transcript = Wait-Ui -Id 'study-rail-transcript' -Enabled
+    $toggle = $null
+    if ((Find-Ui -Name 'Watch' -Type Button) -or
+        ($transcript.TryGetCurrentPattern([Windows.Automation.TogglePattern]::Pattern, [ref]$toggle) -and
+            $toggle.Current.ToggleState -eq [Windows.Automation.ToggleState]::Off)) {
+        Click-Ui -Element $transcript
+    }
+    Click-Ui -Id 'cue-play-*' -Enabled
+    $watchTab = Find-Ui -Name 'Watch' -Type Button
+    if ($watchTab) { Click-Ui -Element $watchTab }
+    $null = Wait-Ui -Id caption-accessible-text -Name $Line
+}
+
+function Set-UiRelinkedFixture {
+    $relinked = Join-Path $script:ProfileDir 'relinked lesson.mp4'
+    Copy-Item -LiteralPath $script:FixtureVideo -Destination $relinked
+    Open-UiFixtureManagement
+    Click-Ui -Id media-relink -Enabled
+    Complete-FileDialog -Paths @($relinked)
+    Click-Ui -Id close-media -Enabled
+    Wait-UiGone -Id close-media
 }
 
 function Test-UiMultiImport {

@@ -1,4 +1,5 @@
 use super::*;
+use gpui_kit::component::{Sizable as _, alert::Alert, progress::Progress};
 
 impl SettingsView {
     pub(super) fn scan_tools(&mut self, rescan: bool, cx: &mut Context<Self>) {
@@ -69,12 +70,48 @@ impl SettingsView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let frozen = self.frozen(cx);
-        let mut content=column().gap_5().child(row().flex_wrap()
-            .child(compact_button("tool-update-check").label(self.t("更新を確認","Check updates",cx)).disabled(frozen||self.pending.contains("updates")).loading(self.pending.contains("updates"))
-                .on_click(cx.listener(|this,_,_,cx|{let state=this.session.read(cx).backend.state.clone();let notice=this.t("更新情報を確認しました。","Update information checked.",cx);this.action("updates",notice,async move{commands::tool_updates::check_tool_updates(&state).await},cx);})))
-            .child(compact_button("tool-rescan").label(self.t("PATHを再検索","Rescan PATH",cx)).disabled(frozen||self.pending.contains("scan")).loading(self.pending.contains("scan"))
-                .on_click(cx.listener(|this,_,_,cx|this.scan_tools(true,cx)))))
-            .child(muted(self.t("動画プレイヤーとCPU推論ランタイムは同梱されています。FFmpegとffprobeはペアで使用します。","The native player and CPU inference runtime are bundled. FFmpeg and ffprobe are used as a pair.",cx)));
+        let tint = self.rail.located_tint("tools", cx);
+        let ring = self.rail.located_ring(tint, cx);
+        let toolbar_card = super::render::setting_card(
+            "tools-actions",
+            IconName::Wrench,
+            self.t("ランタイムと更新", "Runtimes and updates", cx),
+            Some(self.t(
+                "動画プレイヤーとCPU推論ランタイムは同梱されています。FFmpegとffprobeはペアで使用します。",
+                "The native player and CPU inference runtime are bundled. FFmpeg and ffprobe are used as a pair.",
+                cx,
+            )),
+            vec![
+                compact_button("tool-update-check")
+                    .label(self.t("更新を確認", "Check updates", cx))
+                    .disabled(frozen || self.pending.contains("updates"))
+                    .loading(self.pending.contains("updates"))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let state = this.session.read(cx).backend.state.clone();
+                        let notice =
+                            this.t("更新情報を確認しました。", "Update information checked.", cx);
+                        this.action(
+                            "updates",
+                            notice,
+                            async move { commands::tool_updates::check_tool_updates(&state).await },
+                            cx,
+                        );
+                    }))
+                    .into_any_element(),
+                compact_button("tool-rescan")
+                    .label(self.t("PATHを再検索", "Rescan PATH", cx))
+                    .disabled(frozen || self.pending.contains("scan"))
+                    .loading(self.pending.contains("scan"))
+                    .on_click(cx.listener(|this, _, _, cx| this.scan_tools(true, cx)))
+                    .into_any_element(),
+            ],
+            None,
+            tint,
+            ring,
+            cx,
+        );
+
+        let mut content = column().gap(px(6.)).child(toolbar_card);
         let snapshot = self.session.read(cx).snapshot.clone();
         if let Some(snapshot) = snapshot {
             for tool in &snapshot.tools {
@@ -85,72 +122,106 @@ impl SettingsView {
                         operation.tool_id.as_deref() == Some(id.as_str())
                             && operation.status == "running"
                     });
-                let mut section = column()
-                    .py_5()
-                    .border_b_1()
-                    .border_color(cx.theme().border)
+                let icon = if id == "vad" {
+                    IconName::AudioLines
+                } else {
+                    IconName::Wrench
+                };
+                let subtitle = format!(
+                    "{}  /  {}",
+                    tool.version.as_deref().unwrap_or("—"),
+                    if tool.provider == "managed" {
+                        self.t("Surtitleが管理", "Managed by Surtitle", cx)
+                    } else {
+                        self.t("外部ツール", "External tool", cx)
+                    }
+                );
+                let header = row()
+                    .flex_wrap()
+                    .justify_between()
+                    .items_center()
                     .gap_3()
                     .child(
                         row()
-                            .justify_between()
+                            .items_center()
+                            .gap(px(16.))
+                            .min_w_0()
+                            .flex_1()
                             .child(
                                 div()
-                                    .text_size(px(15.))
-                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                    .child(tool.name.clone()),
+                                    .w(px(20.))
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(
+                                        Icon::new(icon)
+                                            .size(px(20.))
+                                            .text_color(cx.theme().foreground),
+                                    ),
                             )
-                            .child(status_tag(
-                                if tool.status == "ready" {
-                                    self.t("利用可能", "Ready", cx)
-                                } else {
-                                    self.t("要セットアップ", "Setup needed", cx)
-                                },
-                                if tool.status == "ready" {
-                                    StatusTone::Success
-                                } else {
-                                    StatusTone::Warning
-                                },
-                                cx,
-                            )),
+                            .child(
+                                column()
+                                    .gap_0()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .child(
+                                        div()
+                                            .text_size(px(TEXT_LABEL))
+                                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                            .line_height(chrome_line_height())
+                                            .child(tool.name.clone()),
+                                    )
+                                    .child(muted(subtitle).font_features(tabular_numbers())),
+                            ),
                     )
-                    .child(muted(format!(
-                        "{}  /  {}",
-                        tool.version.as_deref().unwrap_or("—"),
-                        if tool.provider == "managed" {
-                            self.t("Surtitleが管理", "Managed by Surtitle", cx)
+                    .child(status_tag(
+                        if tool.status == "ready" {
+                            self.t("利用可能", "Ready", cx)
                         } else {
-                            self.t("外部ツール", "External tool", cx)
-                        }
-                    )));
+                            self.t("要セットアップ", "Setup needed", cx)
+                        },
+                        if tool.status == "ready" {
+                            StatusTone::Success
+                        } else {
+                            StatusTone::Warning
+                        },
+                        cx,
+                    ));
+
+                let mut body = column().pl(px(super::render::BODY_INDENT)).gap_3();
                 if let Some(path) = &tool.path {
-                    section = section.child(
+                    body = body.child(
                         div()
                             .px_3()
                             .py_2()
-                            .rounded(px(6.))
+                            .rounded(px(RADIUS_SM))
+                            .border_1()
+                            .border_color(surfaces(cx).card_border)
                             .bg(cx.theme().background)
                             .child(muted(path.clone())),
                     );
                 }
                 if let Some(error) = &tool.error {
-                    use gpui_kit::component::{Sizable as _, alert::Alert};
-                    section = section
-                        .child(Alert::error(format!("tool-error-{id}"), error.clone()).small());
+                    body =
+                        body.child(Alert::error(format!("tool-error-{id}"), error.clone()).small());
                 }
                 if tool.update_available {
-                    section = section.child(muted(format!(
-                        "{} {}",
-                        self.t("利用できる更新:", "Update available:", cx),
-                        tool.latest_version.as_deref().unwrap_or("")
-                    )));
+                    body = body.child(
+                        muted(format!(
+                            "{} {}",
+                            self.t("利用できる更新:", "Update available:", cx),
+                            tool.latest_version.as_deref().unwrap_or("")
+                        ))
+                        .font_features(tabular_numbers()),
+                    );
                 }
                 for operation in self.operations.iter().filter(|operation| {
                     operation.tool_id.as_deref() == Some(id.as_str())
                         && operation.status == "running"
                 }) {
-                    section = section.child(muted(format!(
-                        "{}  {} / {} {}",
-                        operation.phase,
+                    let fraction = format!(
+                        "{} / {} {}",
                         operation
                             .completed
                             .map_or("—".into(), |value| value.to_string()),
@@ -158,7 +229,38 @@ impl SettingsView {
                             .total
                             .map_or("—".into(), |value| value.to_string()),
                         operation.unit.as_deref().unwrap_or("")
-                    )));
+                    )
+                    .trim_end()
+                    .to_owned();
+                    let progress = match (operation.completed, operation.total) {
+                        (Some(completed), Some(total)) if total > 0 => {
+                            let pct =
+                                ((completed as f64 / total as f64) * 100.).clamp(0., 100.) as f32;
+                            Progress::new(format!("tool-operation-progress-{id}-{}", operation.id))
+                                .value(pct)
+                                .xsmall()
+                                .accessibility_label(operation.label.clone())
+                        }
+                        _ => {
+                            Progress::new(format!("tool-operation-progress-{id}-{}", operation.id))
+                                .loading(true)
+                                .xsmall()
+                                .accessibility_label(operation.label.clone())
+                        }
+                    };
+                    body = body.child(
+                        column()
+                            .gap_1()
+                            .child(
+                                row()
+                                    .justify_between()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(muted(operation.phase.clone()))
+                                    .child(muted(fraction).font_features(tabular_numbers())),
+                            )
+                            .child(progress),
+                    );
                 }
                 let mut actions = row().flex_wrap().gap_2();
                 if id != "vad" {
@@ -227,7 +329,7 @@ impl SettingsView {
                         );
                     }
                 }
-                section = section.child(actions);
+                body = body.child(actions);
                 let external_content = self.choose_external.contains(&id).then(|| {
                     let name = format!("toolPath:{id}");
                     let path = self
@@ -352,6 +454,7 @@ impl SettingsView {
                         .child(
                             row()
                                 .flex_wrap()
+                                .gap_2()
                                 .child(
                                     compact_button(gpui_kit::SharedString::from(format!(
                                         "verify-{id}"
@@ -391,9 +494,15 @@ impl SettingsView {
                     window,
                     cx,
                 ) {
-                    section = section.child(panel);
+                    body = body.child(panel);
                 }
-                content = content.child(section);
+
+                let card = super::render::fluent_card(0., None, cx)
+                    .gap_3()
+                    .child(header)
+                    .child(super::render::card_divider(cx))
+                    .child(body);
+                content = content.child(card);
             }
         }
         content.into_any_element()

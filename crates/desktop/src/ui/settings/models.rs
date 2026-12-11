@@ -271,9 +271,36 @@ impl SettingsView {
         let frozen = self.frozen(cx);
         let credential_busy = self.pending.contains("credential");
         let snapshot = self.session.read(cx).snapshot.clone();
-        let mut panel=column().gap_5().child(self.segmented_choices("activeProvider",self.t("新しい依頼に使うAIサービス","AI provider for new requests",cx),vec![("vertex","Vertex AI".into()),("openai","OpenAI".into())],cx))
-            .child(muted(self.t("設定はサービスごとに保存します。実行中の依頼は元のサービスで続けます。","Each service keeps its own settings. Existing jobs continue with their original provider.",cx)));
-        if provider == "openai" {
+        let tint = self.rail.located_tint("ai", cx);
+        let ring = self.rail.located_ring(tint, cx);
+
+        let provider_title = self.t(
+            "新しい依頼に使うAIサービス",
+            "AI provider for new requests",
+            cx,
+        );
+        let provider_card = super::render::setting_card(
+            "ai-provider",
+            IconName::KeyRound,
+            provider_title.clone(),
+            Some(self.t(
+                "設定はサービスごとに保存します。実行中の依頼は元のサービスで続けます。",
+                "Each service keeps its own settings. Existing jobs continue with their original provider.",
+                cx,
+            )),
+            vec![self.segmented_picker(
+                "activeProvider",
+                provider_title,
+                vec![("vertex", "Vertex AI".into()), ("openai", "OpenAI".into())],
+                cx,
+            )],
+            None,
+            tint,
+            ring,
+            cx,
+        );
+
+        let credentials_card = if provider == "openai" {
             let configured = snapshot
                 .as_ref()
                 .is_some_and(|snapshot| snapshot.settings.openai.credential_configured);
@@ -282,205 +309,261 @@ impl SettingsView {
                 .get("apiKey")
                 .map(|binding| binding.state.read(cx).value().to_string())
                 .unwrap_or_default();
-            panel = panel.child(
-                section(self.t("OpenAI認証", "OpenAI credentials", cx), cx)
-                    .child(muted(if configured {
-                        self.t("APIキーを設定済み", "API key configured", cx)
-                    } else {
-                        self.t("APIキー未設定", "No API key configured", cx)
-                    }))
-                    .child(self.input(
-                        "apiKey",
-                        (
-                            self.t("OpenAI APIキー", "OpenAI API key", cx),
-                            Some(self.t(
-                                "入力中は自動保存されません。「APIキーを保存」を押すとこのデバイスで保護して保存します。保存後にキーは表示されません。",
-                                "Not autosaved while typing. Click \"Save API key\" to store it securely on this device; the saved key is never displayed.",
-                                cx,
-                            )),
-                        ),
-                        raw.clone(),
-                        frozen || credential_busy,
-                        window,
-                        cx,
-                    ))
-                    .child(
-                        row()
-                            .flex_wrap()
-                            .child(
-                                button("openai-key-save")
-                                    .primary()
-                                    .label(self.t("APIキーを保存", "Save API key", cx))
-                                    .disabled(frozen || credential_busy || raw.trim().is_empty())
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.credential("openai", false, window, cx)
-                                    })),
-                            )
-                            .child(
-                                button("openai-key-remove")
-                                    .label(self.t("APIキーを削除", "Remove API key", cx))
-                                    .disabled(frozen || credential_busy || !configured)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.credential("openai", true, window, cx)
-                                    })),
-                            ),
-                    ),
+            let status = status_tag(
+                if configured {
+                    self.t("APIキーを設定済み", "API key configured", cx)
+                } else {
+                    self.t("APIキー未設定", "No API key configured", cx)
+                },
+                if configured {
+                    StatusTone::Success
+                } else {
+                    StatusTone::Neutral
+                },
+                cx,
             );
+            super::render::fluent_card(0., None, cx)
+                .gap_3()
+                .child(card_header_row(
+                    IconName::KeyRound,
+                    self.t("OpenAI認証", "OpenAI credentials", cx),
+                    Some(status.into_any_element()),
+                    cx,
+                ))
+                .child(super::render::card_divider(cx))
+                .child(
+                    column()
+                        .pl(px(super::render::BODY_INDENT))
+                        .gap_3()
+                        .child(self.input(
+                            "apiKey",
+                            (
+                                self.t("OpenAI APIキー", "OpenAI API key", cx),
+                                Some(self.t(
+                                    "入力中は自動保存されません。「APIキーを保存」を押すとこのデバイスで保護して保存します。保存後にキーは表示されません。",
+                                    "Not autosaved while typing. Click \"Save API key\" to store it securely on this device; the saved key is never displayed.",
+                                    cx,
+                                )),
+                            ),
+                            raw.clone(),
+                            frozen || credential_busy,
+                            window,
+                            cx,
+                        ))
+                        .child(
+                            row()
+                                .flex_wrap()
+                                .gap_2()
+                                .child(
+                                    button("openai-key-save")
+                                        .primary()
+                                        .label(self.t("APIキーを保存", "Save API key", cx))
+                                        .disabled(frozen || credential_busy || raw.trim().is_empty())
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.credential("openai", false, window, cx)
+                                        })),
+                                )
+                                .child(
+                                    button("openai-key-remove")
+                                        .label(self.t("APIキーを削除", "Remove API key", cx))
+                                        .disabled(frozen || credential_busy || !configured)
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.credential("openai", true, window, cx)
+                                        })),
+                                ),
+                        ),
+                )
+                .into_any_element()
         } else {
             let configured = snapshot
                 .as_ref()
                 .is_some_and(|snapshot| snapshot.settings.credential_configured);
-            panel = panel.child(
-                section("Vertex AI", cx)
-                    .child(muted(if configured {
-                        self.t(
-                            "サービスアカウントを設定済み",
-                            "Service account configured",
-                            cx,
-                        )
-                    } else {
-                        self.t(
-                            "サービスアカウント未設定",
-                            "No service account configured",
-                            cx,
-                        )
-                    }))
-                    .child(div().child(format!(
-                        "{}: {}",
-                        self.t("プロジェクトID", "Project ID", cx),
-                        snapshot.as_ref().map_or("—", |snapshot| {
-                            snapshot.settings.vertex_project.as_str()
-                        })
-                    )))
-                    .child(muted(self.t(
-                        "プロジェクトIDは読み込んだサービスアカウントから取得します。",
-                        "The project ID comes from the imported service account.",
+            let status = status_tag(
+                if configured {
+                    self.t(
+                        "サービスアカウントを設定済み",
+                        "Service account configured",
                         cx,
-                    )))
-                    .child(self.raw_input(
-                        "vertexLocation",
-                        self.t("ロケーション", "Location", cx),
-                        Some("global / us-central1 / …".into()),
-                        window,
+                    )
+                } else {
+                    self.t(
+                        "サービスアカウント未設定",
+                        "No service account configured",
                         cx,
-                    ))
-                    .child(
-                        button("vertex-credential-import")
-                            .accessibility_id("vertex-credential-import")
-                            .self_start()
-                            .label(self.t(
-                                "サービスアカウントJSONを読み込む",
-                                "Import service-account JSON",
-                                cx,
-                            ))
-                            .disabled(frozen || credential_busy)
-                            .loading(credential_busy)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.credential("vertex", false, window, cx)
-                            })),
-                    ),
+                    )
+                },
+                if configured {
+                    StatusTone::Success
+                } else {
+                    StatusTone::Neutral
+                },
+                cx,
             );
-        }
+            super::render::fluent_card(0., None, cx)
+                .gap_3()
+                .child(card_header_row(
+                    IconName::KeyRound,
+                    "Vertex AI",
+                    Some(status.into_any_element()),
+                    cx,
+                ))
+                .child(super::render::card_divider(cx))
+                .child(
+                    column()
+                        .pl(px(super::render::BODY_INDENT))
+                        .gap_3()
+                        .child(
+                            column()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_size(px(TEXT_LABEL))
+                                        .font_features(tabular_numbers())
+                                        .child(format!(
+                                            "{}: {}",
+                                            self.t("プロジェクトID", "Project ID", cx),
+                                            snapshot.as_ref().map_or("—", |snapshot| {
+                                                snapshot.settings.vertex_project.as_str()
+                                            })
+                                        )),
+                                )
+                                .child(muted(self.t(
+                                    "プロジェクトIDは読み込んだサービスアカウントから取得します。",
+                                    "The project ID comes from the imported service account.",
+                                    cx,
+                                ))),
+                        )
+                        .child(self.raw_input(
+                            "vertexLocation",
+                            self.t("ロケーション", "Location", cx),
+                            Some("global / us-central1 / …".into()),
+                            window,
+                            cx,
+                        ))
+                        .child(
+                            button("vertex-credential-import")
+                                .accessibility_id("vertex-credential-import")
+                                .self_start()
+                                .label(self.t(
+                                    "サービスアカウントJSONを読み込む",
+                                    "Import service-account JSON",
+                                    cx,
+                                ))
+                                .disabled(frozen || credential_busy)
+                                .loading(credential_busy)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.credential("vertex", false, window, cx)
+                                })),
+                        ),
+                )
+                .into_any_element()
+        };
+
         let purpose = self.model_purpose;
         let model = forms::model(&fields, provider, purpose);
         let audio = provider == "openai" && purpose == "transcription";
-        let mut model_section = section(self.t("用途ごとのモデル", "Models by task", cx), cx)
-            .when(provider == "vertex", |view| {
-                view.child(
-                    button("vertex-recommended-models")
-                        .self_start()
-                        .label(self.t(
-                            "おすすめのGemini 4構成を設定",
-                            "Set up recommended Gemini 4 combination",
-                            cx,
-                        ))
-                        .disabled(frozen)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            match forms::recommended_vertex_models_patch(&this.fields(cx)) {
-                                Ok(patch) => {
-                                    this.change(patch, cx);
-                                    this.notice = Some(this.t(
-                                        "用途別のおすすめモデル（Gemini 3.5 Transcribe / Gemini 4 Hydrogen・Neon・Argon）を設定しました。",
-                                        "Configured the recommended models by task (Gemini 3.5 Transcribe / Gemini 4 Hydrogen, Neon, Argon).",
-                                        cx,
-                                    ));
-                                }
-                                Err(error) => this.error = Some(error),
-                            }
-                        })),
-                )
-            })
-            .child({
-                let purposes = [
-                    ("transcription", "文字起こし", "Transcription"),
-                    ("translation", "翻訳", "Translation"),
-                    ("explanation", "解説", "Explanation"),
-                    ("vocabulary", "表現の抽出", "Vocabulary"),
-                ];
-                let selected_purpose = purposes.iter().position(|(id, _, _)| *id == purpose);
-                let owner = cx.entity().downgrade();
-                SegmentedControl::new("settings-model-purpose")
-                    .self_start()
-                    .options(
-                        purposes
-                            .iter()
-                            .map(|(id, ja, en)| SegmentedOption::new(*id, self.t(ja, en, cx))),
-                    )
-                    .selected_index(selected_purpose)
-                    .accessibility_label(self.t("用途ごとのモデル", "Models by task", cx))
-                    .on_select(move |ix, _, cx| {
-                        if let Some((id, _, _)) = purposes.get(ix) {
-                            let _ = owner.update(cx, |this, cx| {
-                                this.model_purpose = id;
-                                cx.notify();
-                            });
-                        }
-                    })
-            })
-            .when(provider == "vertex", |view| {
-                let presets = [
-                    "gemini-4-hydrogen",
-                    "gemini-4-neon",
-                    "gemini-4-carbon",
-                    "gemini-4-argon",
-                    "gemini-3.5-transcribe",
-                ];
-                view.child(
-                    row().flex_wrap().children(presets.into_iter().map(|preset| {
-                        let p = provider.to_owned();
-                        button(gpui_kit::SharedString::from(format!(
-                            "vertex-preset-{purpose}-{preset}"
-                        )))
-                        .label(preset)
-                        .selected(model.model_id.trim() == preset)
-                        .disabled(frozen)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.model_change(&p, purpose, "modelId", preset, cx)
-                        }))
-                    })),
-                )
-            })
-            .child(
-                button("model-discovery")
-                    .accessibility_id("model-discovery")
-                    .self_start()
-                    .label(self.t("サービスからモデル候補を取得", "Fetch model candidates", cx))
-                    .disabled(frozen || self.pending.contains("models"))
-                    .loading(self.pending.contains("models"))
-                    .on_click(cx.listener(|this, _, _, cx| this.discover_models(cx))),
-            )
-            .child(self.model_input(
-                (provider, purpose),
-                "modelId",
-                self.t("モデルID", "Model ID", cx),
-                Some(self.t(
-                    "候補から選ぶか、任意のIDを直接入力できます。",
-                    "Choose a candidate or enter any model ID directly.",
+        let recommended_action = (provider == "vertex").then(|| {
+            button("vertex-recommended-models")
+                .self_start()
+                .label(self.t(
+                    "おすすめのGemini 4構成を設定",
+                    "Set up recommended Gemini 4 combination",
                     cx,
-                )),
-                window,
-                cx,
-            ));
+                ))
+                .disabled(frozen)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    match forms::recommended_vertex_models_patch(&this.fields(cx)) {
+                        Ok(patch) => {
+                            this.change(patch, cx);
+                            this.notice = Some(this.t(
+                                "用途別のおすすめモデル（Gemini 3.5 Transcribe / Gemini 4 Hydrogen・Neon・Argon）を設定しました。",
+                                "Configured the recommended models by task (Gemini 3.5 Transcribe / Gemini 4 Hydrogen, Neon, Argon).",
+                                cx,
+                            ));
+                        }
+                        Err(error) => this.error = Some(error),
+                    }
+                }))
+                .into_any_element()
+        });
+        let purposes = [
+            ("transcription", "文字起こし", "Transcription"),
+            ("translation", "翻訳", "Translation"),
+            ("explanation", "解説", "Explanation"),
+            ("vocabulary", "表現の抽出", "Vocabulary"),
+        ];
+        let selected_purpose = purposes.iter().position(|(id, _, _)| *id == purpose);
+        let owner = cx.entity().downgrade();
+        let purpose_control = SegmentedControl::new("settings-model-purpose")
+            .self_start()
+            .options(
+                purposes
+                    .iter()
+                    .map(|(id, ja, en)| SegmentedOption::new(*id, self.t(ja, en, cx))),
+            )
+            .selected_index(selected_purpose)
+            .accessibility_label(self.t("用途ごとのモデル", "Models by task", cx))
+            .on_select(move |ix, _, cx| {
+                if let Some((id, _, _)) = purposes.get(ix) {
+                    let _ = owner.update(cx, |this, cx| {
+                        this.model_purpose = id;
+                        cx.notify();
+                    });
+                }
+            });
+
+        let mut model_body =
+            column()
+                .pl(px(super::render::BODY_INDENT))
+                .gap_3()
+                .child(purpose_control)
+                .when(provider == "vertex", |view| {
+                    let presets = [
+                        "gemini-4-hydrogen",
+                        "gemini-4-neon",
+                        "gemini-4-carbon",
+                        "gemini-4-argon",
+                        "gemini-3.5-transcribe",
+                    ];
+                    view.child(row().flex_wrap().gap_2().children(presets.into_iter().map(
+                        |preset| {
+                            let p = provider.to_owned();
+                            button(gpui_kit::SharedString::from(format!(
+                                "vertex-preset-{purpose}-{preset}"
+                            )))
+                            .label(preset)
+                            .selected(model.model_id.trim() == preset)
+                            .disabled(frozen)
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    this.model_change(&p, purpose, "modelId", preset, cx)
+                                },
+                            ))
+                        },
+                    )))
+                })
+                .child(
+                    button("model-discovery")
+                        .accessibility_id("model-discovery")
+                        .self_start()
+                        .label(self.t("サービスからモデル候補を取得", "Fetch model candidates", cx))
+                        .disabled(frozen || self.pending.contains("models"))
+                        .loading(self.pending.contains("models"))
+                        .on_click(cx.listener(|this, _, _, cx| this.discover_models(cx))),
+                )
+                .child(self.model_input(
+                    (provider, purpose),
+                    "modelId",
+                    self.t("モデルID", "Model ID", cx),
+                    Some(self.t(
+                        "候補から選ぶか、任意のIDを直接入力できます。",
+                        "Choose a candidate or enter any model ID directly.",
+                        cx,
+                    )),
+                    window,
+                    cx,
+                ));
+
         let catalogue_content = (self.catalogue_identity == self.catalogue_key(cx)).then(|| {
             let query = model.model_id.to_lowercase();
             let found: Vec<_> = self
@@ -550,11 +633,20 @@ impl SettingsView {
             window,
             cx,
         ) {
-            model_section = model_section.child(panel);
+            model_body = model_body.child(panel);
+        }
+
+        if (provider == "vertex" && purpose == "transcription") || !audio || provider == "vertex" {
+            model_body = model_body.child(super::render::card_divider(cx));
         }
         if provider == "vertex" && purpose == "transcription" {
-            model_section = model_section
-                .child(div().child(self.t("字幕の作り方", "Subtitle generation", cx)))
+            model_body = model_body
+                .child(
+                    div()
+                        .text_size(px(TEXT_LABEL))
+                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                        .child(self.t("字幕の作り方", "Subtitle generation", cx)),
+                )
                 .child(self.model_choices(
                     provider,
                     purpose,
@@ -581,18 +673,35 @@ impl SettingsView {
                 &model.model_id,
                 &model.transcription_mode,
             );
-            model_section = model_section.child(
-                button("model-standard-tokens")
-                    .self_start()
-                    .label(format!(
-                        "{} ({standard_limit})",
-                        self.t("モデル推奨値を使用", "Use model recommendation", cx)
-                    ))
-                    .selected(model.recommended_output_tokens)
-                    .disabled(frozen)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.model_change(&p, purpose, "standardTokens", "", cx)
-                    })),
+            model_body = model_body.child(
+                row()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(
+                        button("model-standard-tokens")
+                            .self_start()
+                            .label(format!(
+                                "{} ({standard_limit})",
+                                self.t("モデル推奨値を使用", "Use model recommendation", cx)
+                            ))
+                            .selected(model.recommended_output_tokens)
+                            .disabled(frozen)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.model_change(&p, purpose, "standardTokens", "", cx)
+                            })),
+                    )
+                    .when(model.recommended_output_tokens, |row_el| {
+                        let p = provider.to_owned();
+                        row_el.child(
+                            button("model-custom-tokens")
+                                .self_start()
+                                .label(self.t("数値を指定", "Set custom limit", cx))
+                                .disabled(frozen)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.model_change(&p, purpose, "customTokens", "", cx)
+                                })),
+                        )
+                    }),
             );
             let custom_tokens = (!model.recommended_output_tokens).then(|| {
                 self.model_input(
@@ -608,18 +717,6 @@ impl SettingsView {
                     cx,
                 )
             });
-            if model.recommended_output_tokens {
-                let p = provider.to_owned();
-                model_section = model_section.child(
-                    button("model-custom-tokens")
-                        .self_start()
-                        .label(self.t("数値を指定", "Set custom limit", cx))
-                        .disabled(frozen)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.model_change(&p, purpose, "customTokens", "", cx)
-                        })),
-                );
-            }
             if let Some(panel) = super::super::motion_controls::collapsible_reveal(
                 format!("settings-custom-tokens-{provider}-{purpose}"),
                 custom_tokens,
@@ -627,7 +724,7 @@ impl SettingsView {
                 window,
                 cx,
             ) {
-                model_section = model_section.child(panel);
+                model_body = model_body.child(panel);
             }
         }
         if provider == "vertex" {
@@ -650,8 +747,13 @@ impl SettingsView {
             if !is_gemini_4 {
                 mode_choices.push(("budget", self.t("トークン予算", "Token budget", cx)));
             }
-            model_section = model_section
-                .child(div().child(self.t("思考設定", "Thinking configuration", cx)))
+            model_body = model_body
+                .child(
+                    div()
+                        .text_size(px(TEXT_LABEL))
+                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                        .child(self.t("思考設定", "Thinking configuration", cx)),
+                )
                 .child(self.model_choices(
                     provider,
                     purpose,
@@ -686,7 +788,7 @@ impl SettingsView {
                 window,
                 cx,
             ) {
-                model_section = model_section.child(panel);
+                model_body = model_body.child(panel);
             }
             let thinking_budget_content = (mode == "budget").then(|| {
                 self.model_input(
@@ -705,10 +807,27 @@ impl SettingsView {
                 window,
                 cx,
             ) {
-                model_section = model_section.child(panel);
+                model_body = model_body.child(panel);
             }
-            model_section=model_section.child(muted(self.t("未対応の設定はAPIエラーになります。設定を変えて自動再送することはありません。","Unsupported settings produce an API error; settings are not changed and retried automatically.",cx)));
+            model_body = model_body.child(muted(self.t(
+                "未対応の設定はAPIエラーになります。設定を変えて自動再送することはありません。",
+                "Unsupported settings produce an API error; settings are not changed and retried automatically.",
+                cx,
+            )));
         }
+
+        let model_card = super::render::fluent_card(0., None, cx)
+            .gap_3()
+            .child(card_header_row(
+                IconName::SlidersHorizontal,
+                self.t("用途ごとのモデル", "Models by task", cx),
+                recommended_action,
+                cx,
+            ))
+            .child(super::render::card_divider(cx))
+            .child(model_body)
+            .into_any_element();
+
         let seconds = fields
             .get("aiPacingIntervalMs")
             .and_then(|raw| raw.parse::<u32>().ok())
@@ -719,44 +838,113 @@ impl SettingsView {
                 slider.set_value(seconds as f32, window, cx)
             });
         }
-        let label = self.t(
+        let pacing_label = self.t(
             "同じモデルへの送信の最小間隔",
             "Minimum interval between sends to the same model",
             cx,
         );
         let value_label = format!("{seconds} {}", self.t("秒", "s", cx));
-        let pacing_section = section(label.clone(), cx)
-            .child(row().gap_3().items_center()
-                .child(crate::ui::keyboard::Slider::new(&self.pacing_slider)
-                    .disabled(frozen).accessibility_label(label).accessibility_value(value_label.clone()).w(px(230.)))
-                .child(state_label(value_label, &["60 秒", "60 s"]).font_features(tabular_numbers())))
-            .child(muted(self.t(
+        let pacing_card = super::render::setting_card(
+            "ai-pacing",
+            IconName::Gauge,
+            pacing_label.clone(),
+            Some(self.t(
                 "前回の送信からこの間隔が空いていれば、すぐに送信します。混雑時は待機が延びます。",
-                "Requests send immediately when the interval has elapsed. Congestion can extend the wait.",cx)));
-        panel
-            .child(model_section)
-            .child(pacing_section)
-            .child(
+                "Requests send immediately when the interval has elapsed. Congestion can extend the wait.",
+                cx,
+            )),
+            Vec::new(),
+            Some(
+                row()
+                    .gap_3()
+                    .items_center()
+                    .child(
+                        crate::ui::keyboard::Slider::new(&self.pacing_slider)
+                            .disabled(frozen)
+                            .accessibility_label(pacing_label)
+                            .accessibility_value(value_label.clone())
+                            .w(px(230.)),
+                    )
+                    .child(state_label(value_label, &["60 秒", "60 s"]).font_features(tabular_numbers()))
+                    .into_any_element(),
+            ),
+            0.,
+            None,
+            cx,
+        );
+
+        let pending_card = super::render::setting_card(
+            "ai-pending",
+            IconName::Activity,
+            self.t("保留中の依頼", "Pending requests", cx),
+            Some(self.t(
+                "待機中または一時停止中のAI処理を確認します。",
+                "Inspect queued or paused AI work.",
+                cx,
+            )),
+            vec![
                 button("settings-paused-jobs")
                     .self_start()
                     .label(self.t("保留中の依頼を確認", "Review pending requests", cx))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.session
                             .update(cx, |session, cx| session.navigate(Route::Activity, cx))
-                    })),
-            )
+                    }))
+                    .into_any_element(),
+            ],
+            None,
+            0.,
+            None,
+            cx,
+        );
+
+        column()
+            .gap(px(6.))
+            .child(provider_card)
+            .child(credentials_card)
+            .child(model_card)
+            .child(pacing_card)
+            .child(pending_card)
             .into_any_element()
     }
 }
 
-pub(super) fn section(
+fn card_header_row(
+    icon: IconName,
     heading: impl Into<gpui_kit::SharedString>,
+    trailing: Option<AnyElement>,
     cx: &gpui_kit::App,
 ) -> gpui_kit::Div {
-    super::render::settings_card(cx).child(
-        div()
-            .text_size(px(TEXT_HEADING))
-            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-            .child(heading.into()),
-    )
+    row()
+        .flex_wrap()
+        .justify_between()
+        .items_center()
+        .gap_3()
+        .min_h(px(42.))
+        .child(
+            row()
+                .items_center()
+                .gap(px(16.))
+                .child(
+                    div()
+                        .w(px(20.))
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            Icon::new(icon)
+                                .size(px(20.))
+                                .text_color(cx.theme().foreground),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(px(TEXT_LABEL))
+                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                        .line_height(chrome_line_height())
+                        .child(heading.into()),
+                ),
+        )
+        .when_some(trailing, |header, extra| header.child(extra))
 }

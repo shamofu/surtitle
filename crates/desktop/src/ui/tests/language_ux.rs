@@ -25,12 +25,6 @@ fn open_study(harness: &Harness, cx: &mut TestAppContext) {
     harness.drain_callbacks(cx);
 }
 
-fn secondary_window(harness: &Harness, app: &gpui_kit::App) -> Option<AnyWindowHandle> {
-    app.windows()
-        .into_iter()
-        .find(|window| *window != harness.window)
-}
-
 fn textarea_value(input: &AnyInputState, app: &gpui_kit::App) -> String {
     match input {
         AnyInputState::Input(state) => state.read(app).value().to_string(),
@@ -376,24 +370,26 @@ fn source_form_focus_quick_fill_and_ctrl_enter_respects_ime(cx: &mut TestAppCont
         )
         .unwrap();
     });
-    harness.wait(cx, "SourceForm window opened", |_, app| {
-        secondary_window(&harness, app).is_some()
+    harness.wait(cx, "SourceForm modal opened", |root, app| {
+        app.windows().len() == 1 && root.modals.read(app).is_open()
     });
-    let dialog = cx
-        .read(|app| secondary_window(&harness, app))
-        .expect("SourceForm dialog window");
-    harness.wait_window(cx, dialog, "SourceForm ready with source-term", |window| {
-        window
-            .try_find("source-preview-audio")
-            .is_some_and(|node| node.visible())
-            && window
-                .try_find("save-source")
-                .is_some_and(|node| node.disabled() != Some(true))
-            && window
-                .try_find_by_label("Word or phrase")
+    harness.wait_window(
+        cx,
+        harness.window,
+        "SourceForm ready with source-term",
+        |window| {
+            window
+                .try_find("source-preview-audio")
                 .is_some_and(|node| node.visible())
-    });
-    cx.update_window(dialog, |_, window, app| {
+                && window
+                    .try_find("save-source")
+                    .is_some_and(|node| node.disabled() != Some(true))
+                && window
+                    .try_find_by_label("Word or phrase")
+                    .is_some_and(|node| node.visible())
+        },
+    );
+    cx.update_window(harness.window, |_, window, app| {
         window.render_frame(app);
         assert!(
             is_textarea_focused(window, "Word or phrase"),
@@ -402,10 +398,10 @@ fn source_form_focus_quick_fill_and_ctrl_enter_respects_ime(cx: &mut TestAppCont
     })
     .unwrap();
 
-    // Expand dialog viewport cleanly so the scrolled "source-use-example" control is visible.
-    cx.simulate_window_resize(dialog, size(px(640.), px(980.)));
+    // Expand window viewport cleanly so the scrolled "source-use-example" control is visible.
+    cx.simulate_window_resize(harness.window, size(px(900.), px(980.)));
 
-    cx.update_window(dialog, |_, window, app| {
+    cx.update_window(harness.window, |_, window, app| {
         window.render_frame(app);
         window.click("source-use-example", app);
         window.render_frame(app);
@@ -437,9 +433,10 @@ fn source_form_focus_quick_fill_and_ctrl_enter_respects_ime(cx: &mut TestAppCont
         window.click("close-source", app);
     })
     .unwrap();
-    harness.wait(cx, "phrase SourceForm closed", |_, app| {
-        app.windows().len() == 1
+    harness.wait(cx, "phrase SourceForm closed", |root, app| {
+        app.windows().len() == 1 && !root.modals.read(app).is_open()
     });
+    cx.simulate_window_resize(harness.window, size(px(1280.), px(980.)));
 
     // 2. Prefilled term (via text selection on c1) starts initial focus on source-meaning.
     let selected = cx
@@ -472,13 +469,10 @@ fn source_form_focus_quick_fill_and_ctrl_enter_respects_ime(cx: &mut TestAppCont
         crate::ui::source_form::open_saved(root.session.clone(), root.sources.clone(), captured, cx)
             .unwrap()
     });
-    harness.wait(cx, "prefilled SourceForm opened", |_, app| {
-        secondary_window(&harness, app).is_some()
+    harness.wait(cx, "prefilled SourceForm opened", |root, app| {
+        app.windows().len() == 1 && root.modals.read(app).is_open()
     });
-    let second_dialog = cx
-        .read(|app| secondary_window(&harness, app))
-        .expect("second SourceForm window");
-    harness.wait_window(cx, second_dialog, "prefilled SourceForm ready", |window| {
+    harness.wait_window(cx, harness.window, "prefilled SourceForm ready", |window| {
         window
             .try_find("save-source")
             .is_some_and(|node| node.disabled() != Some(true))
@@ -486,7 +480,7 @@ fn source_form_focus_quick_fill_and_ctrl_enter_respects_ime(cx: &mut TestAppCont
                 .try_find_by_label("Meaning")
                 .is_some_and(|node| node.visible())
     });
-    cx.update_window(second_dialog, |_, window, app| {
+    cx.update_window(harness.window, |_, window, app| {
         window.render_frame(app);
         assert!(
             is_textarea_focused(window, "Meaning"),
@@ -499,8 +493,8 @@ fn source_form_focus_quick_fill_and_ctrl_enter_respects_ime(cx: &mut TestAppCont
         window.click("close-source", app);
     })
     .unwrap();
-    harness.wait(cx, "second SourceForm closed", |_, app| {
-        app.windows().len() == 1
+    harness.wait(cx, "second SourceForm closed", |root, app| {
+        app.windows().len() == 1 && !root.modals.read(app).is_open()
     });
 
     // 3. Open subtitle SourceForm via cue-more-c1 -> "Edit subtitle": verify initial focus on
@@ -513,13 +507,10 @@ fn source_form_focus_quick_fill_and_ctrl_enter_respects_ime(cx: &mut TestAppCont
         window.press("enter", app);
     })
     .unwrap();
-    harness.wait(cx, "subtitle SourceForm opened", |_, app| {
-        secondary_window(&harness, app).is_some()
+    harness.wait(cx, "subtitle SourceForm opened", |root, app| {
+        app.windows().len() == 1 && root.modals.read(app).is_open()
     });
-    let sub_dialog = cx
-        .read(|app| secondary_window(&harness, app))
-        .expect("subtitle SourceForm window");
-    harness.wait_window(cx, sub_dialog, "subtitle SourceForm ready", |window| {
+    harness.wait_window(cx, harness.window, "subtitle SourceForm ready", |window| {
         window
             .try_find("save-source")
             .is_some_and(|node| node.disabled() != Some(true))
@@ -527,7 +518,7 @@ fn source_form_focus_quick_fill_and_ctrl_enter_respects_ime(cx: &mut TestAppCont
                 .try_find_by_label("Subtitle")
                 .is_some_and(|node| node.visible())
     });
-    cx.update_window(sub_dialog, |_, window, app| {
+    cx.update_window(harness.window, |_, window, app| {
         window.render_frame(app);
         assert!(
             is_textarea_focused(window, "Subtitle"),
@@ -559,14 +550,14 @@ fn source_form_focus_quick_fill_and_ctrl_enter_respects_ime(cx: &mut TestAppCont
         "Make yourself at home."
     );
 
-    cx.update_window(sub_dialog, |_, window, app| {
+    cx.update_window(harness.window, |_, window, app| {
         window.press("ctrl-enter", app);
     })
     .unwrap();
     harness.wait(
         cx,
-        "clean subtitle SourceForm save closes dialog",
-        |_, app| app.windows().len() == 1,
+        "clean subtitle SourceForm save closes modal",
+        |root, app| app.windows().len() == 1 && !root.modals.read(app).is_open(),
     );
     let updated_c1 = commands::subtitles::list_segments(&harness.state, "ui-media".into())
         .unwrap()
@@ -831,22 +822,21 @@ fn review_intervals_undo_scope_card_audio_and_autoplay_setting(cx: &mut TestAppC
         window.click(("edit-card", 0usize), app);
     })
     .unwrap();
-    harness.wait(cx, "CardForm opened for audio-backed card", |_, app| {
-        secondary_window(&harness, app).is_some()
+    harness.wait(cx, "CardForm opened for audio-backed card", |root, app| {
+        app.windows().len() == 1 && root.modals.read(app).is_open()
     });
-    let card_dialog = cx
-        .read(|app| secondary_window(&harness, app))
-        .expect("CardForm dialog window");
-    harness.wait_window(cx, card_dialog, "card-form-audio visible", |window| {
+    harness.wait_window(cx, harness.window, "card-form-audio visible", |window| {
         window
             .try_find("card-form-audio")
             .is_some_and(|node| node.visible())
     });
-    cx.update_window(card_dialog, |_, window, app| {
+    cx.update_window(harness.window, |_, window, app| {
         window.click("close-card", app)
     })
     .unwrap();
-    harness.wait(cx, "CardForm closed", |_, app| app.windows().len() == 1);
+    harness.wait(cx, "CardForm closed", |root, app| {
+        app.windows().len() == 1 && !root.modals.read(app).is_open()
+    });
 
     // 2. Carry filtered scope from Cards into Review via cards-review.
     cx.update_window(harness.window, |_, window, app| {

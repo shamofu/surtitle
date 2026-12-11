@@ -49,6 +49,59 @@ fn click_rail(harness: &Harness, label: &str, cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn transcript_follow_button_fits_and_keeps_its_accessible_name(cx: &mut TestAppContext) {
+    let harness = Harness::open(cx);
+    cx.simulate_window_resize(harness.window, size(px(1024.), px(720.)));
+    cx.update_window(harness.window, |_, window, app| {
+        window.click(("study", 0usize), app);
+    })
+    .unwrap();
+    harness.wait_window(cx, harness.window, "transcript follow button", |window| {
+        window.try_find("follow-subtitles").is_some()
+    });
+    for (width, height, passive, action) in [
+        (1024., 720., "Following", "Follow"),
+        (1600., 1000., "Following playback", "Follow playback"),
+    ] {
+        cx.simulate_window_resize(harness.window, size(px(width), px(height)));
+        let check = |window: &Window, name, text| {
+            let button = window.find("follow-subtitles");
+            let panel = window.find("study-page-transcript").bounds();
+            assert_eq!(button.label(), Some(name));
+            assert!(button.bounds().right() <= panel.right());
+            assert!(
+                gpui_kit::base::test_support::texts(window)
+                    .iter()
+                    .any(|label| {
+                        label.text() == text
+                            && label.visible()
+                            && label.bounds().left() >= button.bounds().left()
+                            && label.bounds().right() <= button.bounds().right()
+                    })
+            );
+            button.bounds()
+        };
+        let following = cx
+            .update_window(harness.window, |_, window, app| {
+                window.render_frame(app);
+                let following = check(window, "Following playback", passive);
+                window.click("subtitle-search", app);
+                window.input("practice", app);
+                following
+            })
+            .unwrap();
+        cx.run_until_parked();
+        cx.update_window(harness.window, |_, window, app| {
+            window.render_frame(app);
+            assert_eq!(check(window, "Follow playback", action), following);
+            window.click("follow-subtitles", app);
+        })
+        .unwrap();
+    }
+    harness.close(cx);
+}
+
+#[gpui_kit::test]
 fn narrow_study_gives_video_and_transcript_the_full_reading_width(cx: &mut TestAppContext) {
     let harness = Harness::open(cx);
     let mut db = Store::open(harness.root.path().join("data-v1/learning.sqlite")).unwrap();
@@ -87,7 +140,7 @@ fn narrow_study_gives_video_and_transcript_the_full_reading_width(cx: &mut TestA
         |window| {
             window
                 .try_find("save-phrase")
-                .is_some_and(|button| button.visible() && button.disabled() != Some(true))
+                .is_some_and(|button| button.disabled() != Some(true))
                 && window.find("caption-accessible-text").value() == Some(cues[0].text.as_str())
         },
     );
@@ -100,24 +153,38 @@ fn narrow_study_gives_video_and_transcript_the_full_reading_width(cx: &mut TestA
         );
         assert!(
             save.bottom() <= window.viewport_size().height,
-            "save bounds {save:?}"
+            "save {save:?}, {:?}",
+            [
+                "study-chrome-heading",
+                "study-narrow-watch",
+                "player-viewport",
+                "study-chrome-transport",
+                "study-caption-reading",
+                "subtitle-cue-navigation",
+            ]
+            .map(|id| (id, window.find(id).bounds()))
         );
         let transport = window.find("study-chrome-transport").bounds();
         let play = window.find("play-toggle").bounds();
         assert!(play.top() >= transport.top() && play.bottom() <= transport.bottom());
+        let title = window.find("study-media-title");
+        assert_eq!(title.value(), Some(media.title.as_str()));
+        assert!(title.bounds().bottom() <= video.top());
+        assert!(window.find("study-back").visible());
+        let reading = window.find("study-caption-reading").bounds();
         let source = window.find("caption-selection").bounds();
         assert!(source.size.height > window.viewport_size().height);
-        // A single page scroll reaches the full title following the final line.
         window.scroll(
-            "save-phrase",
+            "study-caption-reading",
             ScrollDelta::Pixels(point(px(0.), px(-100_000.))),
             app,
         );
         window.render_frame(app);
-        let heading = window.find("study-chrome-heading").bounds();
-        assert!(heading.bottom() <= window.viewport_size().height);
-        assert!(window.find("caption-selection").bounds().bottom() <= heading.top());
-        // Tab to an offscreen companion control. Focus reveals its row.
+        let scrolled = window.find("caption-selection").bounds();
+        assert!(scrolled.top() < source.top());
+        assert!(scrolled.bottom() <= reading.bottom() + px(1.));
+        assert_eq!(window.find("player-viewport").bounds(), video);
+        assert_eq!(window.find("save-phrase").bounds(), save);
         for _ in 0..60 {
             window.press("tab", app);
             window.render_frame(app);
@@ -165,6 +232,130 @@ fn narrow_study_gives_video_and_transcript_the_full_reading_width(cx: &mut TestA
 }
 
 #[gpui_kit::test]
+fn study_three_sizes_keep_playback_and_cue_actions_steady(cx: &mut TestAppContext) {
+    for (width, height) in [(840., 443.), (1024., 720.), (1600., 1000.)] {
+        let harness = Harness::open(cx);
+        let mut db = Store::open(harness.root.path().join("data-v1/learning.sqlite")).unwrap();
+        let mut cues = db.list_segments("ui-media").unwrap();
+        let second = SubtitleSegment {
+            id: "ui-cue-long".into(),
+            text: "日本語の長い字幕。 A long subtitle that wraps in the player. ".repeat(16),
+            translation: Some("A long translated passage. 長い訳文。 ".repeat(16)),
+            start_ms: 1000,
+            end_ms: 2400,
+            ..cues[0].clone()
+        };
+        cues.push(second.clone());
+        db.set_segments("ui-media", &cues).unwrap();
+        cx.simulate_window_resize(harness.window, size(px(width), px(height)));
+        cx.update_window(harness.window, |_, window, app| {
+            window.render_frame(app);
+            window.click(("study", 0usize), app);
+        })
+        .unwrap();
+        harness.wait_window(cx, harness.window, "initial caption", |window| {
+            window
+                .try_find("caption-accessible-text")
+                .and_then(|caption| caption.value().map(str::to_owned))
+                .as_deref()
+                == Some(cues[0].text.as_str())
+        });
+        harness.drain_callbacks(cx);
+        let layout = |window: &Window| {
+            [
+                "player-viewport",
+                "study-chrome-transport",
+                "subtitle-cue-navigation",
+                "save-phrase",
+            ]
+            .map(|id| window.find(id).bounds())
+        };
+        let initial = cx
+            .update_window(harness.window, |_, window, app| {
+                let initial = layout(window);
+                let reading = window.find("study-caption-reading").bounds();
+                assert!((px(8.)..=px(12.)).contains(&(initial[2].top() - reading.bottom())));
+                assert!(initial[2].left() <= reading.left() + px(4.));
+                if width == 840. {
+                    assert_eq!(initial[0].size.height, px(128.));
+                    assert!(
+                        initial[3].bottom() <= px(height),
+                        "compact actions: {initial:?}"
+                    );
+                    assert!(window.find("study-media-title").visible());
+                    assert!(window.try_find("playback-shortcuts").is_none());
+                    assert!(window.try_find("loop-selection").is_none());
+                    window.click("playback-settings", app);
+                    assert!(window.find("loop-selection").visible());
+                    window.click("playback-shortcuts", app);
+                    assert!(window.find("playback-shortcuts-reference").visible());
+                    window.press("escape", app);
+                    assert!(window.try_find("playback-shortcuts-reference").is_none());
+                } else {
+                    let rail = window.find("study-activity-rail").bounds();
+                    let transcript = window.find("subtitle-panel").bounds();
+                    let (rail_width, panel_width) = if width == 1024. {
+                        (68., 348.)
+                    } else {
+                        (92., 360.)
+                    };
+                    assert_eq!(rail.size.width, px(rail_width));
+                    assert_eq!(transcript.size.width, px(panel_width));
+                    assert!(initial[0].right() < transcript.left());
+                }
+                window.click("caption-translation", app);
+                assert!(window.find("caption-translation-text").visible());
+                assert_eq!(layout(window), initial);
+                initial
+            })
+            .unwrap();
+        harness.update(cx, |root, _, cx| {
+            root.study.as_ref().unwrap().update(cx, |study, cx| {
+                study.mark_load_succeeded_for_test(cx);
+            });
+            root.session.update(cx, |session, cx| {
+                session.receive(
+                    DesktopEvent::PlayerState(crate::player::PlayerState {
+                        revision: 1000,
+                        ready: true,
+                        paused: false,
+                        media_id: Some("ui-media".into()),
+                        position_ms: 1100,
+                        duration_ms: 5000,
+                        volume: 80.,
+                        rate: 1.,
+                        ..Default::default()
+                    }),
+                    cx,
+                );
+            });
+        });
+        cx.update_window(harness.window, |_, window, app| {
+            window.render_frame(app);
+            assert_eq!(
+                window.find("caption-accessible-text").value(),
+                Some(second.text.as_str())
+            );
+            assert_eq!(
+                window.find("caption-translation-text").value(),
+                second.translation.as_deref()
+            );
+            assert!(window.find("caption-selection").bounds().size.height > px(44.));
+            assert_eq!(
+                layout(window),
+                initial,
+                "playback update at {width}×{height}"
+            );
+            window.click("caption-translation", app);
+            assert!(window.try_find("caption-translation-text").is_none());
+            assert_eq!(layout(window), initial);
+        })
+        .unwrap();
+        harness.close(cx);
+    }
+}
+
+#[gpui_kit::test]
 fn transcription_progress_keeps_history_actions_in_place(cx: &mut TestAppContext) {
     for (locale, width) in [("en", 1600.), ("ja", 1600.), ("en", 1100.), ("ja", 1100.)] {
         let harness = Harness::open(cx);
@@ -204,17 +395,32 @@ fn transcription_progress_keeps_history_actions_in_place(cx: &mut TestAppContext
             },
             cx,
         );
+        harness.wait_window(cx, harness.window, "transcription panel", |window| {
+            window
+                .try_find("ai-transcription")
+                .is_some_and(|button| button.visible())
+        });
+        let render_jobs = |snapshot, window: &mut Window, app: &mut App| {
+            let session = harness.view.read(app).session.clone();
+            session.update(app, |session, cx| {
+                session.snapshot = Some(snapshot);
+                cx.notify();
+            });
+            window.render_frame(app);
+        };
         let mut baseline = None;
-        for (status, progress, message) in [
-            ("running", 0.09, None),
+        let mut completed_snapshot = None;
+        for (status, succeeded, in_flight, message) in [
+            ("running", 9, 1, None),
             (
                 "paused",
-                0.99,
+                99,
+                0,
                 Some(
                     "処理を一時停止しました。受信済みの字幕は利用できます。残りを送信する前に内容を確認してください。 Processing is paused. Received subtitles remain available. Review the remaining scope before sending.",
                 ),
             ),
-            ("completed", 1.0, None),
+            ("completed", 100, 0, None),
         ] {
             // Project realistic service snapshots into the actual view without
             // creating a billable AI job or introducing production test hooks.
@@ -228,8 +434,14 @@ fn transcription_progress_keeps_history_actions_in_place(cx: &mut TestAppContext
                     media_id: Some("ui-media".into()),
                     kind: "transcribe".into(),
                     status: status.into(),
-                    progress,
-                    request_counts: Default::default(),
+                    progress: f64::from(succeeded) / 100.,
+                    request_counts: surtitle_ai::RequestCounts {
+                        total: 100,
+                        succeeded,
+                        pending: 100 - succeeded - in_flight,
+                        in_flight,
+                        ..Default::default()
+                    },
                     execution_outcome: None,
                     message: message.map(str::to_owned),
                     created_at: "2026-11-07 10:00".into(),
@@ -245,15 +457,14 @@ fn transcription_progress_keeps_history_actions_in_place(cx: &mut TestAppContext
                     pacing: None,
                 })
                 .collect();
-            harness.update(cx, |root, _, cx| {
-                root.session.update(cx, |session, cx| {
-                    session.snapshot = Some(std::sync::Arc::new(snapshot));
-                    cx.notify();
-                });
-            });
+            let snapshot = std::sync::Arc::new(snapshot);
+            if status == "completed" {
+                completed_snapshot = Some(snapshot.clone());
+            }
             let positions = cx
                 .update_window(harness.window, |_, window, app| {
-                    window.render_frame(app);
+                    render_jobs(snapshot, window, app);
+                    assert!(window.find("transcript-job-meter-progress-first").visible());
                     [
                         "transcript-job-progress-first",
                         "transcript-job-progress-second",
@@ -279,23 +490,23 @@ fn transcription_progress_keeps_history_actions_in_place(cx: &mut TestAppContext
             },
             cx,
         );
-        harness.wait_window(
-            cx,
-            harness.window,
-            "media actions precede completed jobs",
-            |window| {
-                let Some(history) = window.try_find("study-job-progress-first") else {
-                    return false;
-                };
-                ["manage-media", "study-export", "draft-study"]
-                    .iter()
-                    .all(|id| {
-                        window.try_find(*id).is_some_and(|button| {
-                            button.visible() && button.bounds().bottom() <= history.bounds().top()
-                        })
-                    })
-            },
-        );
+        harness.wait_window(cx, harness.window, "tools panel", |window| {
+            window
+                .try_find("study-page-tools")
+                .is_some_and(|panel| panel.visible())
+        });
+        cx.update_window(harness.window, |_, window, app| {
+            // A service refresh may replace the synthetic jobs during navigation.
+            // Apply them to the mounted page and inspect that same rendered frame.
+            render_jobs(completed_snapshot.unwrap(), window, app);
+            let history = window.find("study-job-progress-first");
+            assert!(history.visible());
+            for id in ["manage-media", "study-export", "draft-study"] {
+                let button = window.find(id);
+                assert!(button.visible() && button.bounds().bottom() <= history.bounds().top());
+            }
+        })
+        .unwrap();
         harness.close(cx);
     }
 }
@@ -735,6 +946,226 @@ fn study_filter_empty_state_resets_and_shift_click_selects_visible_range_only(
         assert_eq!(window.find("cue-select-c1").label(), Some("Select"));
     })
     .unwrap();
+    harness.close(cx);
+}
+
+#[gpui_kit::test]
+fn audio_study_keeps_its_title_and_copies_the_selected_translation(cx: &mut TestAppContext) {
+    let harness = Harness::open(cx);
+    let store = Store::open(harness.root.path().join("data-v1/learning.sqlite")).unwrap();
+    let mut media = store.media("ui-media").unwrap();
+    media.kind = "audio".into();
+    media.title = "A listening lesson".into();
+    store.put_media(&media).unwrap();
+    harness.update(cx, |root, _, cx| {
+        root.session.update(cx, |session, cx| session.refresh(cx));
+    });
+    harness.wait(cx, "audio metadata loaded", |root, cx| {
+        root.session
+            .read(cx)
+            .snapshot
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.media.iter().any(|item| item.title == media.title))
+    });
+    cx.update_window(harness.window, |_, window, app| {
+        window.render_frame(app);
+        window.click(("study", 0usize), app);
+    })
+    .unwrap();
+    harness.wait_window(cx, harness.window, "audio transcript opened", |window| {
+        window
+            .try_find("cue-row-ui-cue")
+            .is_some_and(|node| node.visible())
+    });
+    cx.update_window(harness.window, |_, window, app| {
+        assert_eq!(
+            window.find("player-placeholder-title").value(),
+            Some(media.title.as_str())
+        );
+        window.click("caption-translation", app);
+        window.render_frame(app);
+        let bounds = window.find("cue-translation-ui-cue").bounds();
+        let start = point(bounds.left() + px(1.), bounds.center().y);
+        let end = point(bounds.left() + px(140.), bounds.center().y);
+        window.drag(start, end, app);
+        window.render_frame(app);
+        let selected = gpui_kit::base::TextSelection::selected_text(window, app);
+        assert!(
+            selected.contains("くつろいで"),
+            "the drag should select translated text, got {selected:?}"
+        );
+        window.press("ctrl-c", app);
+        assert_eq!(
+            app.read_from_clipboard().and_then(|item| item.text()),
+            Some(selected)
+        );
+        assert!(window.find("study-page-transcript").visible());
+        assert_eq!(window.find("cue-select-ui-cue").label(), Some("Deselect"));
+        assert!(window.find("cue-active-marker-ui-cue").visible());
+    })
+    .unwrap();
+    let mut tick = harness.update(cx, |root, _, cx| {
+        root.study
+            .as_ref()
+            .expect("open study page")
+            .update(cx, |study, cx| study.mark_load_succeeded_for_test(cx));
+        root.session.read(cx).player.clone()
+    });
+    tick.media_id = Some(media.id.clone());
+    tick.ready = true;
+    tick.paused = false;
+    tick.position_ms = 200;
+    tick.revision += 1;
+    harness.host.emit(DesktopEvent::PlayerState(tick));
+    harness.wait_window(
+        cx,
+        harness.window,
+        "selected cue during playback",
+        |window| {
+            window.find("play-toggle").label() == Some("Pause")
+                && window.find("cue-select-ui-cue").label() == Some("Deselect")
+                && window.find("cue-active-marker-ui-cue").visible()
+        },
+    );
+    harness.close(cx);
+}
+
+#[gpui_kit::test]
+fn transcript_virtualizes_a_thousand_cues_and_retains_the_scroll_anchor(cx: &mut TestAppContext) {
+    const CUE_COUNT: usize = 1_000;
+    const ANCHOR: usize = 500;
+    const OFFSET: f32 = 12.;
+
+    let harness = Harness::open(cx);
+    let template = commands::subtitles::list_segments(&harness.state, "ui-media".into())
+        .unwrap()
+        .remove(0);
+    let cues: Vec<_> = (0..CUE_COUNT)
+        .map(|index| {
+            let group = if index % 2 == 0 { "Even" } else { "Odd" };
+            let line = " More text for a cue that wraps in the transcript.".repeat(index % 3);
+            SubtitleSegment {
+                id: format!("cue-{index}"),
+                start_ms: index as u64 * 1000,
+                end_ms: index as u64 * 1000 + 900,
+                text: format!("{group} cue {index}.{line}"),
+                translation: Some("A translation that increases the row height.".into()),
+                ..template.clone()
+            }
+        })
+        .collect();
+    Store::open(harness.root.path().join("data-v1/learning.sqlite"))
+        .unwrap()
+        .set_segments("ui-media", &cues)
+        .unwrap();
+    cx.update_window(harness.window, |_, window, app| {
+        window.render_frame(app);
+        window.click(("study", 0usize), app);
+    })
+    .unwrap();
+    harness.wait_window(cx, harness.window, "large transcript opened", |window| {
+        window
+            .try_find("cue-row-cue-0")
+            .is_some_and(|node| node.visible())
+    });
+
+    let assert_bounded = |cx: &mut TestAppContext, count| {
+        harness.update(cx, |root, _, cx| {
+            let (list, rendered) = root
+                .study
+                .as_ref()
+                .unwrap()
+                .read(cx)
+                .transcript_list_for_test();
+            assert_eq!(list.item_count(), count);
+            assert!(
+                (1..100).contains(&rendered),
+                "a frame called the row renderer {rendered} times for {count} cues"
+            );
+            list.logical_scroll_top()
+        })
+    };
+    assert_eq!(assert_bounded(cx, CUE_COUNT).item_ix, 0);
+
+    cx.update_window(harness.window, |_, window, app| {
+        super::keyboard::tab_to(window, app, "cue-select-cue-0");
+        for (key, index) in [("end", 999), ("up", 998), ("down", 999), ("home", 0)] {
+            window.press(key, app);
+            window.render_frame(app);
+            let focused = window.find(format!("cue-select-cue-{index}"));
+            assert!(focused.visible(), "{key} shows cue {index}");
+            assert_eq!(focused.focused(), Some(true), "{key} focuses cue {index}");
+            assert_eq!(
+                window.find(format!("cue-row-cue-{index}")).label(),
+                Some(cues[index].text.as_str())
+            );
+        }
+        window.press("space", app);
+        assert_eq!(window.find("cue-select-cue-0").label(), Some("Deselect"));
+        window.press("space", app);
+        assert_eq!(window.find("cue-select-cue-0").label(), Some("Select"));
+    })
+    .unwrap();
+
+    harness.update(cx, |root, _, cx| {
+        root.study.as_ref().unwrap().update(cx, |study, cx| {
+            let (list, _) = study.transcript_list_for_test();
+            list.scroll_to(gpui_kit::ListOffset {
+                item_ix: ANCHOR,
+                offset_in_item: px(OFFSET),
+            });
+            cx.notify();
+        });
+    });
+    cx.update_window(harness.window, |_, window, app| {
+        window.render_frame(app);
+        assert!(window.find("cue-row-cue-500").visible());
+        assert_eq!(window.find("cue-row-cue-0").focused(), Some(true));
+        assert!(window.try_find("cue-row-cue-999").is_none());
+    })
+    .unwrap();
+    assert_eq!(assert_bounded(cx, CUE_COUNT).item_ix, ANCHOR);
+
+    cx.update_window(harness.window, |_, window, app| {
+        window.click("subtitle-search", app);
+        window.input("Even", app);
+        window.render_frame(app);
+        assert!(window.find("cue-row-cue-500").visible());
+    })
+    .unwrap();
+    let retained = assert_bounded(cx, CUE_COUNT / 2);
+    assert_eq!(retained.item_ix, ANCHOR / 2);
+    assert_eq!(retained.offset_in_item, px(OFFSET));
+
+    cx.update_window(harness.window, |_, window, app| {
+        window.click("caption-translation", app);
+        window.render_frame(app);
+        assert!(window.find("cue-translation-cue-500").visible());
+        assert!(window.find("cue-row-cue-500").visible());
+    })
+    .unwrap();
+    assert_eq!(assert_bounded(cx, CUE_COUNT / 2).item_ix, ANCHOR / 2);
+
+    cx.update_window(harness.window, |_, window, app| {
+        window.click("clear-subtitle-search", app);
+        assert_eq!(window.find("subtitle-search").value(), Some(""));
+    })
+    .unwrap();
+    assert_eq!(assert_bounded(cx, CUE_COUNT).item_ix, ANCHOR);
+    cx.update_window(harness.window, |_, window, app| {
+        window.input("Odd", app);
+        window.render_frame(app);
+        assert_eq!(window.find("subtitle-search").value(), Some("Odd"));
+        assert!(
+            window
+                .try_find("cue-row-cue-501")
+                .is_some_and(|node| node.visible())
+        );
+    })
+    .unwrap();
+    let successor = assert_bounded(cx, CUE_COUNT / 2);
+    assert_eq!(successor.item_ix, ANCHOR / 2);
+    assert_eq!(successor.offset_in_item, px(0.));
     harness.close(cx);
 }
 

@@ -2,6 +2,73 @@
 use super::*;
 
 #[gpui_kit::test]
+fn notebook_left_aligned_details_and_filter_preserve_the_visible_row(cx: &mut TestAppContext) {
+    let harness = Harness::open(cx);
+    let store = Store::open(harness.root.path().join("data-v1/learning.sqlite")).unwrap();
+    let mut card = commands::cards::get_card_edit_state(&harness.state, "ui-card".into())
+        .unwrap()
+        .card;
+    for index in 0..40 {
+        card.id = format!("notebook-layout-{index}");
+        card.term = format!("Fixture phrase {index}");
+        card.suspended = index == 39;
+        card.examples[0].id = format!("notebook-layout-example-{index}");
+        card.examples[0].capture_key = format!("test:notebook-layout-{index}");
+        store.put_card(&card).unwrap();
+    }
+    harness.state.changes.publish(ChangeDomain::Cards, None);
+    harness.wait(cx, "41 cards loaded", |root, app| {
+        root.session
+            .read(app)
+            .snapshot
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.cards.len() == 41)
+    });
+    cx.simulate_window_resize(harness.window, size(px(1600.), px(1000.)));
+    harness.route(cx, "cards");
+    cx.update_window(harness.window, |_, window, app| {
+        window.render_frame(app);
+        let list = window.find("notebook-cards-list").bounds();
+        let details = window.find(("card-details", 0usize)).bounds();
+        assert_eq!(list.size.width, px(crate::ui::style::WORKSPACE_MAX_WIDTH));
+        assert_eq!(list.center().x, px(800.));
+        assert!((details.left() - list.left() - px(18.)).abs() <= px(1.));
+        assert!(details.size.width < px(240.));
+
+        for _ in 0..4 {
+            window.scroll(
+                "notebook-cards-list",
+                ScrollDelta::Pixels(point(px(0.), px(-550.))),
+                app,
+            );
+            window.render_frame(app);
+        }
+        let (id, offset) = (0..39)
+            .rev()
+            .find_map(|index| {
+                let id = format!("phrase-notebook-layout-{index}");
+                let card = window.try_find(id.clone())?;
+                let bounds = card.bounds();
+                (card.visible() && bounds.top() < list.top() && bounds.bottom() > list.top())
+                    .then_some((id, list.top() - bounds.top()))
+            })
+            .expect("a retained card crosses the top of the viewport");
+        for filter in ["card-status-due", "card-status-all"] {
+            window.click(filter, app);
+            window.render_frame(app);
+            let retained = window.find(id.clone());
+            assert!(retained.visible());
+            assert_eq!(
+                window.find("notebook-cards-list").bounds().top() - retained.bounds().top(),
+                offset
+            );
+        }
+    })
+    .unwrap();
+    harness.close(cx);
+}
+
+#[gpui_kit::test]
 #[ignore = "uses the local FFmpeg/ffprobe pair from SURTITLE_TEST_FFMPEG"]
 fn watch_capture_promote_review_and_return(cx: &mut TestAppContext) {
     // Ticks replace media playback on GPUI's fake platform. The editor, SQLite

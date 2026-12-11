@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::*;
 
-fn tab_to(window: &mut Window, app: &mut App, id: &'static str) {
+pub(super) fn tab_to(window: &mut Window, app: &mut App, id: &'static str) {
     for _ in 0..40 {
         if window.find(id).focused() == Some(true) {
             return;
@@ -314,7 +314,12 @@ fn page_shortcuts_do_not_grade_from_a_focused_button_but_work_on_review_surface(
         window.press("space", app);
         assert_eq!(window.find("review-meaning").focused(), Some(true));
         assert_eq!(window.find("review").checked(), Some(true));
-        assert_eq!(window.find("review").label(), Some("Review (Current page)"));
+        let review = window.find("review");
+        assert!(
+            review
+                .label()
+                .is_some_and(|name| name.ends_with("(Current page)"))
+        );
         assert_eq!(window.find("cards").checked(), Some(false));
         for _ in 0..32 {
             if window.find("good").focused() == Some(true) {

@@ -12,8 +12,8 @@ use gpui_kit::component::{
     input::{InputEditsEvent, InputEvent, InputState, Textarea, TextareaState},
 };
 use gpui_kit::{
-    AppContext, Context, Entity, EntityInputHandler, Focusable, Subscription, Window, canvas, div,
-    prelude::*, px, size,
+    AppContext, Context, Entity, EntityInputHandler, Focusable, ScrollHandle, Subscription, Window,
+    canvas, div, prelude::*, px,
 };
 use std::collections::BTreeMap;
 use surtitle_core::{SaveCard, SubtitleSegment};
@@ -127,33 +127,26 @@ pub(super) fn notebook_form(
     Ok(cx.new(|cx| SourceForm::new(session, editors, key, true, window, cx)))
 }
 
-fn open_key(
+pub(in crate::ui) fn open_modal(
     session: Entity<Session>,
     editors: Entity<SourceEditors>,
+    key: SourceKey,
+    window: &mut Window,
+    cx: &mut gpui_kit::App,
+) -> Entity<SourceForm> {
+    cx.new(|cx| SourceForm::new(session, editors, key, false, window, cx))
+}
+
+fn open_key(
+    session: Entity<Session>,
+    _editors: Entity<SourceEditors>,
     key: SourceKey,
     kind: &str,
     cx: &mut gpui_kit::App,
 ) -> anyhow::Result<()> {
-    let ja = session.read(cx).text("ja", "en") == "ja";
-    let t = move |ja_text: &'static str, en_text: &'static str| if ja { ja_text } else { en_text };
-    crate::desktop::dialog::open_window(
-        gpui_kit::WindowOptions {
-            titlebar: Some(gpui_kit::TitlebarOptions {
-                title: Some(
-                    if kind == "subtitle" {
-                        t("字幕を編集", "Edit subtitle")
-                    } else {
-                        t("フレーズを保存", "Save phrase")
-                    }
-                    .into(),
-                ),
-                ..Default::default()
-            }),
-            ..crate::desktop::dialog::options(size(px(640.), px(680.)), None, cx)
-        },
-        cx,
-        move |window, cx| cx.new(|cx| SourceForm::new(session, editors, key, false, window, cx)),
-    )?;
+    session.update(cx, |session, cx| {
+        session.open_source_editor(key, kind, cx);
+    });
     Ok(())
 }
 
@@ -177,6 +170,7 @@ pub(super) struct SourceForm {
     retained_selection: Option<String>,
     clear_retained_after_up: bool,
     error: Option<String>,
+    scroll: ScrollHandle,
     _subscriptions: Vec<Subscription>,
     rebind_preview: Option<Vec<SubtitleSegment>>,
 }
@@ -257,12 +251,6 @@ impl SourceForm {
             }
             cx.notify();
         }));
-        if !inline {
-            let weak = cx.entity().downgrade();
-            crate::desktop::dialog::set_close_guard(window, cx, move |_, cx| {
-                weak.update(cx, |this, _| !this.busy).unwrap_or(true)
-            });
-        }
         let release_editors = editors.clone();
         let release_key = key.clone();
         cx.on_release(move |_, cx| {
@@ -289,9 +277,19 @@ impl SourceForm {
             retained_selection: None,
             clear_retained_after_up: false,
             error: None,
+            scroll: ScrollHandle::new(),
             rebind_preview: None,
             _subscriptions: subscriptions,
         }
+    }
+    pub(in crate::ui) fn can_close(&mut self, cx: &mut gpui_kit::App) -> bool {
+        if self.busy {
+            return false;
+        }
+        let _future = self
+            .editors
+            .update(cx, |editors, _| editors.flush(&self.key));
+        true
     }
     fn use_alternative(
         &mut self,
@@ -344,7 +342,7 @@ impl SourceForm {
                 Ok(()) => {
                     let session = this.session.clone();
                     let _ = handle.update(cx, |_, window, cx| {
-                        crate::desktop::dialog::close_then(window, cx, move |cx| {
+                        crate::ui::modals::close_then(window, cx, move |cx| {
                             session.update(cx, |session, cx| session.request_ai(intent, cues, cx));
                         });
                     });
@@ -626,13 +624,21 @@ impl SourceForm {
                 Ok(DraftOutcome::Saved(None)) => {
                     this.done = true;
                     this.error = None;
-                    this.session.update(cx, |session, cx| session.refresh(cx));
+                    this.session.update(cx, |session, cx| {
+                        session.refresh(cx);
+                        session.toast(
+                            super::toasts::ToastKind::Success,
+                            None,
+                            session.text("変更を保存しました", "Changes saved"),
+                            cx,
+                        );
+                    });
                     if this.inline {
                         return;
                     }
                     let handle = this.window;
                     let _ = handle.update(cx, |_, window, cx| {
-                        crate::desktop::dialog::request_close(window, cx);
+                        crate::ui::modals::request_close(window, cx);
                     });
                 }
                 Ok(DraftOutcome::Saved(Some(warning))) => {
@@ -885,11 +891,19 @@ impl Render for SourceForm {
         }];
         let close_labels = [t("閉じる", "Close"), t("あとで続ける", "Continue later")];
         let close_label = close_labels[usize::from(!self.done)];
+        let tokens = surfaces(cx);
+        let root_bg = if self.inline {
+            cx.theme().background
+        } else {
+            tokens.flyout
+        };
         super::keyboard::form_tab_navigation(column())
             .id("source-editor")
             .size_full()
+            .min_h(px(0.))
+            .min_w(px(0.))
             .gap_0()
-            .bg(cx.theme().background)
+            .bg(root_bg)
             .text_color(cx.theme().foreground)
             .capture_key_down(cx.listener(|this, _, window, cx| {
                 if this.clear_retained_after_up
@@ -1020,7 +1034,8 @@ impl Render for SourceForm {
                     t("音声と元の文脈を残して、覚えておきたい表現を復習します。", "Keep audio and original context with a phrase worth remembering.")
                 })))
             )
-            .child(column().id("source-editor-scroll").test_support().flex_1().min_h_0().overflow_y_scroll().p_5().gap_4()
+            .child(div().relative().flex_1().min_h(px(0.)).min_w(px(0.))
+                .child(column().id("source-editor-scroll").test_support().size_full().overflow_y_scroll().track_scroll(&self.scroll).p_5().gap_4()
             .when(is_subtitle, |body| body.child(column().gap_2().p_3().rounded(px(8.)).border_1().border_color(cx.theme().border)
                 .child(row().justify_between().gap_2()
                     .child(muted(t("元の字幕・出典", "Original subtitle and source")))
@@ -1151,6 +1166,12 @@ impl Render for SourceForm {
                     .accessibility_id("source-error").aria_label(error.clone()).aria_value(error.clone())
                     .text_color(cx.theme().danger).child(error))
             }))
+                .when(!self.inline, |container| {
+                    container.child(super::scrollbar::Scrollbar::vertical(
+                        "source-editor-scrollbar",
+                        &self.scroll,
+                    ))
+                }))
             .child(
                 column().flex_shrink_0().px_5().py_4().gap_3().border_t_1().border_color(cx.theme().border)
                     .when(self.inline && window.viewport_size().height < px(600.), |footer| footer.flex_row().items_center().justify_between().flex_wrap().py_2())
@@ -1163,7 +1184,7 @@ impl Render for SourceForm {
                             .child(state_label(close_label, &close_labels))
                             .accessibility_label(close_label)
                             .disabled(self.busy)
-                            .on_click(|_, window, cx| { crate::desktop::dialog::request_close(window, cx); }),
+                            .on_click(|_, window, cx| { crate::ui::modals::request_close(window, cx); }),
                     ))
                     .when(!is_subtitle, |row| row.child(compact_button("choose-example-card").ghost()
                         .accessibility_id("choose-example-card")

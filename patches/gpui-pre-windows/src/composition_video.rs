@@ -89,7 +89,8 @@ impl VideoComposition {
             let scale = device.CreateScaleTransform()?;
             clip.AddVisual(&video, false, None)?;
             root.AddVisual(&clip, false, None)?;
-            root.AddVisual(&ui, true, None)?;
+            // With a null reference, insertAbove puts the new visual below all siblings.
+            root.AddVisual(&ui, true, &clip)?;
             Ok(Self {
                 root,
                 clip,

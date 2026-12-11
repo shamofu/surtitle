@@ -23,11 +23,11 @@ pub async fn import_local_media(
     result
 }
 
-pub async fn relink_media(state: &AppState, media_id: String) -> IpcResult<()> {
+pub async fn relink_media(state: &AppState, media_id: String) -> IpcResult<bool> {
     let committed_changes = state.changes.clone();
     let changed_media = Some(media_id.clone());
     let result = crate::application::library::relink_media(state.clone(), media_id).await;
-    if result.is_ok() {
+    if matches!(result, Ok(true)) {
         committed_changes.publish(
             crate::application::changes::ChangeDomain::Media,
             changed_media,

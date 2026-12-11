@@ -32,9 +32,9 @@ pub async fn select_media_files() -> IpcResult<Vec<String>> {
         .map(|p| p.path().to_string_lossy().into_owned())
         .collect())
 }
-pub async fn relink_media(state: AppState, media_id: String) -> IpcResult<()> {
+pub async fn relink_media(state: AppState, media_id: String) -> IpcResult<bool> {
     let Some(file) = rfd::AsyncFileDialog::new().pick_file().await else {
-        return Ok(());
+        return Ok(false);
     };
     (|| {
         let db = lock(&state.db)?;
@@ -48,6 +48,7 @@ pub async fn relink_media(state: AppState, media_id: String) -> IpcResult<()> {
         media.error = None;
         db.put_media(&media)
     })()
+    .map(|()| true)
     .map_err(err)
 }
 pub async fn remove_media(

@@ -27,6 +27,9 @@ struct DragState {
     // DWM updates may trail the current drag rectangle. Cache resize borders
     // within one DPI so animation/compositor latency cannot move the snap edge.
     measured: Cell<Option<(u32, Insets)>>,
+    // Cache the normal non-client frame size (`outer - client`) per DPI so
+    // WM_GETMINMAXINFO stays accurate if queried while minimized or maximized.
+    normal_frame: Cell<Option<(u32, PhysicalSize<u32>)>>,
     drag: Cell<Option<snapping::Drag>>,
     pointer_drag: Cell<bool>,
 }
@@ -119,9 +122,56 @@ pub(super) fn insets(hwnd: HWND) -> Insets {
     measured_insets(hwnd).unwrap_or_default()
 }
 
+fn frame_size(outer: &RECT, client: &RECT) -> Option<PhysicalSize<u32>> {
+    let outer_w = i64::from(outer.right) - i64::from(outer.left);
+    let outer_h = i64::from(outer.bottom) - i64::from(outer.top);
+    let client_w = i64::from(client.right) - i64::from(client.left);
+    let client_h = i64::from(client.bottom) - i64::from(client.top);
+    if outer_w <= 0 || outer_h <= 0 || client_w <= 0 || client_h <= 0 {
+        return None;
+    }
+    Some(PhysicalSize::new(
+        u32::try_from(outer_w.saturating_sub(client_w).max(0)).ok()?,
+        u32::try_from(outer_h.saturating_sub(client_h).max(0)).ok()?,
+    ))
+}
+
+fn scale_frame(frame: PhysicalSize<u32>, from_dpi: u32, to_dpi: u32) -> PhysicalSize<u32> {
+    let scale = f64::from(to_dpi.max(96)) / f64::from(from_dpi.max(96));
+    PhysicalSize::new(
+        (f64::from(frame.width) * scale).round() as u32,
+        (f64::from(frame.height) * scale).round() as u32,
+    )
+}
+
+fn min_track_size(
+    environment: Environment,
+    inner: PhysicalSize<u32>,
+    frame: PhysicalSize<u32>,
+    position: PhysicalPosition<i32>,
+    insets: Insets,
+) -> PhysicalSize<i32> {
+    let outer = PhysicalSize::new(
+        inner.width.saturating_add(frame.width),
+        inner.height.saturating_add(frame.height),
+    );
+    let fit = plan(environment, inner, outer, position, insets);
+    PhysicalSize::new(
+        fit.minimum
+            .width
+            .saturating_add(frame.width)
+            .min(i32::MAX as u32) as i32,
+        fit.minimum
+            .height
+            .saturating_add(frame.height)
+            .min(i32::MAX as u32) as i32,
+    )
+}
+
 pub(super) fn install_hwnd(hwnd: HWND) -> anyhow::Result<()> {
     let state = Box::into_raw(Box::new(DragState {
         measured: Cell::new(None),
+        normal_frame: Cell::new(None),
         drag: Cell::new(None),
         pointer_drag: Cell::new(false),
     }));
@@ -154,28 +204,46 @@ unsafe extern "system" fn window_proc(
                 && unsafe { GetClientRect(hwnd, &mut client) } != 0
                 && let Some(geometry) = geometry(hwnd, &outer, state)
             {
-                let inner = PhysicalSize::new(
-                    (client.right - client.left).max(1) as u32,
-                    (client.bottom - client.top).max(1) as u32,
-                );
-                let fit = plan(
+                let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
+                let normal = unsafe { IsIconic(hwnd) == 0 && IsZoomed(hwnd) == 0 };
+                let measured = normal.then(|| frame_size(&outer, &client)).flatten();
+                if let Some(frame) = measured {
+                    state.normal_frame.set(Some((dpi, frame)));
+                }
+                let frame = measured
+                    .or_else(|| {
+                        state
+                            .normal_frame
+                            .get()
+                            .map(|(old_dpi, frame)| scale_frame(frame, old_dpi, dpi))
+                    })
+                    .unwrap_or_else(|| {
+                        PhysicalSize::new(
+                            geometry.insets.left.saturating_add(geometry.insets.right),
+                            geometry.insets.top.saturating_add(geometry.insets.bottom),
+                        )
+                    });
+                let inner = if normal {
+                    PhysicalSize::new(
+                        (client.right - client.left).max(1) as u32,
+                        (client.bottom - client.top).max(1) as u32,
+                    )
+                } else {
+                    PhysicalSize::new(
+                        geometry.outer.width.saturating_sub(frame.width).max(1),
+                        geometry.outer.height.saturating_sub(frame.height).max(1),
+                    )
+                };
+                let min_track = min_track_size(
                     geometry.environment,
                     inner,
-                    geometry.outer,
+                    frame,
                     (outer.left, outer.top).into(),
                     geometry.insets,
                 );
                 let limits = unsafe { &mut *(lparam as *mut MINMAXINFO) };
-                limits.ptMinTrackSize.x = fit
-                    .minimum
-                    .width
-                    .saturating_add(geometry.outer.width.saturating_sub(inner.width))
-                    as i32;
-                limits.ptMinTrackSize.y = fit
-                    .minimum
-                    .height
-                    .saturating_add(geometry.outer.height.saturating_sub(inner.height))
-                    as i32;
+                limits.ptMinTrackSize.x = min_track.width;
+                limits.ptMinTrackSize.y = min_track.height;
             }
             return result;
         }
@@ -329,6 +397,178 @@ mod tests {
                 left + 4,
                 "Finished drag must not retain its anchor"
             );
+            assert_ne!(DestroyWindow(hwnd), 0);
+        }
+    }
+
+    #[test]
+    fn multi_dpi_transparent_titlebar_frame_and_min_track_size() {
+        let base_frame = frame_size(
+            &RECT {
+                left: -8,
+                top: 0,
+                right: 1288,
+                bottom: 728,
+            },
+            &RECT {
+                left: 0,
+                top: 0,
+                right: 1280,
+                bottom: 720,
+            },
+        )
+        .unwrap();
+        assert_eq!(base_frame, PhysicalSize::new(16, 8));
+
+        for (scale, dpi, border, inset, expected_min_track) in [
+            (1.0_f64, 96, 8_u32, 7_u32, (856, 451)),
+            (1.25_f64, 120, 10, 9, (1070, 563)),
+            (1.5_f64, 144, 12, 11, (1284, 676)),
+            (2.0_f64, 192, 16, 14, (1712, 902)),
+        ] {
+            let frame = scale_frame(base_frame, 96, dpi);
+            assert_eq!(
+                frame,
+                PhysicalSize::new(border * 2, border),
+                "scale {scale}"
+            );
+            let env = Environment {
+                origin: PhysicalPosition::new(0, 0),
+                size: PhysicalSize::new(
+                    (1920.0_f64 * scale).round() as u32,
+                    (1040.0_f64 * scale).round() as u32,
+                ),
+                scale,
+            };
+            let insets = Insets {
+                left: inset,
+                top: 0,
+                right: inset,
+                bottom: inset,
+            };
+            let inner = PhysicalSize::new(
+                (1440.0_f64 * scale).round() as u32,
+                (900.0_f64 * scale).round() as u32,
+            );
+            let track = min_track_size(env, inner, frame, PhysicalPosition::new(0, 0), insets);
+            assert_eq!(
+                (track.width, track.height),
+                expected_min_track,
+                "scale {scale}"
+            );
+        }
+
+        // Compact work area caps minimum track size within work_area + frame.
+        let compact_env = Environment {
+            origin: PhysicalPosition::new(0, 0),
+            size: PhysicalSize::new(1280, 720),
+            scale: 1.5,
+        };
+        let compact_frame = PhysicalSize::new(24, 12);
+        let compact_insets = Insets {
+            left: 11,
+            top: 0,
+            right: 11,
+            bottom: 11,
+        };
+        let compact_track = min_track_size(
+            compact_env,
+            PhysicalSize::new(1400, 900),
+            compact_frame,
+            PhysicalPosition::new(0, 0),
+            compact_insets,
+        );
+        assert_eq!((compact_track.width, compact_track.height), (1284, 676));
+    }
+
+    #[test]
+    fn transparent_nccalcsize_subclass_computes_border_only_min_track_size() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            NCCALCSIZE_PARAMS, SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+            WM_NCCALCSIZE,
+        };
+
+        unsafe extern "system" fn transparent_calc_proc(
+            hwnd: HWND,
+            message: u32,
+            wparam: WPARAM,
+            lparam: LPARAM,
+            id: usize,
+            _data: usize,
+        ) -> LRESULT {
+            if message == WM_NCCALCSIZE && wparam != 0 {
+                let params = unsafe { &mut *(lparam as *mut NCCALCSIZE_PARAMS) };
+                let saved_top = params.rgrc[0].top;
+                let result = unsafe { DefSubclassProc(hwnd, message, wparam, lparam) };
+                params.rgrc[0].top = saved_top;
+                return result;
+            }
+            if message == WM_NCDESTROY {
+                unsafe {
+                    RemoveWindowSubclass(hwnd, Some(transparent_calc_proc), id);
+                }
+            }
+            unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
+        }
+
+        unsafe {
+            let class: Vec<_> = "STATIC\0".encode_utf16().collect();
+            let hwnd = CreateWindowExW(
+                0,
+                class.as_ptr(),
+                std::ptr::null(),
+                WS_OVERLAPPEDWINDOW,
+                50,
+                50,
+                1200,
+                800,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+            );
+            assert!(!hwnd.is_null(), "Could not create transparent test window");
+            assert_ne!(
+                SetWindowSubclass(hwnd, Some(transparent_calc_proc), 0x5452_4E53, 0),
+                0
+            );
+            SetWindowPos(
+                hwnd,
+                std::ptr::null_mut(),
+                0,
+                0,
+                0,
+                0,
+                SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER,
+            );
+            install_hwnd(hwnd).unwrap();
+
+            let mut outer = RECT::default();
+            let mut client = RECT::default();
+            assert_ne!(GetWindowRect(hwnd, &mut outer), 0);
+            assert_ne!(GetClientRect(hwnd, &mut client), 0);
+            let frame = frame_size(&outer, &client).unwrap();
+            // With top caption removed, vertical frame is strictly smaller than
+            // combined left+right horizontal resize borders.
+            assert!(
+                frame.height < frame.width,
+                "expected transparent vertical frame ({}) < horizontal borders ({})",
+                frame.height,
+                frame.width
+            );
+
+            let mut limits = MINMAXINFO::default();
+            SendMessageW(
+                hwnd,
+                WM_GETMINMAXINFO,
+                0,
+                (&mut limits as *mut MINMAXINFO) as isize,
+            );
+            let dpi = GetDpiForWindow(hwnd).max(96);
+            let scale = f64::from(dpi) / 96.0;
+            let expected_min_h = (443.0 * scale).floor() as i32 + frame.height as i32;
+            assert!(limits.ptMinTrackSize.y <= expected_min_h);
+            assert!(limits.ptMinTrackSize.x > 0 && limits.ptMinTrackSize.y > 0);
             assert_ne!(DestroyWindow(hwnd), 0);
         }
     }

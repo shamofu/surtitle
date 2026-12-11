@@ -349,14 +349,11 @@ impl StudyView {
             && !self.meaning_stale(cx)
             && (self.meaning_candidate(cx).is_some()
                 || self.meaning_cues.iter().any(|saved| {
-                    self.segments
-                        .iter()
-                        .find(|cue| cue.id == saved.id)
-                        .is_some_and(|cue| {
-                            cue.translation
-                                .as_ref()
-                                .is_some_and(|text| !text.is_empty())
-                        })
+                    self.cue_by_id(&saved.id).is_some_and(|cue| {
+                        cue.translation
+                            .as_ref()
+                            .is_some_and(|text| !text.is_empty())
+                    })
                 }))
         {
             self.meaning_visible = true;
@@ -402,9 +399,8 @@ impl StudyView {
             return true;
         }
         self.meaning_cues.iter().any(|saved| {
-            !self.segments.iter().any(|current| {
-                saved.id == current.id
-                    && saved.start_ms == current.start_ms
+            !self.cue_by_id(&saved.id).is_some_and(|current| {
+                saved.start_ms == current.start_ms
                     && saved.end_ms == current.end_ms
                     && saved.text == current.text
                     && saved.status == current.status
@@ -451,7 +447,7 @@ impl StudyView {
             let cues = self
                 .meaning_cues
                 .iter()
-                .filter_map(|saved| self.segments.iter().find(|cue| cue.id == saved.id).cloned())
+                .filter_map(|saved| self.cue_by_id(&saved.id).cloned())
                 .collect();
             self.capture(cues, self.meaning_term.clone(), cx);
             return;
@@ -488,9 +484,7 @@ impl StudyView {
             .meaning_cues
             .iter()
             .filter_map(|saved| {
-                self.segments
-                    .iter()
-                    .find(|cue| cue.id == saved.id)
+                self.cue_by_id(&saved.id)
                     .and_then(|cue| cue.translation.as_deref())
             })
             .collect::<Vec<_>>()
@@ -920,6 +914,7 @@ impl StudyView {
         &self,
         subtitle_panel: bool,
         resized: bool,
+        outer_width: f32,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
@@ -940,25 +935,21 @@ impl StudyView {
             theme.warning,
         );
         let spring_move = theme.motion.spring_move;
-        let indicator_target = 22. + self.companion_tab.rail_order() as f32 * 58.;
-        let settle = resized || !window.is_visible();
-        let indicator_top = if settle {
-            gpui_kit::base::motion::spring(
-                "study-activity-rail-indicator-top",
-                indicator_target,
-                gpui_kit::base::motion::Spring::new(std::time::Duration::ZERO),
-                window,
-                cx,
-            )
-        } else {
-            gpui_kit::base::motion::spring(
-                "study-activity-rail-indicator-top",
-                indicator_target,
-                spring_move,
-                window,
-                cx,
-            )
-        };
+        let settle = resized || cx.reduce_motion() || !window.is_visible();
+        let item_bounds = window
+            .use_keyed_state("study-activity-rail-item-bounds", cx, |_, _| {
+                super::super::nav_indicator::item_bounds_slots(4)
+            })
+            .read(cx)
+            .clone();
+        let rail_bounds = window
+            .use_keyed_state("study-activity-rail-container-bounds", cx, |_, _| {
+                std::rc::Rc::new(std::cell::RefCell::new(
+                    None::<gpui_kit::Bounds<gpui_kit::Pixels>>,
+                ))
+            })
+            .read(cx)
+            .clone();
         let indicator_reveal = motion::reveal(
             "study-activity-rail-indicator-open",
             subtitle_panel,
@@ -1069,71 +1060,97 @@ impl StudyView {
             ),
         ];
         let view = cx.entity().downgrade();
-        column()
-            .id("study-activity-rail")
-            .test_support()
-            .role(gpui_kit::accesskit::Role::Toolbar)
-            .aria_label(t("サイドパネル切替", "Study side panels"))
+        let rail_order = self.companion_tab.rail_order();
+        let indicator_bounds = (indicator_reveal > 0.)
+            .then(|| {
+                let container = (*rail_bounds.borrow())?;
+                let item = item_bounds.borrow().get(rail_order).copied().flatten()?;
+                let target_top = f32::from(item.origin.y - container.origin.y) + 14.;
+                let target_h = (f32::from(item.size.height) - 28.).max(0.);
+                let top = super::super::motion::spring_value(
+                    "study-activity-rail-indicator-top",
+                    target_top,
+                    spring_move,
+                    settle,
+                    window,
+                    cx,
+                );
+                Some((top, target_h))
+            })
+            .flatten();
+        let rail_probe_bounds = rail_bounds.clone();
+        let items_col = column()
             .relative()
-            .w(px(RAIL_OUTER_WIDTH - 8.))
-            .h_full()
-            .flex_shrink_0()
-            .ml(px(8.))
-            .py_2()
-            .px(px(4.))
+            .w_full()
             .gap_1()
             .items_center()
-            .rounded(px(12.))
-            .border_1()
-            .border_color(border)
-            .bg(popover)
-            .when(indicator_reveal > 0., |rail| {
+            .child(
+                gpui_kit::canvas(
+                    move |bounds, window, _| {
+                        let mut stored = rail_probe_bounds.borrow_mut();
+                        let was_none = stored.is_none();
+                        let unchanged = stored.is_some_and(|prev| {
+                            super::super::nav_indicator::within_deadband(
+                                f32::from(prev.origin.x),
+                                f32::from(bounds.origin.x),
+                            ) && super::super::nav_indicator::within_deadband(
+                                f32::from(prev.origin.y),
+                                f32::from(bounds.origin.y),
+                            ) && super::super::nav_indicator::within_deadband(
+                                f32::from(prev.size.width),
+                                f32::from(bounds.size.width),
+                            ) && super::super::nav_indicator::within_deadband(
+                                f32::from(prev.size.height),
+                                f32::from(bounds.size.height),
+                            )
+                        });
+                        if !unchanged {
+                            *stored = Some(bounds);
+                            if was_none {
+                                window.refresh();
+                            }
+                        }
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .size_0(),
+            )
+            .when_some(indicator_bounds, |rail, (top, height)| {
                 rail.child(
                     div()
                         .id("study-activity-rail-indicator")
                         .test_support()
                         .absolute()
-                        .left(px(1.))
-                        .top(px(indicator_top + 10. * (1. - indicator_reveal)))
+                        .left(px(0.))
+                        .top(px(top + 10. * (1. - indicator_reveal)))
                         .w(px(3.))
-                        .h(px(20. * indicator_reveal))
-                        .rounded_full()
-                        .bg(primary)
-                        .opacity(indicator_reveal),
+                        .h(px((height * indicator_reveal).max(1.))),
                 )
             })
-            .children(
-                items
-                    .into_iter()
-                    .map(move |(id, tab, icon, label, active, dot)| {
-                        let view = view.clone();
-                        let icon_el = Icon::new(icon).size(px(18.));
-                        let glyph = match dot {
-                            Some(color) => Badge::new()
-                                .dot()
-                                .color(color)
-                                .child(icon_el)
-                                .into_any_element(),
-                            None => icon_el.into_any_element(),
-                        };
-                        let item_bg = super::super::motion::color(
-                            format!("{id}-rail-bg"),
-                            if active {
-                                accent
-                            } else {
-                                cx.theme().transparent
-                            },
-                            super::super::motion::COLOR,
-                            window,
-                            cx,
-                        );
-                        let item_fg = super::super::motion::color(
-                            format!("{id}-rail-fg"),
-                            if active { primary } else { muted_fg },
-                            super::super::motion::COLOR,
-                            window,
-                            cx,
-                        );
+            .children(items.into_iter().enumerate().map({
+                let item_bounds = item_bounds.clone();
+                move |(index, (id, tab, icon, label, active, dot))| {
+                    let view = view.clone();
+                    let icon_el = Icon::new(icon).size(px(18.));
+                    let glyph = match dot {
+                        Some(color) => Badge::new()
+                            .dot()
+                            .color(color)
+                            .child(icon_el)
+                            .into_any_element(),
+                        None => icon_el.into_any_element(),
+                    };
+                    let item_fg = super::super::motion::color(
+                        format!("{id}-rail-fg"),
+                        if active { primary } else { muted_fg },
+                        super::super::motion::COLOR,
+                        window,
+                        cx,
+                    );
+                    super::super::nav_indicator::NavItemProbe::new(
+                        index,
+                        item_bounds.clone(),
                         Toggle::new(id)
                             .pressed(active)
                             .accessibility_id(id)
@@ -1143,13 +1160,18 @@ impl StudyView {
                             .h(px(54.))
                             .rounded(px(8.))
                             .cursor_pointer()
-                            .bg(item_bg)
+                            .bg(cx.theme().transparent)
                             .text_color(item_fg)
                             .hover(move |style| style.bg(secondary).text_color(fg))
                             .focus_visible(move |style| style.border_1().border_color(ring))
                             .tooltip(move |window, cx| Tooltip::new(label).build(window, cx))
                             .child(column().gap_1().items_center().child(glyph).child(
                                 div().text_size(px(12.)).child(match tab {
+                                    CompanionTab::Transcript | CompanionTab::Meaning
+                                        if outer_width < RAIL_OUTER_WIDTH =>
+                                    {
+                                        t("字幕", "Subtitles")
+                                    }
                                     CompanionTab::Transcript | CompanionTab::Meaning => {
                                         t("字幕", "Transcript")
                                     }
@@ -1157,6 +1179,9 @@ impl StudyView {
                                         t("AI依頼", "AI request")
                                     }
                                     CompanionTab::Transcription => t("文字起こし", "Transcribe"),
+                                    CompanionTab::Suggestions if outer_width < RAIL_OUTER_WIDTH => {
+                                        t("AIの提案", "AI ideas")
+                                    }
                                     CompanionTab::Suggestions => t("AIの提案", "Suggestions"),
                                     CompanionTab::Tools => t("教材管理", "Tools"),
                                 }),
@@ -1168,8 +1193,46 @@ impl StudyView {
                                 let _ = view.update(cx, |this, cx| {
                                     this.toggle_companion(tab, window, cx);
                                 });
-                            })
-                    }),
+                            }),
+                    )
+                }
+            }));
+        column()
+            .id("study-activity-rail")
+            .test_support()
+            .role(gpui_kit::accesskit::Role::Toolbar)
+            .aria_label(t("サイドパネル切替", "Study side panels"))
+            .relative()
+            .w(px(outer_width - 8.))
+            .h_full()
+            .flex_shrink_0()
+            .ml(px(8.))
+            .py_2()
+            .px(px(4.))
+            .items_center()
+            .rounded(px(12.))
+            .border_1()
+            .border_color(border)
+            .bg(popover)
+            .child(
+                super::super::nav_indicator::NavIndicatorHost::vertical(
+                    "study-activity-rail-nav",
+                    items_col,
+                    item_bounds,
+                    subtitle_panel.then_some(rail_order),
+                    primary,
+                    spring_move,
+                )
+                .variant(
+                    super::super::nav_indicator::NavIndicatorVariant::VerticalRail {
+                        bar_width: 3.0,
+                        bar_inset_y: 14.0,
+                        bar_radius: 1.5,
+                        active_bg: Some(accent),
+                        bg_inset_x: 0.0,
+                        bg_radius: 8.0,
+                    },
+                ),
             )
     }
 
@@ -1282,17 +1345,14 @@ impl StudyView {
                                 )
                             }),
                     )
-                    .child(div().h(px(4.)).w_full().when(
-                        job.request_counts.total > 0 && job.progress > 0.,
-                        |slot| {
-                            slot.child(
-                                Progress::new(format!("transcript-job-meter-{id}"))
-                                    .value(shown_pct)
-                                    .xsmall()
-                                    .accessibility_label(state),
-                            )
-                        },
-                    ))
+                    .when(job.request_counts.total > 0 && job.progress > 0., |body| {
+                        body.child(
+                            Progress::new(format!("transcript-job-meter-{id}"))
+                                .value(shown_pct)
+                                .xsmall()
+                                .accessibility_label(state),
+                        )
+                    })
                     .child(muted(job.created_at.clone()))
                     .child(
                         compact_button(format!("transcript-job-{}", id))

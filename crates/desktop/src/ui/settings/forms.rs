@@ -11,6 +11,7 @@ pub fn number(raw: &str) -> Option<f64> {
         .ok()
         .filter(|value| value.is_finite())
 }
+
 pub fn retention_patch(raw: &str) -> EditFields {
     EditFields::from([
         ("retentionInput".into(), raw.into()),

@@ -230,10 +230,13 @@ async fn canonical_duplicates_import_once_but_another_language_pair_is_independe
     workspace.add(vec!["C:/VIDEO.MP4".into(), "c:/video.mp4".into()], true);
     workspace.flush().await.unwrap();
     assert_eq!(store.db.lock().unwrap().imports.len(), 1);
+    assert_eq!(workspace.poll_changes().1, 1);
+    assert_eq!(workspace.poll_changes().1, 0);
     workspace.languages(Some("fr".into()), None);
     workspace.add(vec!["C:/VIDEO.MP4".into()], true);
     workspace.flush().await.unwrap();
     assert_eq!(store.db.lock().unwrap().imports.len(), 2);
+    assert_eq!(workspace.poll_changes().1, 1);
     worker.abort();
 }
 #[tokio::test]

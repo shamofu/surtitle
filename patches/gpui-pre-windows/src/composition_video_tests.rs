@@ -148,6 +148,12 @@ fn scene(viewport_width: i32) -> Scene {
         bounds: rect(8., 16., viewport_width as f32, VIDEO_HEIGHT as f32),
         content_mask: ContentMask { bounds: full },
     });
+    scene.insert_primitive(Quad {
+        bounds: rect(110., 83., 4., 14.),
+        content_mask: ContentMask { bounds: full },
+        background: hsla(2. / 3., 1., 0.5, 1.).into(),
+        ..Default::default()
+    });
     scene.finish();
     scene
 }
@@ -239,6 +245,11 @@ fn assert_coherent(image: &image::RgbaImage) -> i32 {
     assert!(
         (video - ui).abs() <= 1,
         "video/UI composed marker centers differ: video{video}, UI{ui}"
+    );
+    let overlay = image.get_pixel(112, 90).0;
+    assert!(
+        overlay[0] < 12 && overlay[1] < 12 && overlay[2] > 240,
+        "opaque GPUI overlay must cover live video: {overlay:?}"
     );
     // Stable source width/aspect and opaque letterboxes, at every captured pose.
     let colored: Vec<_> = (4..WIDTH - 4)
@@ -353,7 +364,7 @@ fn run_composed_pixels() {
         video.SetOffsetX2(28.).unwrap();
         video.SetOffsetY2(16.).unwrap();
         root.AddVisual(&video, false, None).unwrap();
-        root.AddVisual(&composition.comp_visual, true, None)
+        root.AddVisual(&composition.comp_visual, true, &video)
             .unwrap();
         composition.comp_target.SetRoot(&root).unwrap();
         composition.comp_device.Commit().unwrap();

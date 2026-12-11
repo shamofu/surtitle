@@ -368,6 +368,7 @@ impl StudyView {
         player: &crate::player::PlayerState,
         disabled: bool,
         fullscreen: bool,
+        compact: bool,
         cx: &mut Context<Self>,
     ) -> gpui_kit::Div {
         let ja = self.session.read(cx).text("ja", "en") == "ja";
@@ -382,6 +383,12 @@ impl StudyView {
         let muted_volume = current_volume <= 0.5;
         let time_width = timestamp(player.duration_ms.max(shown_position));
         let time_reservation = format!("{time_width} / {time_width}");
+        let volume_width = match self.viewport_size.map(|size| f32::from(size.width)) {
+            _ if compact => 58.,
+            Some(width) if width < 680. => 58.,
+            Some(width) if width < 900. => 76.,
+            _ => 92.,
+        };
         column()
             .gap_0()
             .px_3()
@@ -549,7 +556,7 @@ impl StudyView {
                                                 "{:.0}%",
                                                 self.volume.read(cx).value().end()
                                             ))
-                                            .w(px(58.)),
+                                            .w(px(volume_width)),
                                     )
                                     .child(
                                         div()
@@ -561,35 +568,16 @@ impl StudyView {
                                     ),
                             )
                             .child(self.playback_settings_control(cx))
-                            .child(
-                                icon_button(
-                                    "loop-selection",
-                                    IconName::Repeat,
-                                    if self.looping.is_some() {
-                                        t("繰り返し解除", "Stop loop")
-                                    } else {
-                                        t("選択字幕を繰り返す", "Loop")
-                                    },
-                                )
-                                .tooltip(if self.looping.is_some() {
-                                    t("繰り返し解除 (L)", "Stop loop (L)")
-                                } else {
-                                    t("選択字幕を繰り返す (L)", "Loop (L)")
-                                })
-                                .toggled(self.looping.is_some())
-                                .text_color(if self.looping.is_some() {
-                                    cx.theme().primary
-                                } else {
-                                    cx.theme().muted_foreground
-                                })
-                                .disabled(disabled)
-                                .on_click(cx.listener(
-                                    |this, event, window, cx| {
-                                        this.restore_surface_focus_on_mouse(event, window, cx);
-                                        this.loop_selection(cx);
-                                    },
-                                )),
-                            )
+                            .when(!compact, |row| {
+                                row.child(self.shortcut_help_control(cx))
+                                    .child(loop_control(
+                                        self,
+                                        cx.entity().downgrade(),
+                                        disabled,
+                                        false,
+                                        cx,
+                                    ))
+                            })
                             .child(
                                 icon_button(
                                     "fullscreen",
@@ -773,40 +761,11 @@ impl StudyView {
                     div()
                         .relative()
                         .w(px(298.))
+                        .bg(surfaces(cx).flyout)
                         .child(super::super::motion_controls::entrance_lift(
                             body, enter, 5.,
                         ))
-                        .child(
-                            canvas(
-                                move |bounds, _, cx| {
-                                    let rect = crate::player::SurfaceRect {
-                                        x: f32::from(bounds.origin.x) as f64 - 12.,
-                                        y: f32::from(bounds.origin.y) as f64 - 12.,
-                                        width: f32::from(bounds.size.width) as f64 + 24.,
-                                        height: f32::from(bounds.size.height) as f64 + 24.,
-                                    };
-                                    let changed = {
-                                        let mut stored = measured.lock().unwrap();
-                                        let changed = stored.as_ref().is_none_or(|old| {
-                                            old.x != rect.x
-                                                || old.y != rect.y
-                                                || old.width != rect.width
-                                                || old.height != rect.height
-                                        });
-                                        if changed {
-                                            *stored = Some(rect);
-                                        }
-                                        changed
-                                    };
-                                    if changed {
-                                        let _ = measurement_view.update(cx, |_, cx| cx.notify());
-                                    }
-                                },
-                                |_, _, _, _| {},
-                            )
-                            .absolute()
-                            .size_full(),
-                        )
+                        .child(popover_occlusion_probe(measured, measurement_view))
                 }
             })
     }
@@ -855,6 +814,58 @@ impl StudyView {
             })
     }
 
+    fn shortcut_help_control(&self, cx: &mut Context<Self>) -> Popover {
+        let ja = self.session.read(cx).text("ja", "en") == "ja";
+        let t = move |ja_text, en_text| if ja { ja_text } else { en_text };
+        let view = cx.entity().downgrade();
+        let opening_view = view.clone();
+        let session = self.session.clone();
+        let footprint = self.shortcuts_footprint.clone();
+        Popover::new("playback-shortcuts-popover")
+            .open(self.shortcuts_open)
+            .anchor(gpui_kit::Anchor::BottomRight)
+            .on_open_change(move |open, _, cx| {
+                let _ = opening_view.update(cx, |this, cx| {
+                    if this.shortcuts_open != *open {
+                        this.shortcuts_open = *open;
+                        if *open {
+                            this.shortcuts_open_generation =
+                                this.shortcuts_open_generation.wrapping_add(1);
+                        } else {
+                            *this.shortcuts_footprint.lock().unwrap() = None;
+                        }
+                        cx.notify();
+                    }
+                });
+            })
+            .trigger(
+                compact_button("playback-shortcuts")
+                    .ghost()
+                    .w(px(32.))
+                    .h(px(32.))
+                    .p_0()
+                    .rounded(px(RADIUS_SM))
+                    .label("?")
+                    .accessibility_label(t(
+                        "キーボード・ホイール操作",
+                        "Keyboard and wheel shortcuts",
+                    ))
+                    .tooltip(t(
+                        "キーボード・ホイール操作",
+                        "Keyboard and wheel shortcuts",
+                    ))
+                    .toggled(self.shortcuts_open),
+            )
+            .content({
+                let generation = self.shortcuts_open_generation;
+                move |_, window, cx| {
+                    render_shortcut_help_popover(
+                        &session, &view, &footprint, generation, window, cx,
+                    )
+                }
+            })
+    }
+
     fn select_track(&mut self, kind: &'static str, id: f64, cx: &mut Context<Self>) {
         if !self.playback_ready(cx) || self.sources.read(cx).frozen() {
             return;
@@ -877,6 +888,53 @@ impl StudyView {
             this.error = result.err()
         });
     }
+}
+
+fn loop_control(
+    study: &StudyView,
+    owner: WeakEntity<StudyView>,
+    disabled: bool,
+    in_settings: bool,
+    cx: &gpui_kit::App,
+) -> Button {
+    let session = study.session.read(cx);
+    let looping = study.looping.is_some();
+    let label = if looping {
+        session.text("繰り返し解除", "Stop loop")
+    } else if in_settings {
+        session.text("選択字幕を繰り返す", "Loop selected subtitles")
+    } else {
+        session.text("選択字幕を繰り返す", "Loop")
+    };
+    let button = if in_settings {
+        compact_button("loop-selection")
+            .ghost()
+            .icon(IconName::Repeat)
+            .label(label)
+    } else {
+        icon_button("loop-selection", IconName::Repeat, label)
+    };
+    button
+        .tooltip(if looping {
+            session.text("繰り返し解除 (L)", "Stop loop (L)")
+        } else {
+            session.text("選択字幕を繰り返す (L)", "Loop (L)")
+        })
+        .toggled(looping)
+        .text_color(if looping {
+            cx.theme().primary
+        } else {
+            cx.theme().muted_foreground
+        })
+        .disabled(disabled)
+        .on_click(move |event, window, cx| {
+            let _ = owner.update(cx, |study, cx| {
+                if !in_settings {
+                    study.restore_surface_focus_on_mouse(event, window, cx);
+                }
+                study.loop_selection(cx);
+            });
+        })
 }
 
 fn rate_step(
@@ -906,6 +964,13 @@ fn render_playback_settings_popover(
 ) -> gpui_kit::Div {
     let ja = session.read(cx).text("ja", "en") == "ja";
     let t = move |ja_text, en_text| if ja { ja_text } else { en_text };
+    let compact = window.viewport_size().height < px(SHORT_STUDY_HEIGHT) && !window.is_fullscreen();
+    let show_shortcuts = compact.then(|| {
+        window.use_keyed_state(("compact-playback-shortcuts", generation), cx, |_, _| false)
+    });
+    if show_shortcuts.as_ref().is_some_and(|state| *state.read(cx)) {
+        return render_shortcut_help_popover(session, owner, footprint, generation, window, cx);
+    }
     let parent = owner.upgrade();
     let ready = parent
         .as_ref()
@@ -976,14 +1041,14 @@ fn render_playback_settings_popover(
         window,
         cx,
     );
+    let surfaces = surfaces(cx);
     div()
         .relative()
-        .w(px(380.))
+        .w(px(360.))
+        .bg(surfaces.flyout)
         .child(super::super::motion_controls::entrance_lift(
             column()
                 .id("playback-settings-body")
-                .max_h(px(480.))
-                .overflow_y_scroll()
                 .gap_4()
                 .child(
                     row()
@@ -1008,6 +1073,23 @@ fn render_playback_settings_popover(
                             ),
                         ),
                 )
+                .when_some(show_shortcuts, |body, show_shortcuts| {
+                    let popover = cx.entity().downgrade();
+                    body.child(row().gap_1().justify_between().flex_wrap()
+                        .children(parent.as_ref().map(|entity| {
+                            loop_control(entity.read(cx), owner.clone(), !ready || frozen, true, cx)
+                        }))
+                        .child(compact_button("playback-shortcuts").ghost()
+                            .label(t("操作ショートカット", "Shortcuts"))
+                            .accessibility_label(t("キーボード・ホイール操作", "Keyboard and wheel shortcuts"))
+                            .on_click(move |_, window, cx| {
+                                show_shortcuts.update(cx, |shown, _| *shown = true);
+                                let _ = popover.update(cx, |state, cx| {
+                                    state.focus_handle(cx).focus(window, cx);
+                                    cx.notify();
+                                });
+                            })))
+                })
                 .child(
                     column()
                         .gap_2()
@@ -1088,131 +1170,182 @@ fn render_playback_settings_popover(
                     }),
             )
             .child(muted(t("句読点や字幕の間隔を目安に、字幕の終端で止まります。選択区間の再生・リピートを優先します。","Stops at subtitle ends, using punctuation and gaps to group sentences. Selected ranges and repeat take priority.")))
-            .child(
-                column()
-                    .id("playback-shortcuts-reference")
-                    .test_support()
-                    .pt_4()
-                    .border_t_1()
-                    .border_color(cx.theme().border)
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_size(px(14.))
-                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                            .child(t("キーボード・ホイール操作", "Keyboard and wheel shortcuts")),
-                    )
-                    .children(
-                        [
-                            (
-                                ShortcutLegend::Keys(&["space"]),
-                                t("再生 / 一時停止", "Play / Pause"),
-                            ),
-                            (
-                                ShortcutLegend::Keys(&["left", "right"]),
-                                t("5 秒戻る / 進む", "Back / forward 5 seconds"),
-                            ),
-                            (
-                                ShortcutLegend::Keys(&["p", "n", "r"]),
-                                t(
-                                    "前の字幕 / 次の字幕 / もう一度",
-                                    "Previous / next / replay subtitle",
-                                ),
-                            ),
-                            (
-                                ShortcutLegend::Keys(&["l"]),
-                                t("選択字幕を繰り返す", "Loop selected subtitles"),
-                            ),
-                            (
-                                ShortcutLegend::Keys(&["t"]),
-                                t("訳の表示を切り替え", "Toggle translation"),
-                            ),
-                            (
-                                ShortcutLegend::Keys(&["m", "s"]),
-                                t(
-                                    "意味を調べる / 候補に保存",
-                                    "Explore meaning / save candidate",
-                                ),
-                            ),
-                            (
-                                ShortcutLegend::Keys(&["b"]),
-                                t("学習ノートを開く", "Open notebook"),
-                            ),
-                            (
-                                ShortcutLegend::Keys(&["[", "]"]),
-                                t("再生速度を下げる / 上げる", "Slower / faster playback"),
-                            ),
-                            (
-                                ShortcutLegend::Keys(&["f", "escape"]),
-                                t("全画面切り替え / 解除", "Toggle / exit fullscreen"),
-                            ),
-                            (
-                                ShortcutLegend::Pointer(t("ホイール (映像)", "Wheel (video)")),
-                                t("5 秒シーク", "Seek 5 seconds"),
-                            ),
-                            (
-                                ShortcutLegend::Pointer(t("ホイール (音量)", "Wheel (volume)")),
-                                t("音量を調整", "Adjust volume"),
-                            ),
-                            (
-                                ShortcutLegend::Chord("shift", t("クリック", "Click")),
-                                t("字幕一覧の範囲選択", "Select range in transcript"),
-                            ),
-                        ]
-                        .into_iter()
-                        .map(|(legend, desc)| {
-                            row()
-                                .justify_between()
-                                .gap_3()
-                                .child(render_shortcut_legend(legend, cx))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .text_right()
-                                        .text_size(px(13.))
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child(desc),
-                                )
-                        }),
-                    ),
-            )
             .when_some(native_error, |body, error| {
                 body.child(Alert::error("playback-native-error", error).small())
             }),
             enter,
             5.,
         ))
-        .child(
-            canvas(
-                move |bounds, _, cx| {
-                    let rect = crate::player::SurfaceRect {
-                        x: f32::from(bounds.origin.x) as f64 - 12.,
-                        y: f32::from(bounds.origin.y) as f64 - 12.,
-                        width: f32::from(bounds.size.width) as f64 + 24.,
-                        height: f32::from(bounds.size.height) as f64 + 24.,
-                    };
-                    let changed = {
-                        let mut stored = measured.lock().unwrap();
-                        let changed = stored.as_ref().is_none_or(|old| {
-                            old.x != rect.x
-                                || old.y != rect.y
-                                || old.width != rect.width
-                                || old.height != rect.height
-                        });
-                        if changed {
-                            *stored = Some(rect);
-                        }
-                        changed
-                    };
-                    if changed {
-                        let _ = measurement_view.update(cx, |_, cx| cx.notify());
-                    }
-                },
-                |_, _, _, _| {},
-            )
-            .absolute()
-            .size_full(),
-        )
+        .child(popover_occlusion_probe(measured, measurement_view))
+}
+
+fn render_shortcut_help_popover(
+    session: &Entity<Session>,
+    owner: &WeakEntity<StudyView>,
+    footprint: &Arc<std::sync::Mutex<Option<crate::player::SurfaceRect>>>,
+    generation: u64,
+    window: &mut Window,
+    cx: &mut Context<gpui_kit::component::popover::PopoverState>,
+) -> gpui_kit::Div {
+    let ja = session.read(cx).text("ja", "en") == "ja";
+    let t = move |ja_text, en_text| if ja { ja_text } else { en_text };
+    let surfaces = surfaces(cx);
+    let measured = footprint.clone();
+    let measurement_view = owner.clone();
+    let enter = super::super::motion::enter_once(
+        ("playback-shortcuts-popover-enter", generation as usize),
+        super::super::motion::ENTRANCE,
+        super::super::motion::entering_easing(),
+        window,
+        cx,
+    );
+    div()
+        .relative()
+        .w(px(360.))
+        .bg(surfaces.flyout)
+        .child(super::super::motion_controls::entrance_lift(
+            column()
+                .id("playback-shortcuts-reference")
+                .test_support()
+                .gap_2()
+                .child(
+                    row()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_size(px(TEXT_SUBHEADING))
+                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                .child(t(
+                                    "キーボード・ホイール操作",
+                                    "Keyboard and wheel shortcuts",
+                                )),
+                        )
+                        .child(
+                            icon_button(
+                                "close-playback-shortcuts",
+                                IconName::X,
+                                t("閉じる", "Close"),
+                            )
+                            .w(px(30.))
+                            .h(px(30.))
+                            .on_click(
+                                cx.listener(|state, _, window, cx| state.dismiss(window, cx)),
+                            ),
+                        ),
+                )
+                .children(
+                    [
+                        (
+                            ShortcutLegend::Keys(&["space"]),
+                            t("再生 / 一時停止", "Play / Pause"),
+                        ),
+                        (
+                            ShortcutLegend::Keys(&["left", "right"]),
+                            t("5 秒戻る / 進む", "Back / forward 5 seconds"),
+                        ),
+                        (
+                            ShortcutLegend::Keys(&["p", "n", "r"]),
+                            t(
+                                "前の字幕 / 次の字幕 / もう一度",
+                                "Previous / next / replay subtitle",
+                            ),
+                        ),
+                        (
+                            ShortcutLegend::Keys(&["l"]),
+                            t("選択字幕を繰り返す", "Loop selected subtitles"),
+                        ),
+                        (
+                            ShortcutLegend::Keys(&["t"]),
+                            t("訳の表示を切り替え", "Toggle translation"),
+                        ),
+                        (
+                            ShortcutLegend::Keys(&["m", "s"]),
+                            t(
+                                "意味を調べる / 候補に保存",
+                                "Explore meaning / save candidate",
+                            ),
+                        ),
+                        (
+                            ShortcutLegend::Keys(&["b"]),
+                            t("学習ノートを開く", "Open notebook"),
+                        ),
+                        (
+                            ShortcutLegend::Keys(&["[", "]"]),
+                            t("再生速度を下げる / 上げる", "Slower / faster playback"),
+                        ),
+                        (
+                            ShortcutLegend::Keys(&["f", "escape"]),
+                            t("全画面切り替え / 解除", "Toggle / exit fullscreen"),
+                        ),
+                        (
+                            ShortcutLegend::Pointer(t("ホイール (映像)", "Wheel (video)")),
+                            t("5 秒シーク", "Seek 5 seconds"),
+                        ),
+                        (
+                            ShortcutLegend::Pointer(t("ホイール (音量)", "Wheel (volume)")),
+                            t("音量を調整", "Adjust volume"),
+                        ),
+                        (
+                            ShortcutLegend::Chord("shift", t("クリック", "Click")),
+                            t("字幕一覧の範囲選択", "Select range in transcript"),
+                        ),
+                    ]
+                    .into_iter()
+                    .map(|(legend, desc)| {
+                        row()
+                            .justify_between()
+                            .gap_3()
+                            .child(render_shortcut_legend(legend, cx))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .text_right()
+                                    .text_size(px(13.))
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(desc),
+                            )
+                    }),
+                ),
+            enter,
+            5.,
+        ))
+        .child(popover_occlusion_probe(measured, measurement_view))
+}
+
+fn popover_occlusion_probe(
+    measured: Arc<std::sync::Mutex<Option<crate::player::SurfaceRect>>>,
+    measurement_view: WeakEntity<StudyView>,
+) -> impl IntoElement {
+    canvas(
+        move |bounds, _, cx| {
+            let rect = crate::player::SurfaceRect {
+                x: f32::from(bounds.origin.x) as f64 - 12.,
+                y: f32::from(bounds.origin.y) as f64 - 12.,
+                width: f32::from(bounds.size.width) as f64 + 24.,
+                height: f32::from(bounds.size.height) as f64 + 24.,
+            };
+            let changed = {
+                let mut stored = measured.lock().unwrap();
+                let changed = stored.as_ref().is_none_or(|old| {
+                    old.x != rect.x
+                        || old.y != rect.y
+                        || old.width != rect.width
+                        || old.height != rect.height
+                });
+                if changed {
+                    *stored = Some(rect);
+                }
+                changed
+            };
+            if changed {
+                let _ = measurement_view.update(cx, |_, cx| cx.notify());
+            }
+        },
+        |_, _, _, _| {},
+    )
+    .absolute()
+    .inset_0()
 }
 enum ShortcutLegend {
     Keys(&'static [&'static str]),

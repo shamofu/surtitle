@@ -1,3 +1,9 @@
+Click-Ui -Id nav-library
+$hasMainMedia = Wait-UiState {
+    if (Find-Ui -Id 'study-*' -Name $script:MainTitle -Type Button) { return 'registered' }
+    if (Find-Ui -Id library-empty-action -Enabled) { return 'empty' }
+} 'the Library contents before updating Settings'
+
 Click-Ui -Id nav-settings
 Click-Ui -Id settings-tab-appearance
 Click-Ui -Name Light
@@ -36,4 +42,8 @@ if ($settings.theme -ne 'light' -or $settings.motionPreference -ne 'reduce' -or
     $settings.locale -ne 'en' -or $settings.activeProvider -ne 'vertex') {
     throw 'Appearance, language or AI service selection did not survive a restart'
 }
-$null = Wait-Ui -Name $script:MainTitle -Type Button
+if ($hasMainMedia -eq 'registered') {
+    $null = Wait-Ui -Id 'study-*' -Name $script:MainTitle -Type Button
+} else {
+    $null = Wait-Ui -Id library-empty-action -Enabled
+}

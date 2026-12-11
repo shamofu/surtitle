@@ -6,7 +6,7 @@ use super::motion;
 use gpui_kit::base::motion::{Interpolate, transition};
 use gpui_kit::base::{Disableable, Selectable};
 use gpui_kit::component::{
-    ActiveTheme, Icon, Sizable, Size,
+    ActiveTheme, FocusableExt as _, Icon, Sizable, Size,
     button::{
         Button as KitButton, ButtonCustomVariant, ButtonRounded, ButtonVariant, ButtonVariants,
     },
@@ -81,6 +81,10 @@ impl Button {
         self.inner = self.inner.accessibility_label(value);
         self
     }
+    pub fn aria_expanded(mut self, expanded: bool) -> Self {
+        self.inner = self.inner.aria_expanded(expanded);
+        self
+    }
     pub fn icon(mut self, value: impl Into<Icon>) -> Self {
         self.inner = self.inner.icon(value.into());
         self
@@ -92,6 +96,10 @@ impl Button {
 
     pub fn track_focus(mut self, value: &FocusHandle) -> Self {
         self.inner = self.inner.track_focus(value);
+        self
+    }
+    pub fn focus_ring(mut self, visible: bool) -> Self {
+        self.inner = self.inner.focus_ring(visible);
         self
     }
     pub fn toggled(mut self, value: bool) -> Self {
@@ -405,11 +413,39 @@ impl RenderOnce for Button {
                 })
             })
             .into_any_element();
+        let opacity = style.opacity.unwrap_or(1.);
+        let is_ghost = matches!(
+            self.variant,
+            ButtonVariant::Ghost | ButtonVariant::Text | ButtonVariant::Link
+        );
+        let control_edge = if !self.disabled && !is_ghost && self.surface.is_none() {
+            let rim = if matches!(
+                self.variant,
+                ButtonVariant::Primary | ButtonVariant::Danger | ButtonVariant::Warning
+            ) {
+                let solid_normal = normal.as_solid().unwrap_or(theme.button);
+                let overlay = if theme.mode.is_dark() {
+                    gpui_kit::white().opacity(0.14)
+                } else {
+                    gpui_kit::black().opacity(0.18)
+                };
+                Hsla {
+                    a: 1.,
+                    ..solid_normal.blend(overlay)
+                }
+            } else {
+                super::style::surfaces(cx).control_edge
+            };
+            Some((rim.opacity(opacity), theme.mode.is_dark()))
+        } else {
+            None
+        };
         Surface {
             child,
             observer,
-            background: background.opacity(style.opacity.unwrap_or(1.)),
-            border: border_color.opacity(style.opacity.unwrap_or(1.)),
+            background: background.opacity(opacity),
+            border: border_color.opacity(opacity),
+            control_edge,
             radius: self.radius,
             border_widths,
             default_border: self.variant == ButtonVariant::Default,
@@ -425,6 +461,7 @@ struct Surface {
     observer: Option<AnyElement>,
     background: Background,
     border: Hsla,
+    control_edge: Option<(Hsla, bool)>,
     radius: Pixels,
     border_widths: gpui_kit::EdgesRefinement<gpui_kit::AbsoluteLength>,
     default_border: bool,
@@ -514,6 +551,22 @@ impl Element for Surface {
                 })
                 .border_color(self.border),
         );
+        if let Some((edge_color, dark_rim)) = self.control_edge
+            && bounds.size.width > self.radius * 2.
+            && bounds.size.height > px(4.)
+        {
+            let inset = (self.radius * 0.5).max(px(1.));
+            let y = if dark_rim {
+                bounds.top()
+            } else {
+                bounds.bottom() - px(1.)
+            };
+            let rim = Bounds::new(
+                point(bounds.left() + inset, y),
+                size(bounds.size.width - inset * 2., px(1.)),
+            );
+            window.paint_quad(fill(rim, edge_color));
+        }
         self.child.paint(window, cx);
     }
 }
@@ -542,6 +595,38 @@ pub(crate) fn reveal_vertical(child: impl IntoElement, progress: f32) -> impl In
         child: child.into_any_element(),
         progress: progress.clamp(0., 1.),
     }
+}
+
+/// Height-only unroll/rollup mask for popovers, menus, and dropdown lists:
+/// 167 ms entering easing on open, 83 ms linear on close, zero alpha fade.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn unroll_vertical(
+    id: impl Into<ElementId>,
+    open: bool,
+    child: impl IntoElement,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
+    let (duration, easing) = if open {
+        (motion::UNROLL_OPEN, motion::entering_easing())
+    } else {
+        (motion::UNROLL_CLOSE, motion::linear_easing())
+    };
+    let progress = motion::reveal(
+        ElementId::NamedChild(id.into().into(), "unroll-vertical".into()),
+        open,
+        duration,
+        easing,
+        window,
+        cx,
+    );
+    if progress <= 0. {
+        return div().into_any_element();
+    }
+    if progress >= 1. {
+        return child.into_any_element();
+    }
+    reveal_vertical(child, progress).into_any_element()
 }
 
 struct VerticalReveal {
@@ -795,5 +880,95 @@ impl Element for CollapsibleClip {
         let visible = bounds.intersect(&window.content_mask().bounds);
         let mask = ContentMask { bounds: visible };
         window.with_content_mask(Some(mask), |window| self.outer.paint(window, cx));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::unroll_vertical;
+    use gpui_kit::base::Root;
+    use gpui_kit::test::TestWindowExt as _;
+    use gpui_kit::{
+        AppContext as _, Context, Render, TestAppContext, Window, div, hsla, prelude::*, px,
+    };
+    use std::time::Duration;
+
+    struct UnrollFixture {
+        open: bool,
+    }
+
+    impl Render for UnrollFixture {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let marker = hsla(0.45, 0.7, 0.45, 1.0);
+            div().size_full().child(unroll_vertical(
+                "test-unroll",
+                self.open,
+                div().w(px(200.)).h(px(100.)).bg(marker),
+                window,
+                cx,
+            ))
+        }
+    }
+
+    #[gpui_kit::test]
+    fn unroll_vertical_clips_height_opaquely_and_settles_with_zero_frames(cx: &mut TestAppContext) {
+        cx.update(|app| {
+            gpui_kit::init(app);
+            crate::ui::style::init(app);
+            app.set_reduce_motion(false);
+        });
+        let view = cx.new(|_| UnrollFixture { open: false });
+        let (_, visual) = cx.add_window_view(|window, app| Root::new(view.clone(), window, app));
+        let marker = hsla(0.45, 0.7, 0.45, 1.0);
+        visual.update(|window, app| {
+            window.render_frame(app);
+            assert!(
+                !window
+                    .painted_quads()
+                    .iter()
+                    .any(|quad| quad.background.as_solid() == Some(marker))
+            );
+            assert_eq!(window.simulate_next_frame(app), 0);
+            view.update(app, |this, cx| {
+                this.open = true;
+                cx.notify();
+            });
+            window.render_frame(app);
+        });
+        visual.executor().advance_clock(Duration::from_millis(80));
+        visual.update(|window, app| {
+            window.render_frame(app);
+            let scale = window.scale_factor();
+            let quad = window
+                .painted_quads()
+                .into_iter()
+                .find(|q| q.background.as_solid() == Some(marker))
+                .expect("unroll child painted mid-open");
+            assert_eq!(quad.background.as_solid().unwrap().a, 1.0);
+            let mask_h = quad.content_mask.bounds.size.height.0 / scale;
+            assert!(mask_h > 0. && mask_h < 100., "clipped mid-unroll: {mask_h}");
+        });
+        visual.executor().advance_clock(Duration::from_millis(120));
+        visual.update(|window, app| {
+            window.simulate_next_frame(app);
+            window.render_frame(app);
+            assert_eq!(window.simulate_next_frame(app), 0);
+        });
+        // Reduce-motion bypasses animation immediately.
+        visual.update(|window, app| {
+            app.set_reduce_motion(true);
+            view.update(app, |this, cx| {
+                this.open = false;
+                cx.notify();
+            });
+            window.render_frame(app);
+            assert!(
+                !window
+                    .painted_quads()
+                    .iter()
+                    .any(|quad| quad.background.as_solid() == Some(marker))
+            );
+            assert_eq!(window.simulate_next_frame(app), 0);
+        });
     }
 }

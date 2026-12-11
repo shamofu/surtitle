@@ -1,21 +1,46 @@
 [CmdletBinding()]
 param(
-    [string]$Scenario = '*',
+    [string[]]$Scenario = @('*'),
+    [switch]$Affected,
+    [string]$BaseRef = 'HEAD',
+    [switch]$ListOnly,
     [string]$ResourceDir,
     [switch]$JapaneseIme
 )
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
+$repo = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../..'))
+if ($Affected -and $PSBoundParameters.ContainsKey('Scenario')) {
+    throw '-Affected and -Scenario are mutually exclusive.'
+}
+if (!$Affected -and $PSBoundParameters.ContainsKey('BaseRef')) {
+    throw '-BaseRef requires -Affected.'
+}
+if ($Affected) {
+    . (Join-Path $PSScriptRoot 'ui-e2e/affected.ps1')
+    $Scenario = @(Get-UiAffectedScenario -Repo $repo -BaseRef $BaseRef)
+}
+. (Join-Path $PSScriptRoot 'ui-e2e/plan.ps1')
+$plan = @(Get-UiE2ePlan -Scenario $Scenario -ScenarioDirectory (Join-Path $PSScriptRoot 'ui-e2e/scenarios'))
+if ($ListOnly) {
+    $plan | ForEach-Object Name
+    return
+}
+if (!$plan.Count) {
+    Write-Host 'No affected native UI scenarios.'
+    return
+}
 if (!$IsWindows -or ![Environment]::UserInteractive -or [Diagnostics.Process]::GetCurrentProcess().SessionId -eq 0) {
     throw 'Native UI tests require an interactive Windows desktop.'
 }
 if ([Threading.Thread]::CurrentThread.ApartmentState -ne 'STA') { throw 'Run pwsh -STA -File native/windows/ui-e2e.ps1.' }
-$repo = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../..'))
 . (Join-Path $PSScriptRoot 'ui-e2e/driver.ps1')
 $runId = [Guid]::NewGuid().ToString('N')
 $runDirectory = Join-Path $repo "work/ui-e2e/$runId"
 $script:EvidenceDir = Join-Path $repo "work/test-results/ui-e2e/$runId"
-$script:ProfileDir = Join-Path $runDirectory 'learning-profile'
+$script:ProfileDir = $null
+$script:ProfileUsesVideo = $false
+$script:TestFfmpeg = $null
 $script:MainTitle = '日本語 & CI lesson'
 $script:FixtureVideo = Join-Path $runDirectory "$script:MainTitle.mp4"
 $script:FixtureSecond = Join-Path $runDirectory 'Second lesson.mp4'
@@ -26,26 +51,36 @@ $failure = $null
 $null = New-Item -ItemType Directory -Path $runDirectory, $script:EvidenceDir
 
 function Start-UiApp {
-    param([string]$AiScenario = 'success', [switch]$CandidateTimeline)
+    param([string]$AiScenario = 'success', [switch]$CandidateTimeline, [switch]$RealRenderer, [switch]$ChildVideo)
     $null = [IO.Directory]::CreateDirectory($script:ProfileDir)
     $info = [Diagnostics.ProcessStartInfo]::new($script:UiExe)
     $info.UseShellExecute = $false
     $info.WorkingDirectory = $repo
-    $localData = Join-Path $runDirectory 'local-app-data'
+    $localData = Join-Path $(if ($AiScenario) { $runDirectory } else { $script:ProfileDir }) 'local-app-data'
     $null = [IO.Directory]::CreateDirectory($localData)
     $info.Environment['LOCALAPPDATA'] = $localData
     $info.Environment['SURTITLE_E2E_DATA_DIR'] = $script:ProfileDir
     $info.Environment['SURTITLE_E2E_RESOURCE_DIR'] = $ResourceDir
-    $info.Environment['SURTITLE_E2E_AI_SCENARIO'] = $AiScenario
-    $info.Environment['SURTITLE_TEST_FFMPEG'] = $script:TestFfmpeg
+    if ($AiScenario) {
+        $info.Environment['SURTITLE_E2E_AI_SCENARIO'] = $AiScenario
+    } else {
+        $null = $info.Environment.Remove('SURTITLE_E2E_AI_SCENARIO')
+    }
+    if ($script:ProfileUsesVideo) {
+        $info.Environment['SURTITLE_TEST_FFMPEG'] = $script:TestFfmpeg
+    } else {
+        $null = $info.Environment.Remove('SURTITLE_TEST_FFMPEG')
+    }
     if ($CandidateTimeline) {
         $info.Environment['SURTITLE_E2E_CANDIDATE_TIMELINE'] = Join-Path $script:EvidenceDir 'candidate-timeline.jsonl'
     } else {
         $null = $info.Environment.Remove('SURTITLE_E2E_CANDIDATE_TIMELINE')
     }
-    foreach ($name in 'SURTITLE_E2E_AI_RECOVERY', 'SURTITLE_E2E_TRANSCRIPT_REVIEW', 'SURTITLE_E2E_REAL_RENDERER') {
+    foreach ($name in 'SURTITLE_E2E_AI_RECOVERY', 'SURTITLE_E2E_TRANSCRIPT_REVIEW', 'SURTITLE_E2E_REAL_RENDERER', 'SURTITLE_E2E_CHILD_VIDEO') {
         $null = $info.Environment.Remove($name)
     }
+    if ($RealRenderer) { $info.Environment['SURTITLE_E2E_REAL_RENDERER'] = '1' }
+    if ($ChildVideo) { $info.Environment['SURTITLE_E2E_CHILD_VIDEO'] = '1' }
     $script:UiApp = [Diagnostics.Process]::Start($info)
     $window = Wait-UiState { Get-AppWindow } 'the native Surtitle window' 60
     $null = Wait-Ui -Id 'nav-library' -Enabled
@@ -119,8 +154,7 @@ function Invoke-UiWindowCapture {
     Invoke-UiCaptureProcess $info
 }
 
-function Save-UiCandidateImage([IntPtr]$Handle, [int]$Width, [int]$Height,
-        [ValidateSet('candidate-before-preview', 'candidate-before-save')][string]$Stem) {
+function Save-UiClientImage([IntPtr]$Handle, [int]$Width, [int]$Height, [string]$Stem) {
     Set-UiForeground (Get-AppWindow)
     $path = Join-Path $script:EvidenceDir "$Stem.png"
     $info = [Diagnostics.ProcessStartInfo]::new($script:CaptureExe)
@@ -137,18 +171,25 @@ function Save-UiCandidateImage([IntPtr]$Handle, [int]$Width, [int]$Height,
     return 'DXGI Desktop Duplication'
 }
 
+function Save-UiCandidateImage([IntPtr]$Handle, [int]$Width, [int]$Height,
+        [ValidateSet('candidate-before-preview', 'candidate-before-save')][string]$Stem) {
+    Save-UiClientImage $Handle $Width $Height $Stem
+}
+
 function Save-UiScenarioResults {
     ConvertTo-Json -InputObject ($script:Results.ToArray()) |
         Set-Content -LiteralPath (Join-Path $script:EvidenceDir 'scenarios.json')
 }
 
 function Invoke-UiStory([string]$Name, [scriptblock]$Run) {
+    $parentStep = $script:StepName
     $script:StepName = $Name
     Write-Host "Running native scenario: $Name"
     $timer = [Diagnostics.Stopwatch]::StartNew()
     try {
         & $Run
         $status = 'passed'
+        $script:StepName = $parentStep
     } catch {
         $status = 'failed'
         throw
@@ -209,68 +250,90 @@ with sqlite3.connect(path, uri=True) as db:
 
 Push-Location $repo
 try {
-    $script:TestFfmpeg = if ($env:SURTITLE_TEST_FFMPEG) {
-        (Resolve-Path -LiteralPath $env:SURTITLE_TEST_FFMPEG).Path
-    } else {
-        (Get-Command ffmpeg.exe -ErrorAction Stop).Source
-    }
     if (!$ResourceDir) { $ResourceDir = Join-Path $repo 'work/resources' }
     $ResourceDir = (Resolve-Path -LiteralPath $ResourceDir).Path
     foreach ($dll in 'mpv-2.dll', 'onnxruntime.dll') {
         if (!(Test-Path -LiteralPath (Join-Path $ResourceDir "native/$dll"))) { throw "Missing native dependency $dll. Run native-prepare.ps1 -WithDevModel." }
     }
+    $storyNames = $plan.Name
+    $profiles = $plan.Profile
+    $needsVideo = $true -in $plan.UsesVideo
+    $needsCompositor = 'direct-composition' -in $profiles
+    $candidateTimeline = '10-learning' -in $storyNames
+    if ($needsVideo) {
+        $script:TestFfmpeg = if ($env:SURTITLE_TEST_FFMPEG) {
+            (Resolve-Path -LiteralPath $env:SURTITLE_TEST_FFMPEG).Path
+        } else {
+            (Get-Command ffmpeg.exe -ErrorAction Stop).Source
+        }
+    }
     & cargo build --locked -p surtitle --features e2e-test
-    if ($Scenario -notin 'core', 'multi', 'faults') {
+    if ($candidateTimeline -or $needsCompositor) {
         & cargo build --locked -p gpui-pre-windows --example candidate_capture
         $script:CaptureExe = (Resolve-Path 'work/target/debug/examples/candidate_capture.exe').Path
     }
     $script:UiExe = Join-Path $runDirectory 'surtitle-ui-test.exe'
     Copy-Item -LiteralPath (Join-Path $repo 'work/target/debug/surtitle.exe') -Destination $script:UiExe
-    $embedded = Join-Path $runDirectory 'embedded.srt'
-    [IO.File]::WriteAllText($embedded, "1`r`n00:00:00,100 --> 00:00:01,500`r`nEmbedded fixture line.`r`n")
-    $ffmpegArgs = @(
-        '-hide_banner', '-loglevel', 'error', '-nostdin',
-        '-f', 'lavfi', '-i', 'testsrc2=size=320x180:rate=12',
-        '-f', 'lavfi', '-i', 'sine=frequency=300:sample_rate=16000',
-        '-f', 'lavfi', '-i', 'sine=frequency=600:sample_rate=16000',
-        '-i', $embedded, '-t', '12', '-map', '0:v', '-map', '1:a', '-map', '2:a', '-map', '3:s',
-        '-c:v', 'mpeg4', '-q:v', '6', '-c:a', 'aac', '-c:s', 'mov_text',
-        '-disposition:a:0', 'default', '-disposition:a:1', '0', '-disposition:s:0', '0', $script:FixtureVideo
-    )
-    & $script:TestFfmpeg @ffmpegArgs
-    Copy-Item -LiteralPath $script:FixtureVideo -Destination $script:FixtureSecond
 
-    $supplemental = @(Get-ChildItem -Path (Join-Path $PSScriptRoot 'ui-e2e/scenarios/*.ps1') -File | Sort-Object Name)
-    if ($Scenario -in 'core', 'multi', 'faults') {
-        $supplemental = @()
-    } elseif (!$supplemental.Count) {
-        throw 'No native scenarios were discovered.'
-    } elseif ($Scenario -ne '*') {
-        $through = [Array]::IndexOf([string[]]$supplemental.BaseName, $Scenario)
-        if ($through -lt 0) { throw "Unknown native scenario '$Scenario'." }
-        $supplemental = @($supplemental[0..$through])
-    }
-    . (Join-Path $PSScriptRoot 'ui-e2e/import-and-transcribe.ps1')
-    if ($Scenario -notin 'multi', 'faults') {
-        Start-UiApp -CandidateTimeline:($supplemental.Count -gt 0)
-        Invoke-UiStory 'select-register-transcribe-and-save' { Test-UiTranscription }
-        foreach ($file in $supplemental) {
-            Invoke-UiStory $file.BaseName { . $file.FullName }
+    if ($needsVideo) {
+        $embedded = Join-Path $runDirectory 'embedded.srt'
+        [IO.File]::WriteAllText($embedded, "1`r`n00:00:00,100 --> 00:00:01,500`r`nEmbedded fixture line.`r`n")
+        $ffmpegArgs = @(
+            '-hide_banner', '-loglevel', 'error', '-nostdin',
+            '-f', 'lavfi', '-i', 'testsrc2=size=320x180:rate=12',
+            '-f', 'lavfi', '-i', 'sine=frequency=300:sample_rate=16000',
+            '-f', 'lavfi', '-i', 'sine=frequency=600:sample_rate=16000',
+            '-i', $embedded, '-map', '0:v', '-map', '1:a', '-map', '2:a', '-map', '3:s',
+            '-c:v', 'mpeg4', '-q:v', '6', '-c:a', 'aac', '-c:s', 'mov_text',
+            '-disposition:a:0', 'default', '-disposition:a:1', '0', '-disposition:s:0', '0'
+        )
+        & $script:TestFfmpeg @ffmpegArgs -t 12 $script:FixtureVideo
+        if ($needsCompositor) {
+            $script:CompositorVideo = Join-Path $runDirectory 'compositor lesson.mp4'
+            & $script:TestFfmpeg @ffmpegArgs -t 120 $script:CompositorVideo
         }
-        Stop-UiApp
+        if ('multi-import' -in $profiles) {
+            Copy-Item -LiteralPath $script:FixtureVideo -Destination $script:FixtureSecond
+        }
+        . (Join-Path $PSScriptRoot 'ui-e2e/import-and-transcribe.ps1')
     }
-    if ($Scenario -in '*', 'core', 'multi') {
-        $script:ProfileDir = Join-Path $runDirectory 'multi-import-profile'
-        Start-UiApp
-        Invoke-UiStory 'multi-file-registration-and-persistence' { Test-UiMultiImport }
-        Stop-UiApp
+    if ('fault' -in $profiles) { . (Join-Path $PSScriptRoot 'ui-e2e/fault-recovery.ps1') }
+    if ($needsCompositor) { . (Join-Path $PSScriptRoot 'ui-e2e/compositor.ps1') }
+    if ('caption' -in $profiles) { . (Join-Path $PSScriptRoot 'ui-e2e/caption.ps1') }
+
+    $currentProfile = $null
+    foreach ($step in $plan) {
+        if ($step.Profile -ne $currentProfile) {
+            Stop-UiApp
+            $currentProfile = $step.Profile
+            $script:ProfileDir = Join-Path $runDirectory "$currentProfile-profile"
+            $script:ProfileUsesVideo = $step.UsesVideo
+            switch ($currentProfile) {
+                'fault' {} # The fault scenario launches and restarts its own fixture.
+                'direct-composition' { Start-UiApp -RealRenderer }
+                'child-video' { Start-UiApp -RealRenderer -ChildVideo }
+                'caption' { Start-UiApp -AiScenario '' }
+                default { Start-UiApp -CandidateTimeline:($currentProfile -eq 'learning' -and $candidateTimeline) }
+            }
+        }
+        Invoke-UiStory $step.Name {
+            switch ($step.Name) {
+                'select-register-transcribe-and-save' { Test-UiTranscription }
+                'prepare-transcript' { Apply-UiFixtureTranscription }
+                'prepare-registered-media' { Register-UiFixtureMedia }
+                'prepare-initial-subtitles' { Set-UiFixtureSubtitles 'Initial subtitle edition.' }
+                'prepare-export-subtitles' { Set-UiFixtureSubtitles 'Window test: the first sentence.' }
+                'prepare-relinked-media' { Set-UiRelinkedFixture }
+                'multi-file-registration-and-persistence' { Test-UiMultiImport }
+                'ai-fault-recovery' { Test-UiFaultRecovery }
+                'compositor-direct-composition' { Test-UiCompositor 'direct-composition' }
+                'compositor-child-video' { Test-UiCompositor 'child-video' }
+                'caption' { Test-UiCaption }
+                default { . $step.Script }
+            }
+        }
     }
-    if ($Scenario -in '*', 'faults') {
-        . (Join-Path $PSScriptRoot 'ui-e2e/fault-recovery.ps1')
-        $script:ProfileDir = Join-Path $runDirectory 'fault-profile'
-        Invoke-UiStory 'ai-fault-recovery' { Test-UiFaultRecovery }
-        Stop-UiApp
-    }
+    Stop-UiApp
     Save-UiScenarioResults
 } catch {
     $failure = [ordered]@{

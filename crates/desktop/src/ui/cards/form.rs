@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::*;
+use gpui_kit::component::input::{InputEditsEvent, InputEvent, Textarea, TextareaState};
 
 pub(in crate::ui) struct CardForm {
     card_id: String,
@@ -13,10 +14,11 @@ pub(in crate::ui) struct CardForm {
     pub(super) busy: bool,
     generation: u64,
     deleted: bool,
+    scroll: gpui_kit::ScrollHandle,
     _subscriptions: Vec<Subscription>,
 }
 impl CardForm {
-    pub(super) fn new(
+    pub(in crate::ui) fn new(
         card_id: String,
         session: Entity<Session>,
         editors: Entity<EditorRegistry>,
@@ -69,7 +71,7 @@ impl CardForm {
             card_id,
             session,
             editors,
-            window: None,
+            window: Some(window.window_handle()),
             key,
             fields,
             delivered: BTreeMap::new(),
@@ -77,6 +79,7 @@ impl CardForm {
             busy: false,
             generation,
             deleted: false,
+            scroll: gpui_kit::ScrollHandle::new(),
             _subscriptions: subscriptions,
         };
         this.sync(window, cx);
@@ -131,8 +134,17 @@ impl CardForm {
             }
         }
     }
+    pub(in crate::ui) fn can_close(&mut self, cx: &mut gpui_kit::App) -> bool {
+        if self.busy || self.editors.read(cx).frozen() {
+            return false;
+        }
+        if let Some(key) = &self.key {
+            self.editors.update(cx, |editors, cx| editors.blur(key, cx));
+        }
+        true
+    }
     fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        crate::desktop::dialog::request_close(window, cx);
+        crate::ui::modals::request_close(window, cx);
     }
     pub(super) fn suspend(&mut self, cx: &mut Context<Self>) {
         if self.busy || self.editors.read(cx).frozen() {
@@ -156,25 +168,32 @@ impl CardForm {
         );
     }
     pub(super) fn delete(&mut self, cx: &mut Context<Self>) {
+        if self.busy || self.editors.read(cx).frozen() {
+            return;
+        }
         let ja = self.session.read(cx).text("ja", "en") == "ja";
         let t =
             move |ja_text: &'static str, en_text: &'static str| if ja { ja_text } else { en_text };
-        let prompt = t(
-            "このフレーズと復習記録を削除しますか？",
-            "Delete this phrase and its review history?",
-        );
-        self.delete_with(
-            async move {
-                let confirmed = rfd::AsyncMessageDialog::new()
-                    .set_title("Surtitle")
-                    .set_description(prompt)
-                    .set_buttons(rfd::MessageButtons::YesNo)
-                    .show()
-                    .await;
-                confirmed == rfd::MessageDialogResult::Yes
-            },
-            cx,
-        );
+        let form = cx.entity().downgrade();
+        let modal = crate::ui::modals::ConfirmModal {
+            id: "confirm-delete-card-modal",
+            title: t("フレーズを削除しますか？", "Delete phrase?").into(),
+            body: t(
+                "このフレーズと復習記録を削除しますか？",
+                "Delete this phrase and its review history?",
+            )
+            .into(),
+            confirm_id: "confirm-delete-card",
+            confirm_label: t("削除", "Delete").into(),
+            cancel_id: "cancel-delete-card",
+            cancel_label: t("キャンセル", "Cancel").into(),
+            destructive: true,
+            on_confirm: std::rc::Rc::new(move |_, cx| {
+                let _ = form.update(cx, |this, cx| this.delete_with(async { true }, cx));
+            }),
+        };
+        self.session
+            .update(cx, |session, cx| session.open_confirm(modal, cx));
     }
     pub(in crate::ui) fn delete_with(
         &mut self,
@@ -218,13 +237,23 @@ impl CardForm {
                             this.error = Some(error);
                         }
                         this.key = None;
-                        this.session.update(cx, |session, cx| session.refresh(cx));
+                        this.session.update(cx, |session, cx| {
+                            session.refresh(cx);
+                            session.toast(
+                                crate::ui::toasts::ToastKind::Success,
+                                None,
+                                session.text("フレーズを削除しました", "Phrase deleted"),
+                                cx,
+                            );
+                        });
                         if this.error.is_none()
                             && let Some(window) = this.window
                         {
-                            let _ = window.update(cx, |_, window, cx| {
-                                crate::desktop::dialog::request_close(window, cx);
-                            });
+                            crate::ui::modals::request_close_for_entity(
+                                window,
+                                cx.entity().entity_id(),
+                                cx,
+                            );
                         }
                     }
                     Ok(false) => {}
@@ -282,18 +311,22 @@ impl Render for CardForm {
             t("復習を再開する", "Resume review"),
         ];
         let suspend_label = suspend_labels[usize::from(suspended)];
+        let tokens = surfaces(cx);
         crate::ui::keyboard::form_tab_navigation(column())
             .id("card-form")
+            .test_support()
             .size_full()
+            .min_h(px(0.))
+            .min_w(px(0.))
             .gap_0()
-            .bg(cx.theme().popover)
+            .bg(tokens.flyout)
             .child(
                 row()
                     .px_6()
                     .py_5()
                     .justify_between()
                     .border_b_1()
-                    .border_color(cx.theme().border)
+                    .border_color(tokens.flyout_border)
                     .child(
                         column()
                             .gap_1()
@@ -335,43 +368,53 @@ impl Render for CardForm {
                     ),
             )
             .child(
-                column()
-                    .id("card-form-fields")
+                div()
+                    .relative()
                     .flex_1()
                     .min_h(px(0.))
-                    .overflow_y_scroll()
-                    .p_6()
-                    .gap_5()
-                    .children(
-                        [
-                            ("term", t("フレーズ", "Phrase")),
-                            ("meaning", t("意味", "Meaning")),
-                            ("example", t("例文", "Example")),
-                            ("translation", t("例文の訳", "Example translation")),
-                            ("explanation", t("解説・メモ", "Explanation and notes")),
-                        ]
-                        .into_iter()
-                        .map(|(name, label)| {
-                            column()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .text_size(px(14.))
-                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                        .child(label),
-                                )
-                                .child(
-                                    Textarea::new(&self.fields[name])
-                                        .accessibility_id(format!("card-{name}"))
-                                        .aria_label(label)
-                                        .disabled(disabled)
-                                        .h(px(if name == "term" { 52. } else { 86. })),
-                                )
-                        }),
+                    .child(
+                        column()
+                            .id("card-form-fields")
+                            .size_full()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.scroll)
+                            .p_6()
+                            .gap_5()
+                            .children(
+                                [
+                                    ("term", t("フレーズ", "Phrase")),
+                                    ("meaning", t("意味", "Meaning")),
+                                    ("example", t("例文", "Example")),
+                                    ("translation", t("例文の訳", "Example translation")),
+                                    ("explanation", t("解説・メモ", "Explanation and notes")),
+                                ]
+                                .into_iter()
+                                .map(|(name, label)| {
+                                    column()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .text_size(px(14.))
+                                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                .child(label),
+                                        )
+                                        .child(
+                                            Textarea::new(&self.fields[name])
+                                                .accessibility_id(format!("card-{name}"))
+                                                .aria_label(label)
+                                                .disabled(disabled)
+                                                .h(px(if name == "term" { 52. } else { 86. })),
+                                        )
+                                }),
+                            )
+                            .when_some(error, |body, error| {
+                                body.child(div().text_color(cx.theme().danger).child(error))
+                            }),
                     )
-                    .when_some(error, |body, error| {
-                        body.child(div().text_color(cx.theme().danger).child(error))
-                    }),
+                    .child(crate::ui::scrollbar::Scrollbar::vertical(
+                        "card-form-scrollbar",
+                        &self.scroll,
+                    )),
             )
             .child(
                 row()
@@ -379,7 +422,7 @@ impl Render for CardForm {
                     .py_4()
                     .gap_2()
                     .border_t_1()
-                    .border_color(cx.theme().border)
+                    .border_color(tokens.flyout_border)
                     .child(
                         button("card-form-audio")
                             .ghost()

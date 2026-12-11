@@ -76,20 +76,56 @@ fn activity_shows_real_local_parent_child_progress_and_cancels_only_its_preparat
         window.try_find(parent_row.clone()).is_some()
             && window.try_find(child_row.clone()).is_some()
     });
+    let read_projection_count = |cx: &TestAppContext| {
+        cx.read(|app| {
+            harness
+                .view
+                .read(app)
+                .ai
+                .read(app)
+                .activity_projections_built()
+        })
+    };
+    harness.drain_callbacks(cx);
+    let before_progress = read_projection_count(cx);
+    child
+        .reporter()
+        .progress("downloading", Some(38), Some(100), Some("bytes"));
+    harness.wait_window(
+        cx,
+        activity_window,
+        "updated progress in the same row",
+        |window| {
+            window
+                .try_find(child_row.clone())
+                .and_then(|item| item.label().map(str::to_owned))
+                .is_some_and(|label| label.contains("38 / 100 bytes"))
+        },
+    );
+    harness.drain_callbacks(cx);
+    let after_progress = read_projection_count(cx);
+    assert!(after_progress > before_progress);
+
+    harness.update(cx, |root, _, cx| root.ai.update(cx, |_, cx| cx.notify()));
     cx.update_window(activity_window, |_, window, app| {
+        window.render_frame(app);
         assert!(
             window
                 .within(parent_row.clone())
                 .find(child_row.clone())
                 .label()
                 .unwrap()
-                .contains("17 / 100 bytes")
+                .contains("38 / 100 bytes")
         );
         assert!(
             window
                 .try_find(format!("cancel-operation-{child_id}"))
                 .is_none()
         );
+    })
+    .unwrap();
+    assert_eq!(read_projection_count(cx), after_progress);
+    cx.update_window(activity_window, |_, window, app| {
         window.click(format!("cancel-operation-{preparation_id}"), app);
     })
     .unwrap();
@@ -143,6 +179,64 @@ fn activity_shows_real_local_parent_child_progress_and_cancels_only_its_preparat
             .len(),
         3
     );
+    harness.close(cx);
+}
+
+#[gpui_kit::test]
+fn activity_keyboard_reaches_operations_outside_its_viewport(cx: &mut TestAppContext) {
+    let harness = Harness::open(cx);
+    let registry = harness.state.test_operations();
+    let operations = (0..32)
+        .map(|index| {
+            registry
+                .start(
+                    "fixture",
+                    &format!("Operation {index}"),
+                    OperationContext::default(),
+                )
+                .unwrap()
+        })
+        .collect::<Vec<_>>();
+    let first = format!("local-operation-{}", operations[31].reporter().id());
+    let last = format!("local-operation-{}", operations[0].reporter().id());
+    harness.route(cx, "activity");
+    let activity_window = harness.activity_window(cx);
+    cx.update_window(activity_window, |_, window, app| {
+        window.render_frame(app);
+        window.click("activity-tab-running", app);
+    })
+    .unwrap();
+    harness.wait_window(cx, activity_window, "activity list loads", |window| {
+        window
+            .try_find(first.clone())
+            .is_some_and(|row| row.visible())
+    });
+    cx.update_window(activity_window, |_, window, app| {
+        assert!(window.try_find(last.clone()).is_none());
+        for _ in 0..18 {
+            if window.find("ai-activity-scroll").focused() == Some(true) {
+                break;
+            }
+            window.press("tab", app);
+            window.render_frame(app);
+        }
+        assert_eq!(window.find("ai-activity-scroll").focused(), Some(true));
+        window.press("pagedown", app);
+        window.render_frame(app);
+        assert!(
+            window
+                .try_find(first.clone())
+                .is_none_or(|row| !row.visible())
+        );
+        window.press("end", app);
+        window.render_frame(app);
+        assert!(window.find(last.clone()).visible());
+        window.press("home", app);
+        window.render_frame(app);
+        assert!(window.find(first.clone()).visible());
+        assert_eq!(window.find("ai-activity-scroll").focused(), Some(true));
+    })
+    .unwrap();
     harness.close(cx);
 }
 
@@ -1010,28 +1104,45 @@ fn selected_subtitles_prepare_offline_and_wait_for_a_paid_action(cx: &mut TestAp
         .unwrap();
     }
     let before = cx.read(|app| harness.view.read(app).ai.read(app).current_panel().cloned());
-    harness.route(cx, "activity");
-    harness.wait_window(
-        cx,
-        harness.window,
-        "index opens above prepared request",
-        |window| window.try_find("activity-tab-attention").is_some(),
-    );
-    harness.route(cx, "activity");
-    harness.wait_window(
-        cx,
-        harness.window,
-        "original request restored below index",
-        |window| {
-            window
-                .try_find("approve-ai-quote")
-                .is_some_and(|b| b.visible())
-        },
-    );
-    assert_eq!(
-        before,
-        cx.read(|app| harness.view.read(app).ai.read(app).current_panel().cloned())
-    );
+    for width in [840., 839.] {
+        cx.simulate_window_resize(harness.window, size(px(width), px(540.)));
+        let toggle_activity = |cx: &mut TestAppContext| {
+            cx.update_window(harness.window, |_, window, app| {
+                window.render_frame(app);
+                if width >= 840. {
+                    window.click("activity", app);
+                } else {
+                    window.click("title-bar-more", app);
+                    window.press("down", app);
+                    window.press("enter", app);
+                }
+            })
+            .unwrap();
+            cx.run_until_parked();
+        };
+        toggle_activity(cx);
+        harness.wait_window(
+            cx,
+            harness.window,
+            "index opens above prepared request",
+            |window| window.try_find("activity-tab-attention").is_some(),
+        );
+        toggle_activity(cx);
+        harness.wait_window(
+            cx,
+            harness.window,
+            "original request restored below index",
+            |window| {
+                window
+                    .try_find("approve-ai-quote")
+                    .is_some_and(|b| b.visible())
+            },
+        );
+        assert_eq!(
+            before,
+            cx.read(|app| harness.view.read(app).ai.read(app).current_panel().cloned())
+        );
+    }
     cx.update_window(harness.window, |_, window, app| {
         window.click("close-ai-request", app)
     })
@@ -1103,11 +1214,7 @@ fn partially_received_subtitles_open_results_without_retrying(cx: &mut TestAppCo
 }
 
 #[cfg(feature = "e2e-test")]
-#[gpui_kit::test]
-fn saved_translation_exposes_its_source_and_translated_text_in_reading_order(
-    cx: &mut TestAppContext,
-) {
-    let harness = Harness::open(cx);
+fn open_saved_translation(harness: &Harness, cx: &mut TestAppContext) -> String {
     crate::application::ai::fixtures::seed_saved_translation(&harness.state).unwrap();
     harness.update(cx, |root, _, cx| {
         root.session.update(cx, |s, cx| s.refresh(cx))
@@ -1126,7 +1233,8 @@ fn saved_translation_exposes_its_source_and_translated_text_in_reading_order(
         .find(|j| j.media_id.as_deref() == Some("e2e-ai-recovery"))
         .unwrap();
     harness.update(cx, |root, window, cx| {
-        root.ai.update(cx, |ai, cx| ai.open_job(job.id, window, cx))
+        root.ai
+            .update(cx, |ai, cx| ai.open_job(job.id.clone(), window, cx))
     });
     harness.wait_window(
         cx,
@@ -1134,6 +1242,17 @@ fn saved_translation_exposes_its_source_and_translated_text_in_reading_order(
         "saved bilingual text visible",
         |window| window.try_find("ai-translation-0-1-text").is_some(),
     );
+    harness.drain_callbacks(cx);
+    job.id
+}
+
+#[cfg(feature = "e2e-test")]
+#[gpui_kit::test]
+fn saved_translation_exposes_its_source_and_translated_text_in_reading_order(
+    cx: &mut TestAppContext,
+) {
+    let harness = Harness::open(cx);
+    open_saved_translation(&harness, cx);
     cx.update_window(harness.window, |_, window, app| {
         window.render_frame(app);
         super::keyboard::assert_accessible_static_text(
@@ -1157,6 +1276,155 @@ fn saved_translation_exposes_its_source_and_translated_text_in_reading_order(
             assert!(previous.is_none_or(|value| value < top));
             previous = Some(top);
         }
+        let bounds = window.find("ai-translation-0-0-text").bounds();
+        window.drag(
+            point(bounds.left() + px(1.), bounds.center().y),
+            point(bounds.left() + px(100.), bounds.center().y),
+            app,
+        );
+        window.press("ctrl-c", app);
+        assert_eq!(
+            app.read_from_clipboard()
+                .and_then(|item| item.text())
+                .as_deref(),
+            Some("こんにちは。")
+        );
+
+        let bounds = window.find("ai-translation-0-1-source").bounds();
+        window.drag(
+            point(bounds.left() + px(1.), bounds.center().y),
+            point(bounds.left() + px(27.), bounds.center().y),
+            app,
+        );
+        let selected = gpui_kit::base::TextSelection::selected_text(window, app);
+        assert!(selected.starts_with("See") && selected.len() < "See you tomorrow.".len());
+        window.press("ctrl-c", app);
+        assert_eq!(
+            app.read_from_clipboard().and_then(|item| item.text()),
+            Some(selected)
+        );
+    })
+    .unwrap();
+    harness.close(cx);
+}
+
+#[cfg(feature = "e2e-test")]
+#[gpui_kit::test]
+fn saved_translation_virtualizes_one_thousand_cues_and_keeps_its_row_anchor(
+    cx: &mut TestAppContext,
+) {
+    use crate::application::ai::{SavedAiResult, SavedTranslation};
+
+    let harness = Harness::open(cx);
+    let job = open_saved_translation(&harness, cx);
+    let saved = |ordinal, count| SavedAiResult {
+        job_id: job.clone(),
+        ordinal,
+        applied: false,
+        can_apply: true,
+        blocked_reason: None,
+        translations: (0..count)
+            .map(|index| SavedTranslation {
+                source: format!("Source {index}"),
+                translation: format!(
+                    "Translation {index} {}",
+                    "sample phrase ".repeat(if index % 3 == 0 { 36 } else { 1 }),
+                ),
+                start_ms: index * 1_000,
+                end_ms: index * 1_000 + 850,
+            })
+            .collect(),
+    };
+    let replace = |results, cx: &mut TestAppContext| {
+        harness.update(cx, |root, _, cx| {
+            root.ai.update(cx, |ai, cx| {
+                ai.replace_saved_translations_for_test(&job, results, cx);
+            });
+        });
+    };
+    let observe = |cx: &TestAppContext| {
+        cx.read(|app| {
+            harness
+                .view
+                .read(app)
+                .ai
+                .read(app)
+                .saved_translation_list_for_test(&job, app)
+        })
+    };
+    replace(vec![saved(4, 1_000)], cx);
+    let (list, _) = observe(cx);
+    assert_eq!(list.item_count(), 1_001);
+    cx.update_window(harness.window, |_, window, app| {
+        window.render_frame(app);
+        assert!(window.find("ai-translation-4-summary").visible());
+        assert!(window.try_find("ai-translation-4-999-text").is_none());
+        for _ in 0..20 {
+            if window.find("ai-review-saved-scroll").focused() == Some(true) {
+                break;
+            }
+            window.press("tab", app);
+            window.render_frame(app);
+        }
+        assert_eq!(window.find("ai-review-saved-scroll").focused(), Some(true));
+        window.press("pagedown", app);
+        window.render_frame(app);
+        assert!(list.logical_scroll_top().item_ix > 0);
+        window.press("end", app);
+        window.render_frame(app);
+        assert!(window.find("ai-translation-4-999-text").visible());
+        window.press("home", app);
+        window.render_frame(app);
+        assert!(window.find("ai-translation-4-summary").visible());
+
+        list.scroll_to(gpui_kit::ListOffset {
+            item_ix: 501,
+            offset_in_item: px(8.),
+        });
+        window.refresh();
+        window.render_frame(app);
+        assert!(window.find("ai-translation-4-500-text").visible());
+        assert!(window.try_find("ai-translation-4-0-text").is_none());
+        assert!(window.try_find("ai-translation-4-999-text").is_none());
+    })
+    .unwrap();
+    let (_, rendered) = observe(cx);
+    assert!(
+        (1..100).contains(&rendered),
+        "built {rendered} translation rows"
+    );
+    assert_eq!(list.logical_scroll_top().offset_in_item, px(8.));
+
+    let mut blocked = saved(0, 1);
+    blocked.can_apply = false;
+    blocked.blocked_reason = Some("The source changed before this result was applied.".into());
+    replace(vec![blocked, saved(4, 1_000)], cx);
+    assert_eq!(list.logical_scroll_top().item_ix, 504);
+    assert_eq!(list.logical_scroll_top().offset_in_item, px(8.));
+    cx.update_window(harness.window, |_, window, app| {
+        window.render_frame(app);
+        assert!(window.find("ai-translation-4-500-text").visible());
+        assert_eq!(list.logical_scroll_top().offset_in_item, px(8.));
+
+        list.scroll_to(gpui_kit::ListOffset::default());
+        window.refresh();
+        window.render_frame(app);
+        assert!(window.find("ai-translation-0-summary").visible());
+        list.scroll_to(gpui_kit::ListOffset {
+            item_ix: 2,
+            offset_in_item: px(0.),
+        });
+        window.refresh();
+        window.render_frame(app);
+        super::keyboard::assert_accessible_static_text(
+            window,
+            "ai-translation-0-blocked",
+            "The source changed before this result was applied.",
+        );
+        assert_eq!(
+            window.find(("apply-saved-translation", 0usize)).disabled(),
+            Some(true)
+        );
     })
     .unwrap();
     harness.close(cx);

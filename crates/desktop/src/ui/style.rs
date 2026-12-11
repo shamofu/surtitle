@@ -20,8 +20,78 @@ use std::rc::Rc;
 // Native authority for the application palette, typography scale, and radii.
 // Screening Room (Dark) and Script Paper (Light) keep neutral video-friendly
 // backdrops paired with one Studio Verdigris accent and distinct status hues.
-const UI_FONTS: &[&str] = &["Segoe UI Variable", "Segoe UI", "Yu Gothic UI", "Meiryo"];
+const DISPLAY_FONTS: &[&str] = &[
+    "Segoe UI Variable Display",
+    "Segoe UI",
+    "Yu Gothic UI",
+    "Meiryo",
+];
+const UI_FONTS: &[&str] = &[
+    "Segoe UI Variable Text",
+    "Segoe UI",
+    "Yu Gothic UI",
+    "Meiryo",
+];
 const MONO_FONTS: &[&str] = &["Cascadia Code", "Consolas"];
+pub(crate) const WORKSPACE_MAX_WIDTH: f32 = 1040.;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct SurfaceTokens {
+    pub card: gpui_kit::Hsla,
+    pub card_border: gpui_kit::Hsla,
+    pub control_face: gpui_kit::Hsla,
+    pub control_edge: gpui_kit::Hsla,
+    pub accent_edge: gpui_kit::Hsla,
+    pub flyout: gpui_kit::Hsla,
+    pub flyout_border: gpui_kit::Hsla,
+    pub located_ring: gpui_kit::Hsla,
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn surfaces(cx: &App) -> SurfaceTokens {
+    let theme = cx.theme();
+    let dark = theme.mode.is_dark();
+    let opaque = |color: gpui_kit::Hsla| gpui_kit::Hsla { a: 1., ..color };
+    let bg = opaque(theme.background);
+    let card = opaque(bg.blend(theme.group_box));
+    let card_border = opaque(card.blend(theme.border));
+    let control_face = opaque(card.blend(theme.secondary));
+    let control_edge = if dark {
+        opaque(control_face.blend(gpui_kit::white().opacity(0.09)))
+    } else {
+        opaque(card_border.blend(gpui_kit::black().opacity(0.14)))
+    };
+    let accent_edge = opaque(theme.primary);
+    let flyout = opaque(theme.popover);
+    SurfaceTokens {
+        card,
+        card_border,
+        control_face,
+        control_edge,
+        accent_edge,
+        flyout,
+        flyout_border: card_border,
+        located_ring: accent_edge,
+    }
+}
+
+#[cfg(test)]
+pub(super) fn contrast_ratio(a: impl Into<gpui_kit::Rgba>, b: impl Into<gpui_kit::Rgba>) -> f64 {
+    let relative_luminance = |color: gpui_kit::Rgba| {
+        let linear = |value: f32| {
+            let value = f64::from(value);
+            if value <= 0.04045 {
+                value / 12.92
+            } else {
+                ((value + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * linear(color.r) + 0.7152 * linear(color.g) + 0.0722 * linear(color.b)
+    };
+    let a = relative_luminance(a.into());
+    let b = relative_luminance(b.into());
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
 
 pub(crate) const TEXT_DISPLAY: f32 = 28.;
 pub(crate) const TEXT_HEADING: f32 = 20.;
@@ -103,6 +173,7 @@ fn theme_config(mode: ThemeMode, sans: &SharedString, mono: &SharedString) -> Rc
     config.font_size = Some(15.);
     // The original code/keyboard face inherits the 15px body size.
     config.mono_font_size = Some(15.);
+    config.shadow = Some(false);
     let colors = &mut config.colors;
     macro_rules! set {
         ($color:expr; $($field:ident),+ $(,)?) => {
@@ -134,17 +205,22 @@ fn theme_config(mode: ThemeMode, sans: &SharedString, mono: &SharedString) -> Rc
     Rc::new(config)
 }
 
+#[allow(dead_code)]
 struct InstalledStyle {
     fallbacks: FontFallbacks,
+    display_family: SharedString,
+    display_fallbacks: FontFallbacks,
 }
 impl Global for InstalledStyle {}
+
+thread_local! {
+    static DISPLAY_STYLE: std::cell::RefCell<Option<(SharedString, FontFallbacks)>> =
+        const { std::cell::RefCell::new(None) };
+}
 
 /// Install once after Kit initialization, before creating the first window root.
 /// Appearance and reduced-motion preferences remain owned by DesktopView.
 pub(crate) fn init(cx: &mut App) {
-    if cx.has_global::<InstalledStyle>() {
-        return;
-    }
     let installed = cx.text_system().all_font_names();
     let available = |preferred: &[&str]| {
         preferred
@@ -158,6 +234,7 @@ pub(crate) fn init(cx: &mut App) {
             .collect::<Vec<_>>()
     };
     let sans = available(UI_FONTS);
+    let display = available(DISPLAY_FONTS);
     let mono = available(MONO_FONTS);
     // Keep Kit's installed platform fallback on systems without Windows fonts;
     // passing a CSS comma-separated stack as a GPUI family would not work.
@@ -165,6 +242,21 @@ pub(crate) fn init(cx: &mut App) {
         .first()
         .map(|name| SharedString::from(name.clone()))
         .unwrap_or_else(|| cx.theme().font_family.clone());
+    let display_family = display
+        .first()
+        .map(|name| SharedString::from(name.clone()))
+        .unwrap_or_else(|| sans_family.clone());
+    let display_fallbacks = FontFallbacks::from_fonts(if display.is_empty() {
+        sans.clone()
+    } else {
+        display
+    });
+    DISPLAY_STYLE.with(|slot| {
+        *slot.borrow_mut() = Some((display_family.clone(), display_fallbacks.clone()));
+    });
+    if cx.has_global::<InstalledStyle>() {
+        return;
+    }
     let mono_family = mono
         .first()
         .map(|name| SharedString::from(name.clone()))
@@ -196,6 +288,8 @@ pub(crate) fn init(cx: &mut App) {
     });
     cx.set_global(InstalledStyle {
         fallbacks: FontFallbacks::from_fonts(sans),
+        display_family,
+        display_fallbacks,
     });
     gpui_kit::base::Root::register_plugin(cx, |_, cx| Typography {
         fallbacks: cx.global::<InstalledStyle>().fallbacks.clone(),
@@ -218,9 +312,39 @@ impl gpui_kit::base::RootPlugin for Typography {
             &StyleRefinement::default()
                 .font(body)
                 .text_size(cx.theme().font_size)
-                .line_height(relative(1.6)),
+                .line_height(chrome_line_height()),
         );
     }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn chrome_line_height() -> gpui_kit::DefiniteLength {
+    relative(1.4)
+}
+
+#[allow(dead_code)]
+pub(crate) fn reading_line_height() -> gpui_kit::DefiniteLength {
+    relative(1.6)
+}
+
+#[allow(dead_code)]
+pub(crate) fn display_font(cx: &App) -> gpui_kit::Font {
+    if let Some(installed) = cx.try_global::<InstalledStyle>() {
+        let mut f = font(installed.display_family.clone());
+        f.fallbacks = Some(installed.display_fallbacks.clone());
+        return f;
+    }
+    font(cx.theme().font_family.clone())
+}
+
+fn resolved_display_font() -> Option<gpui_kit::Font> {
+    DISPLAY_STYLE.with(|slot| {
+        slot.borrow().as_ref().map(|(family, fallbacks)| {
+            let mut f = font(family.clone());
+            f.fallbacks = Some(fallbacks.clone());
+            f
+        })
+    })
 }
 
 pub(crate) fn column() -> gpui_kit::Div {
@@ -236,6 +360,7 @@ pub(crate) fn title(id: &'static str, text: impl Into<SharedString>) -> gpui_kit
         .role(gpui_kit::accesskit::Role::Heading)
         .aria_level(1)
         .aria_label(text.clone())
+        .when_some(resolved_display_font(), |el, display| el.font(display))
         .text_size(px(TEXT_DISPLAY))
         .font_weight(FontWeight::SEMIBOLD)
         .line_height(relative(1.35))
@@ -245,13 +370,14 @@ pub(crate) fn title(id: &'static str, text: impl Into<SharedString>) -> gpui_kit
 pub(crate) fn section_title(text: impl Into<SharedString>) -> Div {
     div()
         .text_size(px(TEXT_SUBHEADING))
-        .font_weight(FontWeight::SEMIBOLD)
-        .line_height(relative(1.4))
+        .font_weight(FontWeight::MEDIUM)
+        .line_height(chrome_line_height())
         .child(text.into())
 }
 
 pub(crate) fn dialog_title(text: impl Into<SharedString>) -> Div {
     div()
+        .when_some(resolved_display_font(), |el, display| el.font(display))
         .text_size(px(TEXT_HEADING))
         .font_weight(FontWeight::SEMIBOLD)
         .line_height(relative(1.35))
@@ -421,6 +547,7 @@ pub(crate) fn button(id: impl Into<ElementId>) -> Button {
         .px(px(14.))
         .rounded(px(RADIUS_MD))
         .text_size(px(TEXT_LABEL))
+        .font_weight(FontWeight::MEDIUM)
 }
 
 pub(crate) fn compact_button(id: impl Into<ElementId>) -> Button {
@@ -429,6 +556,7 @@ pub(crate) fn compact_button(id: impl Into<ElementId>) -> Button {
         .px(px(10.))
         .rounded(px(RADIUS_SM))
         .text_size(px(TEXT_CAPTION))
+        .font_weight(FontWeight::MEDIUM)
 }
 
 pub(crate) fn icon_button(
@@ -542,12 +670,7 @@ impl RenderOnce for SegmentedControl {
         let spring = cx.theme().motion.spring_move;
         let on_select = self.on_select.clone();
         let bar_enabled = enabled.clone();
-        let option_bounds = std::rc::Rc::new(std::cell::RefCell::new(vec![
-            None::<
-                gpui_kit::Bounds<gpui_kit::Pixels>,
-            >;
-            self.options.len()
-        ]));
+        let option_bounds = super::nav_indicator::item_bounds_slots(self.options.len());
         let mut bar = TabBar::new((self.id.clone(), "bar"))
             .segmented()
             .with_size(self.size)
@@ -592,25 +715,32 @@ impl RenderOnce for SegmentedControl {
                             }
                         })
                 })
-                .child(SegmentedOptionProbe {
-                    child: div()
+                .child(super::nav_indicator::NavItemProbe::new(
+                    ix,
+                    option_bounds.clone(),
+                    div()
                         .id(opt.id)
                         .test_support()
                         .child(opt.label)
                         .into_any_element(),
-                    bounds: option_bounds.clone(),
-                    index: ix,
-                });
+                ));
             bar = bar.child(tab);
         }
-        let host = SegmentedIndicatorHost {
-            id: self.id.clone(),
-            bar: bar.into_any_element(),
-            selected_index: self.selected_index,
+        let host = super::nav_indicator::NavIndicatorHost::horizontal(
+            self.id.clone(),
+            bar,
             option_bounds,
-            indicator_color: primary,
+            self.selected_index,
+            primary,
             spring,
-        };
+        )
+        .variant(super::nav_indicator::NavIndicatorVariant::Underline {
+            thickness: 2.5,
+            outset: 6.0,
+            edge_margin: 4.0,
+            bottom_offset: 3.0,
+            radius: 2.0,
+        });
         let mut root = div()
             .id(self.id)
             .test_support()
@@ -618,154 +748,6 @@ impl RenderOnce for SegmentedControl {
             .child(host);
         root.style().refine(&self.style);
         root
-    }
-}
-
-struct SegmentedOptionProbe {
-    child: gpui_kit::AnyElement,
-    bounds: std::rc::Rc<std::cell::RefCell<Vec<Option<gpui_kit::Bounds<gpui_kit::Pixels>>>>>,
-    index: usize,
-}
-impl gpui_kit::Element for SegmentedOptionProbe {
-    type RequestLayoutState = ();
-    type PrepaintState = ();
-    fn id(&self) -> Option<ElementId> {
-        None
-    }
-    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
-        None
-    }
-    fn request_layout(
-        &mut self,
-        _: Option<&gpui_kit::GlobalElementId>,
-        _: Option<&gpui_kit::InspectorElementId>,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> (gpui_kit::LayoutId, ()) {
-        (self.child.request_layout(window, cx), ())
-    }
-    fn prepaint(
-        &mut self,
-        _: Option<&gpui_kit::GlobalElementId>,
-        _: Option<&gpui_kit::InspectorElementId>,
-        bounds: gpui_kit::Bounds<gpui_kit::Pixels>,
-        _: &mut (),
-        window: &mut Window,
-        cx: &mut App,
-    ) {
-        if let Some(slot) = self.bounds.borrow_mut().get_mut(self.index) {
-            *slot = Some(bounds);
-        }
-        self.child.prepaint(window, cx);
-    }
-    fn paint(
-        &mut self,
-        _: Option<&gpui_kit::GlobalElementId>,
-        _: Option<&gpui_kit::InspectorElementId>,
-        _: gpui_kit::Bounds<gpui_kit::Pixels>,
-        _: &mut (),
-        _: &mut (),
-        window: &mut Window,
-        cx: &mut App,
-    ) {
-        self.child.paint(window, cx);
-    }
-}
-
-struct SegmentedIndicatorHost {
-    id: ElementId,
-    bar: gpui_kit::AnyElement,
-    selected_index: Option<usize>,
-    option_bounds: std::rc::Rc<std::cell::RefCell<Vec<Option<gpui_kit::Bounds<gpui_kit::Pixels>>>>>,
-    indicator_color: gpui_kit::Hsla,
-    spring: gpui_kit::base::motion::Spring,
-}
-impl gpui_kit::Element for SegmentedIndicatorHost {
-    type RequestLayoutState = ();
-    type PrepaintState = Option<(f32, f32)>;
-    fn id(&self) -> Option<ElementId> {
-        None
-    }
-    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
-        None
-    }
-    fn request_layout(
-        &mut self,
-        _: Option<&gpui_kit::GlobalElementId>,
-        _: Option<&gpui_kit::InspectorElementId>,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> (gpui_kit::LayoutId, ()) {
-        (self.bar.request_layout(window, cx), ())
-    }
-    fn prepaint(
-        &mut self,
-        _: Option<&gpui_kit::GlobalElementId>,
-        _: Option<&gpui_kit::InspectorElementId>,
-        bounds: gpui_kit::Bounds<gpui_kit::Pixels>,
-        _: &mut (),
-        window: &mut Window,
-        cx: &mut App,
-    ) -> Self::PrepaintState {
-        self.bar.prepaint(window, cx);
-        let target = self
-            .selected_index
-            .and_then(|ix| self.option_bounds.borrow().get(ix).copied().flatten())?;
-        let container_width = f32::from(bounds.size.width);
-        let width_state = window.use_keyed_state(
-            ElementId::NamedChild(self.id.clone().into(), "seg-container-width".into()),
-            cx,
-            |_, _| container_width,
-        );
-        let resized = (*width_state.read(cx) - container_width).abs() > 0.5;
-        if resized {
-            width_state.update(cx, |stored, _| *stored = container_width);
-        }
-        let raw_left = f32::from(target.origin.x - bounds.origin.x);
-        let raw_width = f32::from(target.size.width);
-        let pad = 6.0f32;
-        let target_left = (raw_left - pad).max(4.);
-        let target_right =
-            (raw_left + raw_width + pad).min((container_width - 4.).max(target_left));
-        let target_width = (target_right - target_left).max(0.);
-        let left = super::motion::spring_value(
-            ElementId::NamedChild(self.id.clone().into(), "seg-indicator-left".into()),
-            target_left,
-            self.spring,
-            resized,
-            window,
-            cx,
-        );
-        let width = super::motion::spring_value(
-            ElementId::NamedChild(self.id.clone().into(), "seg-indicator-width".into()),
-            target_width,
-            self.spring,
-            resized,
-            window,
-            cx,
-        );
-        Some((left, width))
-    }
-    fn paint(
-        &mut self,
-        _: Option<&gpui_kit::GlobalElementId>,
-        _: Option<&gpui_kit::InspectorElementId>,
-        bounds: gpui_kit::Bounds<gpui_kit::Pixels>,
-        _: &mut (),
-        prepaint: &mut Self::PrepaintState,
-        window: &mut Window,
-        cx: &mut App,
-    ) {
-        self.bar.paint(window, cx);
-        if let Some((left, width)) = *prepaint
-            && width > 0.
-        {
-            let rect = gpui_kit::Bounds {
-                origin: gpui_kit::point(bounds.origin.x + px(left), bounds.bottom() - px(3.)),
-                size: gpui_kit::size(px(width), px(2.5)),
-            };
-            window.paint_quad(gpui_kit::fill(rect, self.indicator_color).corner_radii(px(2.)));
-        }
     }
 }
 
@@ -843,27 +825,14 @@ pub fn system_reduced_motion() -> Option<bool> {
 mod kbd_tests {
     use super::*;
 
-    fn relative_luminance(hex: &str) -> f64 {
-        let hex = hex.trim_start_matches('#');
-        let channel = |range| {
-            let value = u8::from_str_radix(&hex[range], 16).expect("valid hex color") as f64 / 255.;
-            if value <= 0.03928 {
-                value / 12.92
-            } else {
-                ((value + 0.055) / 1.055).powf(2.4)
-            }
-        };
-        0.2126 * channel(0..2) + 0.7152 * channel(2..4) + 0.0722 * channel(4..6)
-    }
-
-    fn contrast_ratio(a: &str, b: &str) -> f64 {
-        let la = relative_luminance(a);
-        let lb = relative_luminance(b);
-        (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
-    }
-
     #[test]
     fn dark_and_light_palettes_meet_wcag_aa_contrast() {
+        let rgb = |hex: &str| {
+            let value = u32::from_str_radix(hex.trim_start_matches('#'), 16)
+                .expect("valid six-digit palette color");
+            gpui_kit::rgb(value)
+        };
+        let contrast = |a, b| contrast_ratio(rgb(a), rgb(b));
         for (name, palette) in [("dark", &DARK), ("light", &LIGHT)] {
             for (fg_name, fg) in [
                 ("text", palette.text),
@@ -878,17 +847,17 @@ mod kbd_tests {
                     ("surface", palette.surface),
                     ("raised", palette.raised),
                 ] {
-                    let ratio = contrast_ratio(fg, bg);
+                    let ratio = contrast(fg, bg);
                     assert!(
                         ratio >= 4.5,
                         "{name} palette contrast {fg_name}({fg}) on {bg_name}({bg}) = {ratio:.2} < 4.5"
                     );
                 }
             }
-            assert!(contrast_ratio(palette.accent_text, palette.accent) >= 4.5);
-            assert!(contrast_ratio(palette.accent, palette.accent_soft) >= 4.5);
-            assert!(contrast_ratio(palette.warning, palette.warning_soft) >= 4.5);
-            assert!(contrast_ratio(palette.danger, palette.danger_soft) >= 4.5);
+            assert!(contrast(palette.accent_text, palette.accent) >= 4.5);
+            assert!(contrast(palette.accent, palette.accent_soft) >= 4.5);
+            assert!(contrast(palette.warning, palette.warning_soft) >= 4.5);
+            assert!(contrast(palette.danger, palette.danger_soft) >= 4.5);
         }
     }
 
@@ -899,6 +868,36 @@ mod kbd_tests {
             "shift", "e", "z",
         ] {
             let _ = kbd_chip(key);
+        }
+    }
+
+    #[gpui_kit::test]
+    fn surface_tokens_and_popover_are_opaque_in_light_and_dark_themes(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        cx.update(|app| {
+            gpui_kit::init(app);
+            super::init(app);
+        });
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            cx.update(|app| {
+                Theme::change(mode, None, app);
+                let tokens = super::surfaces(app);
+                for (name, color) in [
+                    ("card", tokens.card),
+                    ("card_border", tokens.card_border),
+                    ("control_face", tokens.control_face),
+                    ("control_edge", tokens.control_edge),
+                    ("accent_edge", tokens.accent_edge),
+                    ("flyout", tokens.flyout),
+                    ("flyout_border", tokens.flyout_border),
+                    ("located_ring", tokens.located_ring),
+                    ("theme.popover", app.theme().popover),
+                ] {
+                    assert_eq!(color.a, 1.0, "{mode:?} {name} must be opaque: {color:?}");
+                }
+                assert!(!app.theme().shadow, "{mode:?} shadow must be disabled");
+            });
         }
     }
 }
