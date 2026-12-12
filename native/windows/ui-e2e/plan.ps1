@@ -75,7 +75,7 @@ function Get-UiE2ePlan {
         New-UiE2eStep 'ai-fault-recovery' 'fault'
     }
     if ($full -or 'compositor' -in $requested) {
-        New-UiE2eStep 'compositor-direct-composition' 'direct-composition'
+        New-UiE2eStep 'compositor-dynamic-texture' 'dynamic-texture'
         New-UiE2eStep 'compositor-child-video' 'child-video'
     }
     if ($full -or 'caption' -in $requested) {

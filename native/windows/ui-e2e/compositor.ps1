@@ -11,18 +11,18 @@ public static class SurtitleCompositorProbe {
     [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr window, out Rect rect);
     [DllImport("user32.dll")] public static extern bool GetCursorPos(out Point point);
     [DllImport("user32.dll")] static extern IntPtr WindowFromPhysicalPoint(Point point);
-    [DllImport("user32.dll")] static extern IntPtr GetAncestor(IntPtr window, uint flags);
     [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern int GetClassName(IntPtr window, StringBuilder name, int size);
     [DllImport("user32.dll")] static extern int GetWindowRgn(IntPtr window, IntPtr region);
     [DllImport("gdi32.dll")] static extern IntPtr CreateRectRgn(int x1, int y1, int x2, int y2);
     [DllImport("gdi32.dll")] static extern bool PtInRegion(IntPtr region, int x, int y);
     [DllImport("gdi32.dll")] static extern bool DeleteObject(IntPtr region);
-    public static bool OwnsPoint(IntPtr main, Point point) {
-        IntPtr hit = WindowFromPhysicalPoint(point);
-        return hit != IntPtr.Zero && GetAncestor(hit, 2 /* GA_ROOT */) == main;
-    }
-    public static bool MainReceivesPoint(IntPtr main, Point point) {
-        return WindowFromPhysicalPoint(point) == main;
+    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr window, out uint pid);
+    [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr window, IntPtr after, int x, int y, int w, int h, uint flags);
+    public static void SetFixtureTopmost(IntPtr window, uint pid, bool topmost) {
+        GetWindowThreadProcessId(window, out uint owner);
+        if (owner != pid || !SetWindowPos(window, new IntPtr(topmost ? -1 : -2), 0, 0, 0, 0,
+                0x0013 /* SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE */))
+            throw new InvalidOperationException("Could not set the fixture window's z-order.");
     }
     public static string DescribePoint(Point point) {
         IntPtr hit = WindowFromPhysicalPoint(point);
@@ -90,7 +90,7 @@ function Click-UiCompositorVideoPoint($Window, $Video, [IntPtr]$VideoWindow, [Wi
     $point.X = [int]$Target.X
     $point.Y = [int]$Target.Y
     if ([SurtitleUiDesktop]::ForegroundPid() -ne $script:UiApp.Id -or
-        ![SurtitleCompositorProbe]::OwnsPoint($handle, $point) -or
+        ![SurtitleUiDesktop]::OwnsPoint($handle, $point.X, $point.Y) -or
         ![SurtitleUiDesktop]::SetCursorPos($point.X, $point.Y)) {
         throw 'The foreground fixture does not own the intended click point.'
     }
@@ -109,7 +109,7 @@ function Click-UiCompositorVideoPoint($Window, $Video, [IntPtr]$VideoWindow, [Wi
     $cursor = [SurtitleCompositorProbe+Point]::new()
     if (![SurtitleCompositorProbe]::GetCursorPos([ref]$cursor) -or
         $cursor.X -ne $point.X -or $cursor.Y -ne $point.Y -or
-        ![SurtitleCompositorProbe]::OwnsPoint($handle, $point) -or
+        ![SurtitleUiDesktop]::OwnsPoint($handle, $point.X, $point.Y) -or
         [SurtitleUiDesktop]::ForegroundPid() -ne $script:UiApp.Id) {
         throw 'The verified physical click target changed before input was sent.'
     }
@@ -125,13 +125,8 @@ function Get-UiCompositorPlaybackPosition {
 }
 
 function Click-UiCompositorOverlay($Window, $Control, [IntPtr]$VideoWindow) {
-    if ($VideoWindow -eq [IntPtr]::Zero) {
-        Click-Ui -Element $Control -Physical
-        return
-    }
-
-    # A native child can be returned by UIA hit testing even after the region
-    # is punched through. Validate the actual HWND and hole at the control center.
+    # UIA can resolve the window underneath a GPUI popup or the native
+    # child through a hole. Check the actual input HWND at the control center.
     $handle = [IntPtr]$Window.Current.NativeWindowHandle
     $label = $Control.Current.Name
     $bounds = $Control.Current.BoundingRectangle
@@ -144,19 +139,19 @@ function Click-UiCompositorOverlay($Window, $Control, [IntPtr]$VideoWindow) {
     $point.Y = [int]($bounds.Top + $bounds.Height / 2)
     try {
         $null = Wait-UiState {
-            [SurtitleCompositorProbe]::MainReceivesPoint($handle, $point) -and
+            [SurtitleUiDesktop]::OverlayReceivesPoint($handle, $point.X, $point.Y) -and
                 ![SurtitleCompositorProbe]::VideoContains($VideoWindow, $point.X, $point.Y)
-        } "the native child region to clear beneath '$label'" 5
+        } "the fixture overlay to receive input at '$label'" 5
     } catch {
         $hit = [SurtitleCompositorProbe]::DescribePoint($point)
         $childContains = [SurtitleCompositorProbe]::VideoContains($VideoWindow, $point.X, $point.Y)
-        throw "'$label' at ($($point.X),$($point.Y)) did not route to main HWND=$handle. $hit. Child HWND=$VideoWindow contains point: $childContains. $_"
+        throw "'$label' at ($($point.X),$($point.Y)) did not route to the overlay of HWND=$handle. $hit. Child HWND=$VideoWindow contains point: $childContains. $_"
     }
     $cursor = [SurtitleCompositorProbe+Point]::new()
     if ([SurtitleUiDesktop]::ForegroundPid() -ne $script:UiApp.Id -or
         ![SurtitleUiDesktop]::SetCursorPos($point.X, $point.Y) -or
         ![SurtitleCompositorProbe]::GetCursorPos([ref]$cursor) -or $cursor.X -ne $point.X -or $cursor.Y -ne $point.Y -or
-        ![SurtitleCompositorProbe]::MainReceivesPoint($handle, $point) -or
+        ![SurtitleUiDesktop]::OverlayReceivesPoint($handle, $point.X, $point.Y) -or
         [SurtitleCompositorProbe]::VideoContains($VideoWindow, $point.X, $point.Y)) {
         throw "The verified overlay target '$label' changed before input was sent."
     }
@@ -278,6 +273,19 @@ function Test-UiCompositor([string]$Mode) {
     Assert-UiAtStart
     $window = Get-AppWindow
     $handle = [IntPtr]$window.Current.NativeWindowHandle
+    # GPUI Fast uses owned windows for open popups. Raising the main window
+    # during a capture would cover them, so establish z-order before opening.
+    [SurtitleCompositorProbe]::SetFixtureTopmost($handle, $script:UiApp.Id, $true)
+    try {
+        Test-UiCompositorOverlays $Mode $window $handle
+    } finally {
+        if (!$script:UiApp.HasExited) {
+            [SurtitleCompositorProbe]::SetFixtureTopmost($handle, $script:UiApp.Id, $false)
+        }
+    }
+}
+
+function Test-UiCompositorOverlays($Mode, $Window, $Handle) {
     Click-Ui -Id study-rail-tools
     $viewport = (Wait-Ui -Id player-viewport).Current.BoundingRectangle
     $origin = [SurtitleUiDesktop+Point]::new()

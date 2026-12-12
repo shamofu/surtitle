@@ -117,23 +117,20 @@ WORKDIR /workspaces/surtitle
 FROM ubuntu-base AS toolchain
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
     ca-certificates build-essential cmake meson ninja-build pkg-config python3 \
-    python3-jinja2 nasm git xz-utils patch \
+    python3-jinja2 nasm git xz-utils \
     gcc-mingw-w64-x86-64-posix g++-mingw-w64-x86-64-posix \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /workspace
 
 FROM toolchain AS libmpv-sources
-ARG MPV_VARIANT
 ENV PYTHONDONTWRITEBYTECODE=1
-COPY native/build/sources.json native/build/selected-variant /workspace/native/build/
+COPY native/build/sources.json /workspace/native/build/
 COPY native/build/native-source-inputs.py native/build/native_source_manifest.py /workspace/native/build/
-RUN if [ -n "$MPV_VARIANT" ]; then printf '%s\n' "$MPV_VARIANT" > native/build/selected-variant; fi \
-    && python3 native/build/native-source-inputs.py /workspace /build/sources /build/source-cache --download --download-only
+RUN python3 native/build/native-source-inputs.py /workspace /build/sources /build/source-cache --download --download-only
 
 FROM libmpv-sources AS libmpv-build
 ARG SURTITLE_NATIVE_JOBS=4
 COPY native/build/cross-win64.ini native/build/toolchain-win64.cmake native/build/Dockerfile native/build/native-build.sh /workspace/native/build/
-COPY native/build/patches/ /workspace/native/build/patches/
 RUN --network=none bash native/build/native-build.sh /workspace /build \
     && rm -rf /build
 

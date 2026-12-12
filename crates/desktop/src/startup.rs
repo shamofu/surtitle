@@ -203,9 +203,12 @@ mod tests {
             .collect();
         assert_eq!(
             active_lines,
-            ["1 ICON \"surtitle.ico\""],
-            "Windows RC must define only numeric ID 1 ICON without duplicating gpui-pre's RT_MANIFEST"
+            [r#"1 ICON "surtitle.ico""#, r#"1 24 "surtitle.manifest""#],
+            "Windows must load the application icon and RT_MANIFEST at resource ID 1"
         );
+        let manifest = include_str!("../../../packaging/surtitle.manifest");
+        assert!(manifest.contains(">PerMonitorV2</dpiAwareness>"));
+        assert!(manifest.contains(r#"name="Microsoft.Windows.Common-Controls""#));
 
         let (brand_r, brand_g, brand_b) =
             svg_brand_rgb(include_str!("../../../public/surtitle.svg"));

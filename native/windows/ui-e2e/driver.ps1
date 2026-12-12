@@ -40,6 +40,22 @@ public static class SurtitleUiDesktop {
         if (window != IntPtr.Zero) GetWindowThreadProcessId(window, out pid);
         return pid;
     }
+    [DllImport("user32.dll")] static extern IntPtr WindowFromPhysicalPoint(Point point);
+    public static bool PopupAt(IntPtr main, int x, int y) {
+        var hit = WindowFromPhysicalPoint(new Point { X = x, Y = y });
+        if (hit == IntPtr.Zero || GetAncestor(hit, 3 /* GA_ROOTOWNER */) != main ||
+            WindowPid(hit) != WindowPid(main)) return false;
+        var name = new System.Text.StringBuilder(64);
+        GetClassName(hit, name, name.Capacity);
+        return name.ToString() == "GpuiFast::PopupInput";
+    }
+    public static bool OwnsPoint(IntPtr main, int x, int y) {
+        var hit = WindowFromPhysicalPoint(new Point { X = x, Y = y });
+        return hit != IntPtr.Zero && (GetAncestor(hit, 2 /* GA_ROOT */) == main || PopupAt(main, x, y));
+    }
+    public static bool OverlayReceivesPoint(IntPtr main, int x, int y) {
+        return WindowFromPhysicalPoint(new Point { X = x, Y = y }) == main || PopupAt(main, x, y);
+    }
     static object DescribeWindow(IntPtr window) {
         if (window == IntPtr.Zero) return null;
         int pid;
@@ -250,14 +266,17 @@ function Set-UiForeground {
 }
 
 function Show-UiTarget {
-    param($Element, [string]$ViewportId)
+    param($Element, [string]$ViewportId, [ref]$PopupOwner)
     $walker = [Windows.Automation.TreeWalker]::RawViewWalker
     $window = $Element
+    $popup = $false
     $viewport = $null
     while ($window -and $window.Current.ProcessId -eq $script:UiApp.Id) {
         # An in-app dialog also has UIA type Window. Only an HWND can receive the wheel event.
         if ($window.Current.ControlType -eq [Windows.Automation.ControlType]::Window -and
             $window.Current.NativeWindowHandle -ne 0) { break }
+        if ($window.Current.ControlType -eq [Windows.Automation.ControlType]::Menu -or
+            $window.Current.ControlType -eq [Windows.Automation.ControlType]::Window) { $popup = $true }
         $id = $window.Current.AutomationId
         if (!$ViewportId -and $id -in 'settings-scroll', 'media-scroll') { $ViewportId = $id }
         if ($ViewportId -and $id -eq $ViewportId) {
@@ -290,6 +309,13 @@ function Show-UiTarget {
             return
         }
         $center = [Windows.Point]::new($bounds.Left + $bounds.Width / 2, $bounds.Top + $bounds.Height / 2)
+        # GPUI Fast exposes the popup through the main UIA tree, but a
+        # separate owned HWND handles input. FromPoint sees the window below.
+        if ($popup -and !$viewport -and !$Element.Current.IsOffscreen -and
+            [SurtitleUiDesktop]::PopupAt($hwnd, [int]$center.X, [int]$center.Y)) {
+            if ($PopupOwner) { $PopupOwner.Value = $hwnd }
+            return
+        }
         if ($viewport) {
             # UIA can hit a clipped child behind a fixed sibling such as the settings footer.
             $frame = $viewport.Current.BoundingRectangle
@@ -348,7 +374,8 @@ function Click-Ui {
     if ($Element.TryGetCurrentPattern([Windows.Automation.ScrollItemPattern]::Pattern, [ref]$pattern)) {
         $pattern.ScrollIntoView()
     }
-    Show-UiTarget $Element $ViewportId
+    $popupOwner = [IntPtr]::Zero
+    Show-UiTarget $Element $ViewportId ([ref]$popupOwner)
     if (!$Physical -and $Element.TryGetCurrentPattern([Windows.Automation.InvokePattern]::Pattern, [ref]$pattern)) {
         $pattern.Invoke()
         return
@@ -361,7 +388,19 @@ function Click-Ui {
         $pattern.Toggle()
         return
     }
-    Move-UiPointer $Element
+    if ($popupOwner -ne [IntPtr]::Zero) {
+        $bounds = $Element.Current.BoundingRectangle
+        $x = [int]($bounds.Left + $bounds.Width / 2)
+        $y = [int]($bounds.Top + $bounds.Height / 2)
+        if ([SurtitleUiDesktop]::ForegroundPid() -ne $script:UiApp.Id -or
+            ![SurtitleUiDesktop]::PopupAt($popupOwner, $x, $y) -or
+            ![SurtitleUiDesktop]::SetCursorPos($x, $y) -or
+            ![SurtitleUiDesktop]::PopupAt($popupOwner, $x, $y)) {
+            throw 'The fixture popup lost ownership of the click point.'
+        }
+    } else {
+        Move-UiPointer $Element
+    }
     [SurtitleUiDesktop]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero)
     [SurtitleUiDesktop]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero)
 }

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Guarded dialog close and native-destruction handoff.
+//! Guarded dialog close and handoff after GPUI removes the window.
 use gpui_kit::{App, Global, Subscription, Window, WindowId};
 use std::{cell::RefCell, collections::HashMap, rc::Rc};
 
@@ -9,7 +9,6 @@ type AfterClose = Box<dyn FnOnce(&mut App)>;
 struct Hosts(HashMap<WindowId, Rc<RefCell<Host>>>);
 impl Global for Hosts {}
 struct Host {
-    presented: bool,
     closing: bool,
     guard: Option<Guard>,
     after_close: Option<AfterClose>,
@@ -17,8 +16,6 @@ struct Host {
     pending_close: bool,
     request_serial: u64,
     closed_subscription: Option<Subscription>,
-    #[cfg(windows)]
-    surface: Option<gpui_windows::DialogSurface>,
 }
 fn host(window: &Window, cx: &App) -> Option<Rc<RefCell<Host>>> {
     cx.try_global::<Hosts>()?
@@ -45,44 +42,13 @@ pub(crate) fn on_closed(window: &Window, cx: &App, callback: impl FnOnce(&mut Ap
     }
 }
 
-/// Install exactly once during construction. `guard` performs existing refusal
-/// checks and accepted-close preparation; it is called once per accepted exit.
-/// Use `open_window` (which starts Windows dialogs hidden). Render failures keep it hidden and
-/// are returned asynchronously to `on_error`; synchronous setup errors return.
 pub(crate) fn install(
     window: &mut Window,
     cx: &mut App,
     guard: impl FnMut(&mut Window, &mut App) -> bool + 'static,
-) -> anyhow::Result<()> {
-    install_with_error(window, cx, guard, |error, _| {
-        eprintln!("dialog presentation failed: {error:#}")
-    })
-}
-pub(crate) fn install_with_error(
-    window: &mut Window,
-    cx: &mut App,
-    guard: impl FnMut(&mut Window, &mut App) -> bool + 'static,
-    on_error: impl FnOnce(anyhow::Error, &mut App) + 'static,
-) -> anyhow::Result<()> {
-    anyhow::ensure!(host(window, cx).is_none(), "dialog host already installed");
-    #[cfg(windows)]
-    let surface = {
-        use raw_window_handle::HasWindowHandle;
-        match HasWindowHandle::window_handle(window).map(|handle| handle.as_raw()) {
-            Ok(raw_window_handle::RawWindowHandle::Win32(handle)) => {
-                // The handle is borrowed directly from this live GPUI Window
-                // on its GUI thread; only the weak generation is retained.
-                Some(unsafe { gpui_windows::prepare_hidden_dialog(handle.hwnd.get())? })
-            }
-            _ => None, // GPUI TestPlatform has no native surface.
-        }
-    };
-    #[cfg(windows)]
-    if surface.is_some() {
-        window.bounds_changed(cx);
-    }
+) {
+    assert!(host(window, cx).is_none(), "dialog host already installed");
     let shared = Rc::new(RefCell::new(Host {
-        presented: false,
         closing: false,
         guard: Some(Box::new(guard)),
         after_close: None,
@@ -90,8 +56,6 @@ pub(crate) fn install_with_error(
         pending_close: false,
         request_serial: 0,
         closed_subscription: None,
-        #[cfg(windows)]
-        surface: surface.clone(),
     }));
     let id = window.window_handle().window_id();
     if cx.try_global::<Hosts>().is_none() {
@@ -102,39 +66,6 @@ pub(crate) fn install_with_error(
         request_close(window, cx);
         false
     });
-    #[cfg(windows)]
-    if let Some(surface) = surface {
-        let (destroy_send, destroy_recv) = tokio::sync::oneshot::channel();
-        surface.on_destroyed(move || {
-            let _ = destroy_send.send(());
-        })?;
-        let closing = shared.clone();
-        cx.spawn(async move |cx| {
-            if destroy_recv.await.is_ok() {
-                cx.update(|cx| destroyed(id, &closing, cx));
-            }
-        })
-        .detach();
-        let (send, recv) = tokio::sync::oneshot::channel();
-        surface.reveal_after_present(move |result| {
-            let _ = send.send(result);
-        })?;
-        let handle = window.window_handle();
-        cx.spawn(async move |cx| {
-            if let Ok(result) = recv.await {
-                let _ = handle.update(cx, |_, window, cx| match result {
-                    Ok(()) => shared.borrow_mut().presented = true,
-                    Err(error) => {
-                        on_error(error, cx);
-                        window.remove_window();
-                    }
-                });
-            }
-        })
-        .detach();
-        return Ok(());
-    }
-    let _ = on_error;
     let weak = Rc::downgrade(&shared);
     shared.borrow_mut().closed_subscription = Some(cx.on_window_closed(move |cx, closed_id| {
         if closed_id == id
@@ -143,8 +74,6 @@ pub(crate) fn install_with_error(
             destroyed(id, &shared, cx);
         }
     }));
-    shared.borrow_mut().presented = true;
-    Ok(())
 }
 
 /// Returns whether a request was queued (false for duplicate/closed requests).
@@ -200,23 +129,18 @@ fn close(window: &mut Window, cx: &mut App, after: Option<AfterClose>) -> bool {
     }
     state.closing = true;
     state.after_close = after;
-    #[cfg(windows)]
-    if let Some(surface) = &state.surface {
-        surface.cancel_reveal();
-    }
     drop(state);
     window.remove_window();
     true
 }
-/// Cancel a queued close before its guard accepts it. A hidden window is
-/// shown only after the renderer submits its first frame.
+/// Cancel a queued close before its guard accepts it.
 #[cfg(test)]
 fn activate(window: &mut Window, cx: &mut App) {
     if let Some(shared) = host(window, cx) {
         let mut state = shared.borrow_mut();
         state.pending_close = false;
         state.request_serial = state.request_serial.wrapping_add(1);
-        if !state.presented || state.closing {
+        if state.closing {
             return;
         }
     }
@@ -271,8 +195,7 @@ mod tests {
                     }
                     preparations.set(preparations.get() + 1);
                     true
-                })
-                .unwrap();
+                });
                 Empty
             }
         });
@@ -310,7 +233,7 @@ mod tests {
     #[gpui_kit::test]
     fn reactivation_cancels_pending_handoff(cx: &mut TestAppContext) {
         let window = cx.add_window(|window, cx| {
-            install(window, cx, |_, _| true).unwrap();
+            install(window, cx, |_, _| true);
             Empty
         });
         let calls = Rc::new(Cell::new(0));

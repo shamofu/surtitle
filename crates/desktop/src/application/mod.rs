@@ -201,24 +201,17 @@ impl Services {
             value: None,
             start_ms: None,
             end_ms: None,
-            bounds: None,
             track_kind: None,
         })
     }
     pub fn playback_tick(&self, persist: bool) -> Result<PlayerState> {
         self.playback.tick(self, persist)
     }
-    /// Stage native geometry during prepaint; the Windows owner applies it after
-    /// GPU encoding immediately before its corresponding frame is submitted.
-    pub(crate) fn set_player_bounds(&self, bounds: crate::player::Bounds) -> Result<()> {
-        self.playback.operation()?.control(&crate::player::Control {
-            action: "bounds".into(),
-            value: None,
-            start_ms: None,
-            end_ms: None,
-            bounds: Some(bounds),
-            track_kind: None,
-        })
+    pub(crate) fn set_player_bounds(
+        &self,
+        bounds: crate::player::Bounds,
+    ) -> Result<Option<crate::player::video::Frame>> {
+        self.playback.operation()?.player()?.place_video(&bounds)
     }
     /// Hide the native child synchronously before painting a non-player screen.
     pub(crate) fn hide_player_surface(&self) -> Result<()> {
@@ -227,14 +220,13 @@ impl Services {
             value: None,
             start_ms: None,
             end_ms: None,
-            bounds: None,
             track_kind: None,
         })
     }
     pub fn initialize_player(
         &self,
         resources: &Path,
-        parent: isize,
+        parent: impl Into<crate::player::VideoHost>,
         on_surface_click: impl Fn() + Send + Sync + 'static,
     ) -> Result<()> {
         *lock(&self.runtime_dir)? = resources.join("native");
@@ -248,7 +240,6 @@ impl Services {
                         value: Some(volume),
                         start_ms: None,
                         end_ms: None,
-                        bounds: None,
                         track_kind: None,
                     })?;
                     player.on_surface_click(on_surface_click)?;

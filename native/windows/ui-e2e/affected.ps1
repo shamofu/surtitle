@@ -12,7 +12,7 @@ function Get-UiScenarioForPath([string]$Path) {
         '^crates/desktop/src/ui/(ai(/.*)?|activity_window)\.rs$' { return '10-learning', '15-text-ai', 'faults' }
         '^crates/desktop/src/ui/(study(/.*)?|captions)\.rs$' { return '10-learning', '15-text-ai', '20-media', 'faults', 'compositor' }
         '^crates/desktop/src/ui/(library|import(/.*)?)\.rs$' { return '10-learning', 'multi', '50-drop-and-retry', '50-management', '30-transfer' }
-        '^patches/gpui-pre-windows/src/composition_video(_tests)?\.rs$' { return 'compositor', '20-media' }
+        '^crates/desktop/(src/player/(video|native/render)|tests/native_host_pixels|tests/support/desktop_crop|examples/candidate_capture(/windows)?)\.rs$' { return 'compositor', '20-media' }
         '^native/windows/ui-e2e/scenarios/([^/]+)\.ps1$' { return $Matches[1] }
         '^native/windows/ui-e2e/fault-recovery\.ps1$' { return 'faults' }
         '^native/windows/ui-e2e/compositor\.ps1$' { return 'compositor' }

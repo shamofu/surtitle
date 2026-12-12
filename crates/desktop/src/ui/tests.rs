@@ -11,8 +11,6 @@ mod language_ux;
 mod layout_stability;
 mod library_playback;
 mod motion;
-#[cfg(windows)]
-mod native_aperture;
 #[cfg(feature = "e2e-test")]
 mod notebook_flow;
 mod notifications;
@@ -23,12 +21,13 @@ mod study_layout;
 mod study_motion;
 mod study_toggles;
 mod study_wheel;
+mod video;
 use crate::{
     application::{Services, changes::ChangeDomain},
     commands,
 };
 use gpui_kit::{
-    AnyWindowHandle, App, Bounds, ScrollDelta, TestAppContext, WindowBounds, WindowOptions,
+    AnyWindowHandle, App, Bounds, Pixels, ScrollDelta, Size, TestAppContext,
     base::Root,
     point, size,
     test::{TestQueryExt, TestWindowExt},
@@ -38,6 +37,20 @@ use std::{
     time::{Duration, Instant},
 };
 use surtitle_core::{Media, Store, StudyCard, SubtitleSegment};
+
+pub(super) fn open_test_window<V: gpui_kit::Render>(
+    cx: &mut TestAppContext,
+    size: Size<Pixels>,
+    build: impl FnOnce(&mut Window, &mut App) -> Entity<V>,
+) -> (AnyWindowHandle, Entity<V>) {
+    let mut view = None;
+    let window = cx.open_window(size, |window, app| {
+        let content = build(window, app);
+        view = Some(content.clone());
+        Root::new(content, window, app)
+    });
+    (window.into(), view.expect("test window built its content"))
+}
 
 struct Harness {
     window: AnyWindowHandle,
@@ -222,32 +235,21 @@ impl Harness {
             .changes
             .install(move |change| changes_host.emit(DesktopEvent::DataChanged(change.clone())))
             .unwrap();
-        let (window, view) = cx.update(|app| {
+        cx.update(|app| {
             gpui_kit::init(app);
             app.set_reduce_motion(true);
-            gpui_kit::open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(Bounds {
-                        origin: Default::default(),
-                        size: size(px(1600.), px(1000.)),
-                    })),
-                    ..Default::default()
-                },
-                app,
-                |window, app| {
-                    app.new(|cx| {
-                        DesktopView::new(
-                            root.path().to_owned(),
-                            state.clone(),
-                            host.clone(),
-                            events,
-                            window,
-                            cx,
-                        )
-                    })
-                },
-            )
-            .unwrap()
+        });
+        let (window, view) = open_test_window(cx, size(px(1600.), px(1000.)), |window, app| {
+            app.new(|cx| {
+                DesktopView::new(
+                    root.path().to_owned(),
+                    state.clone(),
+                    host.clone(),
+                    events,
+                    window,
+                    cx,
+                )
+            })
         });
         Self {
             window,
@@ -322,7 +324,6 @@ impl Harness {
                         value,
                         start_ms: None,
                         end_ms: None,
-                        bounds: None,
                         track_kind: None,
                     },
                 ))

@@ -1,5 +1,5 @@
-//! Main-window drag snapping. Keep this subclass independent of GPUI's own
-//! window procedure and user data, and never move/resize from WM_MOVE itself.
+//! Window subclasses for accessibility cleanup and main-window drag snapping.
+//! Keep GPUI's window procedure and window user data intact.
 use super::geometry::{Environment, Insets, PhysicalPosition, PhysicalSize, plan};
 use super::snapping;
 use std::cell::Cell;
@@ -10,14 +10,18 @@ use windows_sys::Win32::{
         Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect},
     },
     UI::{
+        Accessibility::UiaReturnRawElementProvider,
         HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi},
-        Input::KeyboardAndMouse::{GetAsyncKeyState, GetCapture, VK_LBUTTON, VK_RBUTTON},
+        Input::KeyboardAndMouse::{
+            GetAsyncKeyState, GetCapture, ReleaseCapture, VK_LBUTTON, VK_RBUTTON,
+        },
         Shell::{DefSubclassProc, GetWindowSubclass, RemoveWindowSubclass, SetWindowSubclass},
         WindowsAndMessaging::{
             DefWindowProcW, GetClientRect, GetCursorPos, GetSystemMetrics, GetWindowRect,
             HTCAPTION, IsIconic, IsZoomed, MINMAXINFO, SM_CXDRAG, SM_CYDRAG, SM_SWAPBUTTON,
-            WM_CANCELMODE, WM_CAPTURECHANGED, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_GETMINMAXINFO,
-            WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOVING, WM_NCDESTROY, WM_NCLBUTTONDOWN,
+            WM_CANCELMODE, WM_CAPTURECHANGED, WM_DESTROY, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE,
+            WM_GETMINMAXINFO, WM_GETOBJECT, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOVING, WM_NCDESTROY,
+            WM_NCLBUTTONDOWN,
         },
     },
 };
@@ -69,6 +73,28 @@ pub(super) fn arm_caption_drag(hwnd: HWND, origin: PhysicalPosition<i32>) {
         state
             .caption_press
             .set(Some(CaptionPress { origin, tolerance }));
+    }
+}
+
+// GPUI opens the clipboard only once. Give clipboard listeners time to finish
+// before dispatching the action, especially Cut, which deletes even on failure.
+pub(super) fn clipboard_ready(hwnd: HWND) -> bool {
+    use std::time::{Duration, Instant};
+    use windows_sys::Win32::{
+        Foundation::{ERROR_ACCESS_DENIED, GetLastError},
+        System::DataExchange::{CloseClipboard, OpenClipboard},
+    };
+
+    let deadline = Instant::now() + Duration::from_millis(24);
+    loop {
+        if unsafe { OpenClipboard(hwnd) } != 0 {
+            // Leave ownership and all formats intact for GPUI's operation.
+            return unsafe { CloseClipboard() } != 0;
+        }
+        if unsafe { GetLastError() } != ERROR_ACCESS_DENIED || Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(1));
     }
 }
 
@@ -206,7 +232,40 @@ fn min_track_size(
     )
 }
 
+pub(crate) fn install_accessibility_cleanup(hwnd: HWND) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        unsafe { SetWindowSubclass(hwnd, Some(accessibility_proc), SUBCLASS_ID, 0) } != 0,
+        "Could not install UI Automation cleanup"
+    );
+    Ok(())
+}
+
+unsafe extern "system" fn accessibility_proc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    id: usize,
+    retiring: usize,
+) -> LRESULT {
+    match message {
+        WM_DESTROY if retiring == 0 => unsafe {
+            // UIA may request the provider again while releasing it. Mark this
+            // HWND first, before entering COM or forwarding to GPUI.
+            SetWindowSubclass(hwnd, Some(accessibility_proc), id, 1);
+            UiaReturnRawElementProvider(hwnd, 0, 0, std::ptr::null_mut());
+        },
+        WM_GETOBJECT if retiring != 0 => return 0,
+        WM_NCDESTROY => unsafe {
+            RemoveWindowSubclass(hwnd, Some(accessibility_proc), id);
+        },
+        _ => {}
+    }
+    unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
+}
+
 pub(super) fn install_hwnd(hwnd: HWND) -> anyhow::Result<()> {
+    install_accessibility_cleanup(hwnd)?;
     let state = Box::into_raw(Box::new(DragState {
         measured: Cell::new(None),
         normal_frame: Cell::new(None),
@@ -246,13 +305,15 @@ unsafe extern "system" fn window_proc(
                     && let Some(cursor) = cursor_position()
                 {
                     state.caption_press.set(None);
-                    // Release outside the client (-1, -1) so GPUI clears its
-                    // press, mouse capture and pending click before the native
-                    // move loop consumes the real release. Do not send a second
-                    // press through GPUI or reenter its input callback.
+                    // Cancel GPUI's click outside the client. GPUI Fast retains
+                    // capture while the physical button is down, so release it
+                    // before handing the gesture to the native move loop.
                     let screen = (cursor.x as u16 as isize) | ((cursor.y as u16 as isize) << 16);
                     unsafe {
                         DefSubclassProc(hwnd, WM_LBUTTONUP, 0, -1);
+                        if GetCapture() == hwnd {
+                            ReleaseCapture();
+                        }
                         return DefWindowProcW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION as usize, screen);
                     }
                 }
@@ -374,6 +435,65 @@ mod tests {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DestroyWindow, SendMessageW, SetWindowPos, WS_OVERLAPPEDWINDOW,
     };
+
+    #[test]
+    fn accessibility_queries_stop_before_gpui_handles_destroy() {
+        unsafe extern "system" fn provider(
+            hwnd: HWND,
+            message: u32,
+            wparam: WPARAM,
+            lparam: LPARAM,
+            id: usize,
+            data: usize,
+        ) -> LRESULT {
+            match message {
+                WM_GETOBJECT => return 42,
+                WM_DESTROY => unsafe {
+                    let result = SendMessageW(hwnd, WM_GETOBJECT, 0, 0);
+                    (*(data as *const Cell<LRESULT>)).set(result);
+                },
+                WM_NCDESTROY => unsafe {
+                    RemoveWindowSubclass(hwnd, Some(provider), id);
+                },
+                _ => {}
+            }
+            unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
+        }
+
+        let during_destroy = Cell::<LRESULT>::new(-1);
+        unsafe {
+            let class: Vec<_> = "STATIC\0".encode_utf16().collect();
+            let hwnd = CreateWindowExW(
+                0,
+                class.as_ptr(),
+                std::ptr::null(),
+                WS_OVERLAPPEDWINDOW,
+                0,
+                0,
+                100,
+                100,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+            );
+            assert!(!hwnd.is_null());
+            // The hidden window and the Cell belong to this thread until DestroyWindow returns.
+            assert_ne!(
+                SetWindowSubclass(
+                    hwnd,
+                    Some(provider),
+                    0,
+                    &during_destroy as *const _ as usize
+                ),
+                0
+            );
+            install_accessibility_cleanup(hwnd).unwrap();
+            assert_eq!(SendMessageW(hwnd, WM_GETOBJECT, 0, 0), 42);
+            assert_ne!(DestroyWindow(hwnd), 0);
+        }
+        assert_eq!(during_destroy.get(), 0);
+    }
 
     #[test]
     fn caption_drag_allows_click_jitter_and_crossing_either_axis() {

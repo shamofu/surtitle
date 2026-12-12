@@ -38,7 +38,7 @@ impl Interpolate for SurfaceColor {
     }
 }
 
-#[derive(IntoElement)]
+#[derive(gpui_kit::IntoElement)]
 pub(crate) struct Button {
     inner: KitButton,
     id: ElementId,

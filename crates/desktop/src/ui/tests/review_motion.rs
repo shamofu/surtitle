@@ -243,22 +243,34 @@ fn long_answer(card: &mut StudyCard) {
     card.explanation = Some("Final opaque answer note".into());
 }
 
+// GPUI Fast keeps the contents of rounded clips in nested scenes.
+fn find_quad<'a>(
+    scene: &'a gpui_kit::Scene,
+    matches: &impl Fn(&gpui_kit::Quad) -> bool,
+) -> Option<&'a gpui_kit::Quad> {
+    scene.quads.iter().find(|quad| matches(quad)).or_else(|| {
+        scene
+            .layers
+            .frames
+            .iter()
+            .filter_map(|layer| layer.content.scene())
+            .find_map(|child| find_quad(child, matches))
+    })
+}
+
 // Observe the actual long answer's background and its composed paint mask,
 // rather than a transition's configuration or un-clipped element metadata.
 fn answer_surface_pose(window: &Window, app: &App) -> (f32, f32, f32) {
     use gpui_kit::component::ActiveTheme;
     let secondary = app.theme().secondary;
-    let quad = window
-        .painted_quads()
-        .into_iter()
-        .find(|quad| {
-            quad.bounds.size.height.0 > 1_000. * window.scale_factor()
-                && quad.bounds.size.width.0 > 500. * window.scale_factor()
-                && quad.background.as_solid().is_some_and(|color| {
-                    color.h == secondary.h && color.s == secondary.s && color.l == secondary.l
-                })
-        })
-        .expect("actual long answer background must be painted");
+    let quad = find_quad(window.painted_scene(), &|quad| {
+        quad.bounds.size.height.0 > 1_000. * window.scale_factor()
+            && quad.bounds.size.width.0 > 500. * window.scale_factor()
+            && quad.background.as_solid().is_some_and(|color| {
+                color.h == secondary.h && color.s == secondary.s && color.l == secondary.l
+            })
+    })
+    .expect("actual long answer background must be painted");
     let visible = quad.bounds.intersect(&quad.content_mask.bounds);
     (
         visible.top().0 / window.scale_factor(),

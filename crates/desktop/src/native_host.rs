@@ -22,8 +22,6 @@ use std::{
 };
 
 struct NativeHost {
-    #[cfg(windows)]
-    video_view: gpui_kit::NativeView,
     player: Option<player::Player>,
     state: player::PlayerState,
     clicked: Arc<AtomicBool>,
@@ -44,10 +42,14 @@ impl NativeHost {
         else {
             anyhow::bail!("The native video host requires Windows");
         };
-        // Keep GPUI's opaque backing paintable beneath the DComp video child.
+        #[cfg(windows)]
+        crate::desktop::install_accessibility_cleanup(
+            handle.hwnd.get() as windows_sys::Win32::Foundation::HWND
+        )?;
         let clicked = Arc::new(AtomicBool::new(false));
         let click_flag = clicked.clone();
-        let mut player = player::Player::new(resources, handle.hwnd.get())?;
+        let mut player =
+            player::Player::new(resources, player::VideoHost::for_window(handle.hwnd.get()))?;
         player.on_surface_click(move || {
             click_flag.store(true, Ordering::Release);
         })?;
@@ -87,9 +89,6 @@ impl NativeHost {
         })
         .detach();
         Ok(Self {
-            #[cfg(windows)]
-            // SAFETY: The native host opens its window on the GPUI Windows platform.
-            video_view: unsafe { gpui_windows::composition_video_view(window, cx)? },
             player: Some(player),
             state: player::PlayerState::default(),
             clicked,
@@ -105,7 +104,6 @@ impl NativeHost {
                 value,
                 start_ms: None,
                 end_ms: None,
-                bounds: None,
                 track_kind: None,
             })
         {
@@ -120,38 +118,31 @@ impl NativeHost {
         let viewport = div().relative().w_full().flex_1().min_h(px(0.)).child(
             canvas(
                 move |bounds, window, cx| {
-                    let _ = view.update(cx, |this, _| {
-                        if let Some(player) = &mut this.player {
-                            let rect = player::Bounds {
-                                x: f32::from(bounds.origin.x) as f64,
-                                y: f32::from(bounds.origin.y) as f64,
-                                width: f32::from(bounds.size.width) as f64,
-                                height: f32::from(bounds.size.height) as f64,
-                                scale_factor: window.scale_factor() as f64,
-                                clip: None,
-                                occlusions: vec![],
-                                input_blocked: false,
-                            };
-                            if let Err(error) = player.control(&player::Control {
-                                action: "bounds".into(),
-                                value: None,
-                                start_ms: None,
-                                end_ms: None,
-                                bounds: Some(rect),
-                                track_kind: None,
-                            }) {
-                                this.error = Some(error.to_string());
-                            }
-                        }
-                    });
+                    view.update(cx, |this, _| {
+                        let player = this.player.as_ref()?;
+                        let rect = player::Bounds {
+                            x: f32::from(bounds.origin.x) as f64,
+                            y: f32::from(bounds.origin.y) as f64,
+                            width: f32::from(bounds.size.width) as f64,
+                            height: f32::from(bounds.size.height) as f64,
+                            scale_factor: window.scale_factor() as f64,
+                            clip: None,
+                            occlusions: vec![],
+                            input_blocked: false,
+                        };
+                        player.place_video(&rect).unwrap_or_else(|error| {
+                            this.error = Some(error.to_string());
+                            None
+                        })
+                    })
+                    .ok()
+                    .flatten()
                 },
-                |_, _, _, _| {},
+                player::video::paint,
             )
             .absolute()
             .inset_0(),
         );
-        #[cfg(windows)]
-        let viewport = viewport.child(self.video_view.clone());
         viewport.child(
             div()
                 .id("native-host-video")
@@ -214,29 +205,27 @@ impl Render for NativeHost {
                             .label("全画面")
                             .on_click(|_, window, _| window.toggle_fullscreen()),
                     )
-                    .child(Button::new("dialog").label("ダイアログを開く").on_click(
-                        |_, window, cx| {
-                            let result = crate::desktop::dialog::open_window(
-                                WindowOptions {
-                                    titlebar: Some(gpui_kit::TitlebarOptions {
-                                        title: Some("Surtitle · Dialog".into()),
-                                        ..Default::default()
-                                    }),
-                                    ..crate::desktop::dialog::options(
-                                        size(px(520.), px(240.)),
-                                        None,
-                                        cx,
-                                    )
-                                },
-                                cx,
-                                |_, cx| cx.new(|_| HostDialog),
-                            );
-                            if let Err(error) = result {
-                                eprintln!("dialog: {error:#}");
-                            }
-                            let _ = window;
-                        },
-                    ))
+                    .child(
+                        Button::new("dialog")
+                            .label("ダイアログを開く")
+                            .on_click(|_, _, cx| {
+                                crate::desktop::dialog::open_window(
+                                    WindowOptions {
+                                        titlebar: Some(gpui_kit::TitlebarOptions {
+                                            title: Some("Surtitle · Dialog".into()),
+                                            ..Default::default()
+                                        }),
+                                        ..crate::desktop::dialog::options(
+                                            size(px(520.), px(240.)),
+                                            None,
+                                            cx,
+                                        )
+                                    },
+                                    cx,
+                                    |_, cx| cx.new(|_| HostDialog),
+                                );
+                            }),
+                    )
                     .child(format!(
                         "{} / {} ms · {}×{}",
                         self.state.position_ms,
@@ -333,10 +322,6 @@ pub fn run() -> anyhow::Result<()> {
         "unexpected native host argument"
     );
     let fixture = fixture.is_some();
-    // Must precede GPUI and its worker threads. This affects only this process.
-    unsafe {
-        std::env::set_var("GPUI_DISABLE_DIRECT_COMPOSITION", "false");
-    }
     let runtime = tokio::runtime::Runtime::new()?;
     let _runtime = runtime.enter();
     gpui_kit::application()
@@ -352,7 +337,7 @@ pub fn run() -> anyhow::Result<()> {
                 },
                 cx,
             );
-            let result = gpui_kit::open_window(
+            let opening = gpui_kit::open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     titlebar: Some(gpui_kit::TitlebarOptions {
@@ -368,7 +353,7 @@ pub fn run() -> anyhow::Result<()> {
                     ..Default::default()
                 },
                 cx,
-                |window, cx| {
+                move |window, cx| {
                     cx.new(|cx| {
                         let mut host = NativeHost::new(&resources, &media, window, cx)
                             .expect("native player startup");
@@ -377,10 +362,13 @@ pub fn run() -> anyhow::Result<()> {
                     })
                 },
             );
-            if let Err(error) = result {
-                eprintln!("native host: {error:#}");
-                cx.quit();
-            }
+            cx.spawn(async move |cx| {
+                if let Err(error) = opening.await {
+                    eprintln!("native host: {error:#}");
+                    cx.update(|cx| cx.quit());
+                }
+            })
+            .detach();
             cx.on_window_closed(|cx, _| {
                 if cx.windows().is_empty() {
                     cx.quit();

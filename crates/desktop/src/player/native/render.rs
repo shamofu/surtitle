@@ -1,8 +1,8 @@
 //! The public libmpv D3D11 rendering API.
 
+use super::super::video::Pixels;
 use super::{Handle, Library};
 use anyhow::{Context, Result, ensure};
-use gpui_windows::CompositionSwapChain;
 use std::{
     ffi::{c_int, c_void},
     ptr,
@@ -14,7 +14,7 @@ use windows::{
         Graphics::{
             Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP},
             Direct3D11::*,
-            Dxgi::{Common::*, *},
+            Dxgi::Common::*,
         },
     },
     core::Interface,
@@ -106,16 +106,19 @@ impl<T> Publication<T> {
         self.confirmed = false;
         self.surface = None;
     }
-    fn complete(&mut self, epoch: u64, surface: T) {
+    fn complete(&mut self, epoch: u64, surface: T) -> Option<T> {
         if self.epoch == epoch && self.confirmed {
-            self.surface = Some(surface);
+            self.surface.replace(surface)
+        } else {
+            None
         }
     }
 }
 
 #[derive(Default)]
 struct State {
-    published: Publication<CompositionSwapChain>,
+    published: Publication<Arc<Pixels>>,
+    size: [u32; 2],
     wake: bool,
     stop: bool,
     recovery: Recovery,
@@ -136,6 +139,7 @@ pub(super) enum Recovery {
 struct Shared {
     state: Mutex<State>,
     changed: Condvar,
+    ready: Arc<tokio::sync::Notify>,
 }
 impl Shared {
     fn wake(&self) {
@@ -148,7 +152,17 @@ unsafe extern "C" fn wake(ctx: *mut c_void) {
     unsafe { &*ctx.cast::<Shared>() }.wake();
 }
 
+// Pick the smallest monitor subdivision that covers the viewport. This
+// bounds readback and upload costs without reallocating on every animation tick.
+fn backing_size(mut size: [u32; 2], viewport: [u32; 2]) -> [u32; 2] {
+    while size[0] / 2 >= viewport[0].max(1) && size[1] / 2 >= viewport[1].max(1) {
+        size = size.map(|length| length / 2);
+    }
+    size
+}
+
 pub(super) struct Host {
+    monitor: [u32; 2],
     shared: Arc<Shared>,
     stopped: mpsc::Receiver<()>,
 }
@@ -157,6 +171,7 @@ impl Host {
         let api = Api::load(&lib)?;
         let runtime = tokio::runtime::Handle::try_current().context("missing playback runtime")?;
         let shared = Arc::<Shared>::default();
+        shared.state.lock().unwrap().size = size;
         let (started_tx, started_rx) = mpsc::sync_channel(1);
         let (stopped_tx, stopped) = mpsc::channel();
         let worker = shared.clone();
@@ -168,9 +183,7 @@ impl Host {
             if let Err(error) = run(
                 ptr::with_exposed_provenance_mut(handle),
                 &api,
-                &lib,
                 &worker,
-                size,
                 &mut started,
             ) {
                 if let Some(started) = started {
@@ -181,12 +194,17 @@ impl Host {
                     state.failure = Some(format!("Video renderer failed: {error:#}"));
                 }
             }
+            drop(lib);
             let _ = stopped_tx.send(());
         });
         started_rx
             .recv()
             .context("video renderer exited during startup")??;
-        Ok(Self { shared, stopped })
+        Ok(Self {
+            monitor: size,
+            shared,
+            stopped,
+        })
     }
     pub(super) fn retire(&self) {
         let mut state = self.shared.state.lock().unwrap();
@@ -212,7 +230,19 @@ impl Host {
             self.shared.changed.notify_one();
         }
     }
-    pub(super) fn surface(&self) -> Option<CompositionSwapChain> {
+    pub(super) fn ready(&self) -> Arc<tokio::sync::Notify> {
+        self.shared.ready.clone()
+    }
+    pub(super) fn resize(&self, viewport: [u32; 2]) {
+        let size = backing_size(self.monitor, viewport);
+        let mut state = self.shared.state.lock().unwrap();
+        if state.size != size {
+            state.size = size;
+            state.wake = true;
+            self.shared.changed.notify_one();
+        }
+    }
+    pub(super) fn surface(&self) -> Option<Arc<Pixels>> {
         self.shared.state.lock().unwrap().published.surface.clone()
     }
     pub(super) fn recovery(&self) -> Recovery {
@@ -252,7 +282,7 @@ struct Renderer<'a> {
     api: &'a Api,
     ctx: Handle,
     device: ID3D11Device,
-    factory: IDXGIFactory2,
+    context: ID3D11DeviceContext,
 }
 impl<'a> Renderer<'a> {
     fn new(handle: Handle, api: &'a Api, shared: &Arc<Shared>) -> Result<Self> {
@@ -284,8 +314,7 @@ impl<'a> Renderer<'a> {
                 create_device(D3D_DRIVER_TYPE_HARDWARE)
                     .or_else(|_| create_device(D3D_DRIVER_TYPE_WARP))?
             };
-            let dxgi: IDXGIDevice = device.cast()?;
-            let factory = dxgi.GetAdapter()?.GetParent()?;
+            let context = device.GetImmediateContext()?;
             // mpv_d3d11_init_params contains a single ID3D11Device* field.
             let mut device_ptr = device.as_raw();
             let mut advanced: c_int = 1;
@@ -307,38 +336,46 @@ impl<'a> Renderer<'a> {
                 api,
                 ctx,
                 device,
-                factory,
+                context,
             })
         }
     }
-    fn chain(&self, [width, height]: [u32; 2]) -> Result<IDXGISwapChain1> {
-        let desc = DXGI_SWAP_CHAIN_DESC1 {
+    fn target(&self, [width, height]: [u32; 2]) -> Result<Target> {
+        let mut desc = D3D11_TEXTURE2D_DESC {
             Width: width,
             Height: height,
+            MipLevels: 1,
+            ArraySize: 1,
             Format: DXGI_FORMAT_B8G8R8A8_UNORM,
             SampleDesc: DXGI_SAMPLE_DESC {
                 Count: 1,
                 Quality: 0,
             },
-            BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-            BufferCount: 2,
-            Scaling: DXGI_SCALING_STRETCH,
-            SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
-            AlphaMode: DXGI_ALPHA_MODE_IGNORE,
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: (D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE).0 as u32,
             ..Default::default()
         };
-        // SAFETY: this device belongs to this factory's adapter.
-        Ok(unsafe {
-            self.factory
-                .CreateSwapChainForComposition(&self.device, &desc, None)?
+        let (mut color, mut staging) = (None, None);
+        unsafe {
+            self.device.CreateTexture2D(&desc, None, Some(&mut color))?;
+            desc.Usage = D3D11_USAGE_STAGING;
+            desc.BindFlags = 0;
+            desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+            self.device
+                .CreateTexture2D(&desc, None, Some(&mut staging))?;
+        }
+        Ok(Target {
+            color: color.context("missing video render target")?,
+            staging: staging.context("missing video readback texture")?,
+            size: [width, height],
         })
     }
-    fn draw(&self, target: Option<&IDXGISwapChain1>) -> Result<()> {
-        // SAFETY: mpv_d3d11_fbo contains one ID3D11Texture2D* kept alive
-        // until render returns. Only this worker touches the immediate context.
+
+    fn draw(&self, target: Option<&Target>) -> Result<()> {
+        // mpv_d3d11_fbo contains one ID3D11Texture2D* kept alive until render returns.
         unsafe {
-            let texture: Option<ID3D11Texture2D> = target.map(|c| c.GetBuffer(0)).transpose()?;
-            let mut texture_ptr = texture.as_ref().map_or(ptr::null_mut(), Interface::as_raw);
+            let texture = target.map(|t| &t.color);
+            let mut texture_ptr = texture.map_or(ptr::null_mut(), Interface::as_raw);
             let mut skip: c_int = 1;
             let param = if texture.is_some() {
                 Param::new(D3D11_FBO, &mut texture_ptr)
@@ -348,13 +385,47 @@ impl<'a> Renderer<'a> {
             let mut params = [param, Param::END];
             let result = (self.api.render)(self.ctx, params.as_mut_ptr());
             ensure!(result >= 0, "mpv_render_context_render failed ({result})");
-            if let Some(target) = target {
-                target.Present(1, DXGI_PRESENT(0)).ok()?;
-            }
         }
         Ok(())
     }
 }
+
+struct Target {
+    color: ID3D11Texture2D,
+    staging: ID3D11Texture2D,
+    size: [u32; 2],
+}
+
+impl Target {
+    fn read(&self, context: &ID3D11DeviceContext, mut bytes: Vec<u8>) -> Result<Pixels> {
+        let [width, height] = self.size;
+        let row = width as usize * 4;
+        bytes.clear();
+        bytes.reserve(row * height as usize);
+        // Only this worker uses the immediate context. Never publish mapped
+        // memory: GPUI can paint a frame while the next one is being decoded.
+        unsafe {
+            context.CopyResource(&self.staging, &self.color);
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            context.Map(&self.staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
+            let src = mapped.pData.cast::<u8>();
+            let pitch = mapped.RowPitch as usize;
+            if pitch == row {
+                bytes.extend_from_slice(std::slice::from_raw_parts(src, row * height as usize));
+            } else {
+                for y in 0..height as usize {
+                    bytes.extend_from_slice(std::slice::from_raw_parts(src.add(y * pitch), row));
+                }
+            }
+            context.Unmap(&self.staging, 0);
+        }
+        Ok(Pixels {
+            size: self.size,
+            bytes,
+        })
+    }
+}
+
 impl Drop for Renderer<'_> {
     fn drop(&mut self) {
         // SAFETY: unregister synchronizes with any in-flight callback in mpv.
@@ -369,19 +440,19 @@ impl Drop for Renderer<'_> {
 fn run(
     handle: Handle,
     api: &Api,
-    lib: &Arc<Library>,
     shared: &Arc<Shared>,
-    size: [u32; 2],
     started: &mut Option<mpsc::SyncSender<Result<()>>>,
 ) -> Result<()> {
     let mut renderer = Renderer::new(handle, api, shared)?;
     if let Some(tx) = started.take() {
         let _ = tx.send(Ok(()));
     }
-    let mut target: Option<(u64, IDXGISwapChain1)> = None;
+    let mut target: Option<Target> = None;
+    let mut spare = Vec::new();
+    let mut published = None;
     let mut frame_epoch = None;
     loop {
-        let (epoch, confirmed, recovery) = {
+        let (epoch, confirmed, recovery, size) = {
             let state = shared.state.lock().unwrap();
             let mut s = shared
                 .changed
@@ -396,10 +467,11 @@ fn run(
                 s.published.retire();
                 s.recovery = Recovery::Detach;
             }
-            (s.published.epoch, s.published.confirmed, s.recovery)
+            (s.published.epoch, s.published.confirmed, s.recovery, s.size)
         };
         if recovery == Recovery::Recreate {
             target = None;
+            published = None;
             frame_epoch = None;
             drop(renderer);
             renderer = Renderer::new(handle, api, shared)
@@ -418,32 +490,30 @@ fn run(
         if frame_epoch != Some(epoch) {
             continue;
         }
-        let needs_target = confirmed && target.as_ref().is_none_or(|(id, _)| *id != epoch);
-        if update & UPDATE_FRAME == 0 && !needs_target {
+        if update & UPDATE_FRAME == 0 && (!confirmed || published == Some((epoch, size))) {
             continue;
         }
         let result = (|| -> Result<()> {
-            if needs_target {
-                target = Some((epoch, renderer.chain(size)?));
+            if !confirmed {
+                return renderer.draw(None);
             }
-            let current = target.as_ref().filter(|(id, _)| confirmed && *id == epoch);
-            renderer.draw(current.map(|(_, chain)| chain))?;
-            if needs_target && let Some((_, chain)) = current {
-                // SAFETY: clone transfers precisely one owned reference.
-                let surface = unsafe {
-                    CompositionSwapChain::from_owned_raw(
-                        chain.clone().into_raw(),
-                        lib.clone(),
-                        size,
-                    )?
-                };
-                shared
-                    .state
-                    .lock()
-                    .unwrap()
-                    .published
-                    .complete(epoch, surface);
+            let target = match &target {
+                Some(t) if t.size == size => t,
+                _ => target.insert(renderer.target(size)?),
+            };
+            renderer.draw(Some(target))?;
+            let frame = target.read(&renderer.context, std::mem::take(&mut spare))?;
+            let previous = shared
+                .state
+                .lock()
+                .unwrap()
+                .published
+                .complete(epoch, Arc::new(frame));
+            if let Some(previous) = previous.and_then(Arc::into_inner) {
+                spare = previous.bytes;
             }
+            published = Some((epoch, size));
+            shared.ready.notify_one();
             Ok(())
         })();
         if let Err(error) = result {
@@ -460,6 +530,17 @@ fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn backing_covers_the_viewport_and_is_stable_during_small_resizes() {
+        let monitor = [3840, 2160];
+        assert_eq!(backing_size(monitor, [320, 180]), [480, 270]);
+        for width in 1000..=1800 {
+            assert_eq!(backing_size(monitor, [width, 720]), [1920, 1080]);
+        }
+        assert_eq!(backing_size(monitor, [700, 1400]), monitor);
+        assert_eq!(backing_size(monitor, [4000, 3000]), monitor);
+    }
 
     #[test]
     fn late_success_cannot_publish_into_a_replacement_media_epoch() {

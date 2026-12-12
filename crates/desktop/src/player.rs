@@ -86,6 +86,26 @@ pub struct Bounds {
     )]
     pub input_blocked: bool,
 }
+impl Bounds {
+    fn validate(&self) -> Result<()> {
+        ensure!(
+            [self.x, self.y, self.width, self.height, self.scale_factor]
+                .iter()
+                .all(|v| v.is_finite() && v.abs() <= 1_000_000.)
+                && self.width >= 0.
+                && self.height >= 0.
+                && (0.5..=8.).contains(&self.scale_factor),
+            "invalid player bounds"
+        );
+        ensure!(
+            self.occlusions.len() <= 64
+                && self.occlusions.iter().all(SurfaceOcclusion::valid)
+                && self.clip.as_ref().is_none_or(SurfaceRect::valid),
+            "invalid player occlusions"
+        );
+        Ok(())
+    }
+}
 #[derive(Debug, Clone, Deserialize)]
 pub struct SurfaceRect {
     pub x: f64,
@@ -148,11 +168,11 @@ pub struct Control {
     pub value: Option<f64>,
     pub start_ms: Option<u64>,
     pub end_ms: Option<u64>,
-    pub bounds: Option<Bounds>,
     pub track_kind: Option<String>,
 }
 
 mod stops;
+pub(crate) mod video;
 use stops::PlaybackStops;
 #[cfg(any(windows, test))]
 mod diagnostics;
@@ -162,6 +182,29 @@ mod seeks;
 use seeks::{PendingSeek, SeekRequest};
 #[cfg(windows)]
 const SEEK_TIMEOUT_ERROR: &str = "Media seek did not finish. Try seeking again.";
+
+/// Native child input is delegated to GPUI only for GPUI-owned windows.
+#[derive(Clone, Copy)]
+pub(crate) enum VideoHost {
+    Native(isize),
+    #[cfg(feature = "e2e-test")]
+    Child(isize),
+    Texture(isize),
+}
+impl From<isize> for VideoHost {
+    fn from(hwnd: isize) -> Self {
+        Self::Native(hwnd)
+    }
+}
+impl VideoHost {
+    pub(crate) fn for_window(hwnd: isize) -> Self {
+        #[cfg(feature = "e2e-test")]
+        if std::env::var("SURTITLE_E2E_CHILD_VIDEO").as_deref() == Ok("1") {
+            return Self::Child(hwnd);
+        }
+        Self::Texture(hwnd)
+    }
+}
 
 pub struct Player {
     #[cfg(windows)]
@@ -184,9 +227,9 @@ pub struct Player {
 }
 impl Player {
     /// Called on the GUI main thread. Windows builds always load the real libmpv.
-    pub fn new(resource_dir: &Path, parent: isize) -> Result<Self> {
+    pub fn new(resource_dir: &Path, parent: impl Into<VideoHost>) -> Result<Self> {
         #[cfg(windows)]
-        let native = native::Mpv::new(&resource_dir.join("native/mpv-2.dll"), parent)?;
+        let native = native::Mpv::new(&resource_dir.join("native/mpv-2.dll"), parent.into())?;
         #[cfg(not(windows))]
         {
             let _ = (resource_dir, parent);
@@ -563,35 +606,19 @@ impl Player {
                     },
                 )?;
             }
-            "bounds" => {
-                let b = c.bounds.as_ref().context("missing player bounds")?;
-                ensure!(
-                    [b.x, b.y, b.width, b.height, b.scale_factor]
-                        .iter()
-                        .all(|v| v.is_finite() && v.abs() <= 1_000_000.)
-                        && b.width >= 0.
-                        && b.height >= 0.
-                        && (0.5..=8.).contains(&b.scale_factor),
-                    "invalid player bounds"
-                );
-                ensure!(
-                    b.occlusions.len() <= 64
-                        && b.occlusions.iter().all(SurfaceOcclusion::valid)
-                        && b.clip.as_ref().is_none_or(SurfaceRect::valid),
-                    "invalid player occlusions"
-                );
-                #[cfg(windows)]
-                // A replacement load may still expose the previous VO's
-                // metadata. Publish composition content only after the existing
-                // source-identity check has confirmed this media's load.
-                self.native.bounds(b, self.state.ready)?;
-            }
             "hide" => {
                 self.hide();
             }
             _ => bail!("unsupported player action"),
         }
         Ok(())
+    }
+    pub(crate) fn place_video(&self, b: &Bounds) -> Result<Option<video::Frame>> {
+        b.validate()?;
+        #[cfg(windows)]
+        return self.native.place_video(b, self.state.ready);
+        #[cfg(not(windows))]
+        Ok(None)
     }
     fn set(&self, key: &str, value: &str) -> Result<()> {
         #[cfg(windows)]
@@ -1046,7 +1073,6 @@ mod subtitle_tests {
                 value: None,
                 start_ms,
                 end_ms,
-                bounds: None,
                 track_kind: None,
             }
         }
@@ -1424,7 +1450,6 @@ mod subtitle_tests {
                     value: None,
                     start_ms: None,
                     end_ms: None,
-                    bounds: None,
                     track_kind: None,
                 })
                 .unwrap();
@@ -1456,20 +1481,16 @@ mod subtitle_tests {
                 ShowWindow(parent, SW_SHOWNOACTIVATE);
             }
             player
-                .native
-                .bounds(
-                    &Bounds {
-                        x: 0.,
-                        y: 0.,
-                        width: 32.,
-                        height: 32.,
-                        scale_factor: 1.,
-                        clip: None,
-                        occlusions: vec![],
-                        input_blocked: false,
-                    },
-                    true,
-                )
+                .place_video(&Bounds {
+                    x: 0.,
+                    y: 0.,
+                    width: 32.,
+                    height: 32.,
+                    scale_factor: 1.,
+                    clip: None,
+                    occlusions: vec![],
+                    input_blocked: false,
+                })
                 .unwrap();
             let host = player.native.surface_window();
             unsafe {

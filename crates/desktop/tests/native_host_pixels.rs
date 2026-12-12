@@ -1,4 +1,121 @@
-use super::*;
+//! Real Player through the Windows compositor, including GPUI overlays.
+#![cfg(windows)]
+#[path = "support/desktop_crop.rs"]
+mod desktop_crop;
+use desktop_crop::CaptureDevice;
+use std::{
+    collections::BTreeSet,
+    fs::File,
+    process::{Command, Stdio},
+    time::{Duration, Instant},
+};
+use windows::Win32::{
+    Graphics::{Dwm::DwmFlush, Gdi::ClientToScreen},
+    UI::{HiDpi::*, WindowsAndMessaging::*},
+};
+use windows::{
+    Win32::{
+        Foundation::{HWND, POINT, RECT},
+        Graphics::Dxgi::IDXGIOutput1,
+    },
+    core::Interface,
+};
+
+const WIDTH: u32 = 320;
+const HEIGHT: u32 = 160;
+const VIDEO_WIDTH: u32 = 160;
+const VIDEO_HEIGHT: u32 = 90;
+
+struct OwnedCapture(desktop_crop::DesktopCrop);
+impl OwnedCapture {
+    fn new(devices: &CaptureDevice, output: &IDXGIOutput1, hwnd: HWND) -> Self {
+        let mut origin = POINT::default();
+        unsafe { ClientToScreen(hwnd, &mut origin).ok().unwrap() };
+        let region = RECT {
+            left: origin.x,
+            top: origin.y,
+            right: origin.x + WIDTH as i32,
+            bottom: origin.y + HEIGHT as i32,
+        };
+        Self(
+            desktop_crop::DesktopCrop::new(
+                &devices.device,
+                &devices.device_context,
+                output,
+                region,
+            )
+            .unwrap(),
+        )
+    }
+
+    fn next(&self, timeout: u32) -> Option<image::RgbaImage> {
+        self.0.next(timeout, |_| true).unwrap()
+    }
+}
+fn owned(image: &image::RgbaImage) -> bool {
+    [(2, 2), (317, 2), (2, 157), (317, 157)]
+        .into_iter()
+        .all(|(x, y)| {
+            let p = image.get_pixel(x, y).0;
+            p[0] > 240 && p[1] < 12 && p[2] > 240
+        })
+}
+fn center(image: &image::RgbaImage, y: u32) -> i32 {
+    let xs: Vec<_> = (4..WIDTH - 4)
+        .filter(|&x| {
+            let p = image.get_pixel(x, y).0;
+            p[0] > 240 && p[1] > 240 && p[2] > 240
+        })
+        .collect();
+    assert!(!xs.is_empty(), "missing position marker at row{y}");
+    (xs[0] + xs[xs.len() - 1] + 1) as i32 / 2
+}
+fn assert_coherent(image: &image::RgbaImage) -> i32 {
+    assert!(
+        owned(image),
+        "test window ownership was lost; do not inspect other pixels"
+    );
+    let video = center(image, 60);
+    let ui = center(image, 120);
+    assert!(
+        (video - ui).abs() <= 1,
+        "video/UI composed marker centers differ: video{video}, UI{ui}"
+    );
+    let overlay = image.get_pixel(112, 90).0;
+    assert!(
+        overlay[0] < 12 && overlay[1] < 12 && overlay[2] > 240,
+        "opaque GPUI overlay must cover live video: {overlay:?}"
+    );
+    // Stable source width/aspect and opaque letterboxes, at every captured pose.
+    let colored: Vec<_> = (4..WIDTH - 4)
+        .filter(|&x| {
+            let p = image.get_pixel(x, 60).0;
+            p[0] > 150 || p[1] > 150
+        })
+        .collect();
+    assert_eq!(
+        colored.last().unwrap() - colored.first().unwrap() + 1,
+        VIDEO_WIDTH
+    );
+    let ys: Vec<_> = (4..110)
+        .filter(|&y| {
+            let p = image.get_pixel(video as u32, y).0;
+            p[0] > 150 || p[1] > 150
+        })
+        .collect();
+    assert_eq!(ys.first(), Some(&16), "video top must remain fixed");
+    assert_eq!(ys.last(), Some(&105), "video bottom must remain fixed");
+    assert_eq!(ys.len(), VIDEO_HEIGHT as usize);
+    for x in 10..(ui - VIDEO_WIDTH as i32 / 2 - 2).max(10) as u32 {
+        let p = image.get_pixel(x, 60).0;
+        assert!(
+            p[0] < 8 && p[1] < 8 && p[2] < 8,
+            "letterbox must stay opaque black"
+        );
+    }
+    ui
+}
+
 use std::{path::Path, process::Child};
 use windows::{
     Win32::Foundation::{LPARAM, WPARAM},
@@ -23,7 +140,7 @@ impl Drop for ObserverDpi {
     }
 }
 
-#[::core::prelude::v1::test]
+#[test]
 #[ignore = "requires the native host, a real libmpv, FFmpeg and an interactive desktop"]
 fn native_host_player_keeps_video_and_ui_markers_together() {
     let artifact_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -97,8 +214,8 @@ fn native_host_player_keeps_video_and_ui_markers_together() {
         )
         .unwrap()
     };
-    let devices = DirectXDevices::new().unwrap();
     let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+    let devices = CaptureDevice::for_monitor(monitor).unwrap();
     let output: IDXGIOutput1 = (0..)
         .map_while(|i| unsafe { devices.adapter.EnumOutputs(i) }.ok())
         .find(|output| unsafe { output.GetDesc() }.is_ok_and(|desc| desc.Monitor == monitor))
@@ -150,7 +267,7 @@ fn native_host_player_keeps_video_and_ui_markers_together() {
 
 fn measure(
     hwnd: HWND,
-    devices: &DirectXDevices,
+    devices: &CaptureDevice,
     output: &IDXGIOutput1,
     calibrate: bool,
     artifact_dir: &Path,

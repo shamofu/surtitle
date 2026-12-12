@@ -88,48 +88,50 @@ impl<V: gpui_kit::Render> gpui_kit::Render for DialogContent<V> {
     }
 }
 
-/// Open an owned dialog with the first-present barrier and default close host.
-/// The constructor may install its guard with `set_close_guard`.
+#[cfg(feature = "e2e-test")]
 pub(crate) fn open_window<V: gpui_kit::Render>(
     options: WindowOptions,
     cx: &mut App,
-    build: impl FnOnce(&mut gpui_kit::Window, &mut App) -> gpui_kit::Entity<V>,
-) -> anyhow::Result<(gpui_kit::AnyWindowHandle, gpui_kit::Entity<V>)> {
-    #[cfg(windows)]
-    let options = WindowOptions {
-        show: false,
-        focus: false,
-        ..options
-    };
-    let mut setup_error = None;
-    let mut built = None;
-    let result = gpui_kit::open_window(options, cx, |window, cx| {
-        if let Err(error) = install(window, cx, |_, _| true) {
-            setup_error = Some(error);
+    build: impl FnOnce(&mut gpui_kit::Window, &mut App) -> gpui_kit::Entity<V> + 'static,
+) {
+    let opening = gpui_kit::open_window(options, cx, move |window, cx| {
+        #[cfg(windows)]
+        if let Err(error) =
+            super::windows::native_handle(window).and_then(super::install_accessibility_cleanup)
+        {
+            eprintln!("dialog: {error:#}");
+            window.defer(cx, |window, _| window.remove_window());
         }
-        let view = build(window, cx);
-        built = Some(view.clone());
-        // GPUI drops its root before the Windows backend asynchronously destroys
-        // the HWND. Keep entity release/autosave tied to native destruction.
-        let retained = view.clone();
-        on_closed(window, cx, move |_| drop(retained));
-        gpui_kit::AppContext::new(cx, |cx| {
-            let focus = cx.focus_handle().tab_stop(false);
-            if window.focused(cx).is_none() {
-                focus.focus(window, cx);
-            }
-            DialogContent {
-                view,
-                focus,
-                escape_blocked: false,
-            }
-        })
-    })?;
-    if let Some(error) = setup_error {
-        let _ = result.0.update(cx, |_, window, _| window.remove_window());
-        return Err(error);
-    }
-    Ok((result.0, built.expect("dialog build ran")))
+        dialog_content(window, cx, build)
+    });
+    cx.spawn(async move |_| {
+        if let Err(error) = opening.await {
+            eprintln!("dialog: {error:#}");
+        }
+    })
+    .detach();
+}
+
+fn dialog_content<V: gpui_kit::Render>(
+    window: &mut gpui_kit::Window,
+    cx: &mut App,
+    build: impl FnOnce(&mut gpui_kit::Window, &mut App) -> gpui_kit::Entity<V>,
+) -> gpui_kit::Entity<DialogContent<V>> {
+    install(window, cx, |_, _| true);
+    let view = build(window, cx);
+    let retained = view.clone();
+    on_closed(window, cx, move |_| drop(retained));
+    gpui_kit::AppContext::new(cx, |cx| {
+        let focus = cx.focus_handle().tab_stop(false);
+        if window.focused(cx).is_none() {
+            focus.focus(window, cx);
+        }
+        DialogContent {
+            view,
+            focus,
+            escape_blocked: false,
+        }
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -328,8 +330,9 @@ mod keyboard_tests {
         let saves = Rc::new(Cell::new(0));
         let closed = Rc::new(Cell::new(0));
         let busy = Rc::new(Cell::new(true));
-        let (dialog, editing) = cx.update(|app| {
-            open_window(WindowOptions::default(), app, |window, app| {
+        let mut editing = None;
+        let dialog = cx.add_window(|window, app| {
+            let content = dialog_content(window, app, |window, app| {
                 let attempts = attempts.clone();
                 let saves = saves.clone();
                 let busy = busy.clone();
@@ -347,52 +350,52 @@ mod keyboard_tests {
                 let input = app.new(|cx| TextareaState::new(window, cx));
                 input.focus_handle(app).focus(window, app);
                 app.new(|_| Editing { input })
-            })
-            .unwrap()
+            });
+            editing = Some(content.read(app).view.clone());
+            gpui_kit::base::Root::new(content, window, app)
         });
-        dialog
-            .update(cx, |_, window, app| {
-                window.render_frame(app);
-                let field = window.find_by_label("Owned input");
-                assert_eq!(
-                    field.focused(),
-                    Some(true),
-                    "common fallback must preserve builder-owned input focus"
-                );
-                let input = editing.read(app).input.clone();
-                TestInput::new(
-                    gpui_kit::ElementInputHandler::new(field.bounds(), input),
-                    window,
-                )
-                .compose_text(None, "にほん", Some(0..3), app);
-                window.press("escape", app);
-            })
-            .unwrap();
+        let editing = editing.unwrap();
+        let dialog = dialog.into();
+        cx.update_window(dialog, |_, window, app| {
+            window.render_frame(app);
+            let field = window.find_by_label("Owned input");
+            assert_eq!(
+                field.focused(),
+                Some(true),
+                "common fallback must preserve builder-owned input focus"
+            );
+            let input = editing.read(app).input.clone();
+            TestInput::new(
+                gpui_kit::ElementInputHandler::new(field.bounds(), input),
+                window,
+            )
+            .compose_text(None, "にほん", Some(0..3), app);
+            window.press("escape", app);
+        })
+        .unwrap();
         cx.run_until_parked();
         assert_eq!(
             attempts.get(),
             0,
             "composition owns its Escape even if the input unmarks before bubbling"
         );
-        dialog
-            .update(cx, |_, window, app| window.press("escape", app))
+        cx.update_window(dialog, |_, window, app| window.press("escape", app))
             .unwrap();
         cx.run_until_parked();
         assert_eq!(attempts.get(), 1);
         assert_eq!(saves.get(), 0, "refusal must not save or remove the window");
-        assert!(dialog.update(cx, |_, _, _| ()).is_ok());
+        assert!(cx.update_window(dialog, |_, _, _| ()).is_ok());
         busy.set(false);
-        dialog
-            .update(cx, |_, window, app| {
-                window.press("escape", app);
-                window.press("escape", app);
-            })
-            .unwrap();
+        cx.update_window(dialog, |_, window, app| {
+            window.press("escape", app);
+            window.press("escape", app);
+        })
+        .unwrap();
         cx.run_until_parked();
         assert_eq!(attempts.get(), 2);
         assert_eq!(saves.get(), 1);
         assert_eq!(closed.get(), 1);
-        assert!(dialog.update(cx, |_, _, _| ()).is_err());
+        assert!(cx.update_window(dialog, |_, _, _| ()).is_err());
     }
 }
 

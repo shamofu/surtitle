@@ -398,7 +398,6 @@ mod applied {
                     value: Some(duration.saturating_sub(1_000) as f64),
                     start_ms: None,
                     end_ms: None,
-                    bounds: None,
                     track_kind: None,
                 },
             ))

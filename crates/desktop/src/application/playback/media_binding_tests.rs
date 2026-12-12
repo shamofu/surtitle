@@ -18,7 +18,6 @@ fn control(action: &str) -> Control {
         value: None,
         start_ms: None,
         end_ms: None,
-        bounds: None,
         track_kind: None,
     }
 }

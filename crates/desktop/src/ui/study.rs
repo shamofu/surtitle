@@ -119,8 +119,6 @@ struct CueFocus {
 }
 
 pub(crate) struct StudyView {
-    #[cfg(windows)]
-    video_view: Option<gpui_kit::NativeView>,
     pub media_id: String,
     session: Entity<Session>,
     sources: Entity<SourceEditors>,
@@ -392,16 +390,7 @@ impl StudyView {
             let _ = services.hide_player_surface();
         })
         .detach();
-        #[cfg(windows)]
-        // SAFETY: Study runs on the GPUI Windows backend or GPUI's stock test window.
-        let (video_view, video_error) =
-            match unsafe { gpui_windows::composition_video_view(window, cx) } {
-                Ok(view) => (Some(view), None),
-                Err(error) => (None, Some(error.to_string())),
-            };
         let mut this = Self {
-            #[cfg(windows)]
-            video_view,
             media_id,
             session,
             sources,
@@ -416,9 +405,6 @@ impl StudyView {
             show_translation: memo.as_ref().is_some_and(|memo| memo.show_translation),
             loading: false,
             reload: false,
-            #[cfg(windows)]
-            error: video_error,
-            #[cfg(not(windows))]
             error: None,
             seek,
             seek_target: None,
@@ -913,7 +899,6 @@ impl StudyView {
             value,
             start_ms: None,
             end_ms: None,
-            bounds: None,
             track_kind: None,
         };
         if request.action == "fullscreen" {
@@ -1012,7 +997,6 @@ impl StudyView {
             value: None,
             start_ms: range.map(|range| range.0),
             end_ms: range.map(|range| range.1),
-            bounds: None,
             track_kind: None,
         };
         let backend = self.session.read(cx).backend.clone();
@@ -1180,7 +1164,6 @@ impl StudyView {
             value: None,
             start_ms: Some(start),
             end_ms: Some(end),
-            bounds: None,
             track_kind: None,
         };
         let task = commands::playback::player_control_for_media(
@@ -1558,7 +1541,7 @@ impl Render for StudyView {
                     move |rect, window, _| {
                         if !show_surface {
                             let _ = surface_services.hide_player_surface();
-                            return;
+                            return None;
                         }
                         let mut occlusions = Vec::new();
                         if modal_open {
@@ -1588,7 +1571,7 @@ impl Render for StudyView {
                         let visible = rect.intersect(&window.content_mask().bounds);
                         if visible.size.width <= px(0.) || visible.size.height <= px(0.) {
                             let _ = surface_services.hide_player_surface();
-                            return;
+                            return None;
                         }
                         let clip = (visible != rect).then_some(crate::player::SurfaceRect {
                             x: f32::from(visible.left()) as f64,
@@ -1596,26 +1579,27 @@ impl Render for StudyView {
                             width: f32::from(visible.size.width) as f64,
                             height: f32::from(visible.size.height) as f64,
                         });
-                        let _ = surface_services.set_player_bounds(Bounds {
-                            x: f32::from(rect.origin.x) as f64,
-                            y: f32::from(rect.origin.y) as f64,
-                            width: f32::from(rect.size.width) as f64,
-                            height: f32::from(rect.size.height) as f64,
-                            scale_factor: window.scale_factor() as f64,
-                            clip,
-                            occlusions,
-                            input_blocked: modal_open,
-                        });
+                        surface_services
+                            .set_player_bounds(Bounds {
+                                x: f32::from(rect.origin.x) as f64,
+                                y: f32::from(rect.origin.y) as f64,
+                                width: f32::from(rect.size.width) as f64,
+                                height: f32::from(rect.size.height) as f64,
+                                scale_factor: window.scale_factor() as f64,
+                                clip,
+                                occlusions,
+                                input_blocked: modal_open,
+                            })
+                            .unwrap_or_else(|error| {
+                                eprintln!("Video placement failed: {error:#}");
+                                None
+                            })
                     },
-                    |_, _, _, _| {},
+                    crate::player::video::paint,
                 )
                 .absolute()
                 .inset_0(),
             );
-        #[cfg(windows)]
-        let video = video.when(show_surface, |video| {
-            video.children(self.video_view.clone())
-        });
         let video = video.when(!show_surface || is_audio_only, |video| {
             let icon = if is_audio_only && show_surface {
                 IconName::AudioLines
@@ -1711,8 +1695,6 @@ impl Render for StudyView {
                     }),
             )
         });
-        // A native view blocks earlier hitboxes. Keep Study's input surface
-        // above the video and below any later popup or drawer.
         let video = video.child(
             div()
                 .id("player-viewport")

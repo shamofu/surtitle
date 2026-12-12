@@ -1,31 +1,13 @@
 {
   "schemaVersion": 1,
-  "scope": "Pinned upstream source inputs for the app-bundled libmpv candidate; compiler runtime review is separate; not downloadable CLI tools",
-  "variants": {
-    "public-d3d11": {
-      "mpv": {
-        "commit": "6a981983120a7008d206bfd754837749ab8ea128",
-        "sha256": "2be7bdff35903dd20e050b4ece4a31eb301f746c543238ef8fb5219bd2d70142"
-      },
-      "libplacebo": {
-        "ref": "v7.387.0",
-        "commit": "275f7dea27924cdd34ab2e6c20e448b6bc4fab65",
-        "sha256": "adbca47395410ada01414bc527e0103c716b9b758be857464c40e5ff0ec695be"
-      },
-      "libplacebo-Vulkan-Headers": {
-        "commit": "74d8a6cb930c68ef617b202c3ff3c59d919e086b",
-        "sha256": "75967a8288ff16044a86d1af462b96d2e75c435937efb75f2bb4102ab0382f29"
-      }
-    }
-  },
+  "scope": "Pinned upstream source inputs for the app-bundled libmpv; compiler runtime review is separate; not downloadable CLI tools",
   "sources": [
     {
-      "ref": "v0.41.0",
       "license": "GPL-2.0-or-later",
-      "commit": "41f6a645068483470267271e1d09966ca3b9f413",
+      "commit": "6a981983120a7008d206bfd754837749ab8ea128",
       "id": "mpv",
       "repo": "mpv-player/mpv",
-      "sha256": "068960e89211f2adc80af03f637fa393fb5e407d3dd23592c8fe8c5490bb7ae4"
+      "sha256": "2be7bdff35903dd20e050b4ece4a31eb301f746c543238ef8fb5219bd2d70142"
     },
     {
       "ref": "n9.0.2",
@@ -68,12 +50,12 @@
       "sha256": "3546ecc8748c62e100a9dd18e52ea2d17d7facedf89cfcad97000ad60b1bce2b"
     },
     {
-      "ref": "v7.360.1",
+      "ref": "v7.387.0",
       "license": "LGPL-2.1-or-later",
-      "commit": "cee9b076f2c63104ccfd497fa79c39a867293ec4",
+      "commit": "275f7dea27924cdd34ab2e6c20e448b6bc4fab65",
       "id": "libplacebo",
       "repo": "haasn/libplacebo",
-      "sha256": "6f8fa218cbafd8e5f50b8a82d918e1d8bbb92f9f980820bc0b34d92e9b79e484"
+      "sha256": "adbca47395410ada01414bc527e0103c716b9b758be857464c40e5ff0ec695be"
     },
     {
       "ref": "vulkan-sdk-1.4.357.0",
@@ -106,9 +88,9 @@
       "repo": "KhronosGroup/Vulkan-Headers",
       "license": "Apache-2.0 AND MIT",
       "parent": "libplacebo",
-      "commit": "450bd2232225d6c7728a4108055ac2e37cef6475",
+      "commit": "74d8a6cb930c68ef617b202c3ff3c59d919e086b",
       "destination": "3rdparty/Vulkan-Headers",
-      "sha256": "26df9841c30806a994e2fdf42f7c87bcb1ced9db9a06033469123939fb3fa075"
+      "sha256": "75967a8288ff16044a86d1af462b96d2e75c435937efb75f2bb4102ab0382f29"
     },
     {
       "id": "libplacebo-fast_float",

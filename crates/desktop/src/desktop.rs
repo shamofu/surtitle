@@ -13,6 +13,8 @@ mod snapping;
 #[cfg(windows)]
 mod windows;
 
+#[cfg(all(windows, feature = "e2e-test"))]
+pub(crate) use native::install_accessibility_cleanup;
 #[cfg(windows)]
 pub(crate) use windows::arm_caption_drag;
 
@@ -53,13 +55,6 @@ fn resources(executable: &Path, development: Option<&Path>) -> Result<PathBuf> {
 }
 
 pub fn run() -> Result<()> {
-    // Environment mutation is safe here: main calls this before constructing
-    // Tokio, GPUI, application services, or any other worker threads.
-    unsafe {
-        // GPUI's ordered transparent aperture reveals native video underneath;
-        // opaque UI must remain in the composition tree above child HWNDs.
-        std::env::set_var("GPUI_DISABLE_DIRECT_COMPOSITION", "false");
-    }
     #[cfg(windows)]
     {
         windows::run()
@@ -68,6 +63,15 @@ pub fn run() -> Result<()> {
     {
         anyhow::bail!("Surtitle desktop playback requires Windows 11 x64")
     }
+}
+
+/// The GPUI test platform has its own in-memory clipboard.
+pub(crate) fn clipboard_ready(_window: &gpui_kit::Window, _cx: &gpui_kit::App) -> bool {
+    #[cfg(windows)]
+    if !_cx.is_test() {
+        return windows::native_handle(_window).is_ok_and(native::clipboard_ready);
+    }
+    true
 }
 
 /// Match the native title bar to the active GPUI theme.

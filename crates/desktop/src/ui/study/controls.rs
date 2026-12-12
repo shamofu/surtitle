@@ -881,7 +881,6 @@ impl StudyView {
                 track_kind: Some(kind.into()),
                 start_ms: None,
                 end_ms: None,
-                bounds: None,
             },
         );
         run(&backend, cx, task, |this, result, _| {

@@ -59,7 +59,7 @@ pub(super) fn page_shortcut(
 /// The application's horizontal, single-value slider. The pinned Kit slider's
 /// pointer primitives retain drag/touch behavior; this owner adds keyboard focus
 /// and sends keyboard/UIA adjustments through the same SliderEvent::Change path.
-#[derive(IntoElement)]
+#[derive(gpui_kit::IntoElement)]
 pub(super) struct Slider {
     state: Entity<SliderState>,
     disabled: bool,

@@ -40,6 +40,7 @@ use gpui_kit::base::{DeferredPopover, GlobalState, TestSupportExt};
 use gpui_kit::component::{
     ActiveTheme, Sizable, Theme, ThemeMode, WindowExt,
     alert::Alert,
+    input,
     menu::{PopupMenu, PopupMenuItem},
 };
 use gpui_kit::{
@@ -388,7 +389,6 @@ impl DesktopView {
             value: Some(0.),
             start_ms: None,
             end_ms: None,
-            bounds: None,
             track_kind: None,
         };
         session::run(
@@ -1253,6 +1253,12 @@ impl DesktopView {
         Ok(self.library.update(cx, |library, cx| library.flush(cx)))
     }
 }
+fn guard_clipboard<A>(_: &A, window: &mut Window, cx: &mut gpui_kit::App) {
+    if !crate::desktop::clipboard_ready(window, cx) {
+        cx.stop_propagation();
+    }
+}
+
 impl Render for DesktopView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let route_index: Option<usize> = match self.route {
@@ -1445,6 +1451,9 @@ impl Render for DesktopView {
         });
         div()
             .track_focus(&self.page_focus)
+            .capture_action(guard_clipboard::<input::Copy>)
+            .capture_action(guard_clipboard::<input::Cut>)
+            .capture_action(guard_clipboard::<input::Paste>)
             .size_full()
             .flex()
             .flex_col()

@@ -172,7 +172,7 @@ impl PlaybackOperation<'_> {
         );
         control(self)
     }
-    fn player(&mut self) -> Result<&mut Player> {
+    pub(super) fn player(&mut self) -> Result<&mut Player> {
         let error =
             self.session.error.clone().unwrap_or_else(|| {
                 "Native player is unavailable; prepare the bundled runtime".into()
@@ -210,7 +210,6 @@ impl PlaybackOperation<'_> {
                     value: None,
                     start_ms: None,
                     end_ms: None,
-                    bounds: None,
                     track_kind: None,
                 })?;
             }
@@ -406,7 +405,6 @@ pub fn play_source_range(
                 value: None,
                 start_ms: None,
                 end_ms: None,
-                bounds: None,
                 track_kind: None,
             },
         )
@@ -447,7 +445,6 @@ pub fn play_source_range(
                 value: None,
                 start_ms: Some(range.start_ms),
                 end_ms: Some(range.end_ms),
-                bounds: None,
                 track_kind: None,
             })
         })
@@ -483,7 +480,6 @@ pub fn preview_media_range(
                             value: None,
                             start_ms: Some(start_ms),
                             end_ms: Some(end_ms),
-                            bounds: None,
                             track_kind: None,
                         },
                     )
@@ -524,7 +520,6 @@ pub fn preview_media_range(
                         value: None,
                         start_ms: Some(padded_start),
                         end_ms: Some(padded_end),
-                        bounds: None,
                         track_kind: None,
                     })
                 }
@@ -560,7 +555,6 @@ pub fn preview_media_range(
                             value: None,
                             start_ms: Some(padded_start),
                             end_ms: Some(padded_end),
-                            bounds: None,
                             track_kind: None,
                         })
                     })
@@ -751,7 +745,6 @@ pub fn play_card_audio(
                 value: None,
                 start_ms: None,
                 end_ms: None,
-                bounds: None,
                 track_kind: None,
             })?;
             playback.detach();

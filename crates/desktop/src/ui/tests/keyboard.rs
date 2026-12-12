@@ -19,7 +19,7 @@ fn assert_accessible_heading_focus(window: &Window, id: &'static str, label: &st
 }
 
 pub(super) fn assert_accessible_static_text(window: &Window, id: &'static str, expected: &str) {
-    use gpui_kit::accesskit::{Node, NodeId, Role, TreeId, TreeInfo, TreeUpdate};
+    use gpui_kit::accesskit::{Node, NodeId, Role, Tree, TreeId, TreeUpdate};
 
     // Consume the real rendered node's native accessibility properties.
     // UIA obtains a Label's name from the consumer's value, not label().
@@ -34,7 +34,7 @@ pub(super) fn assert_accessible_static_text(window: &Window, id: &'static str, e
     let tree = accesskit_consumer::Tree::new(
         TreeUpdate {
             nodes: vec![(NodeId(1), node)],
-            tree: Some(TreeInfo::new(NodeId(1))),
+            tree: Some(Tree::new(NodeId(1))),
             tree_id: TreeId::ROOT,
             focus: NodeId(1),
         },
@@ -434,8 +434,8 @@ impl Render for Controls {
 #[gpui_kit::test]
 fn focused_controls_keep_their_keys_and_ime_preedit_out_of_page_shortcuts(cx: &mut TestAppContext) {
     let harness = Harness::open(cx);
-    let (window_handle, controls) = cx.update(|app| {
-        gpui_kit::open_window(WindowOptions::default(), app, |window, app| {
+    let (window_handle, controls) =
+        open_test_window(cx, gpui_kit::DEFAULT_WINDOW_SIZE, |window, app| {
             app.new(|cx| {
                 let slider = cx.new(|_| {
                     SliderState::new()
@@ -462,9 +462,7 @@ fn focused_controls_keep_their_keys_and_ime_preedit_out_of_page_shortcuts(cx: &m
                     _subscription: subscription,
                 }
             })
-        })
-        .unwrap()
-    });
+        });
     cx.update_window(window_handle, |_, window, app| {
         controls.read(app).surface.clone().focus(window, app);
         window.press("space", app);

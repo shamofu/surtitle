@@ -151,7 +151,7 @@ impl Lifecycle {
     }
 }
 
-fn native_handle(window: &Window) -> Result<HWND> {
+pub(super) fn native_handle(window: &Window) -> Result<HWND> {
     let RawWindowHandle::Win32(handle) = HasWindowHandle::window_handle(window)
         .map_err(|error| anyhow::anyhow!("{error}"))?
         .as_raw()
@@ -539,31 +539,30 @@ pub(super) fn run() -> Result<()> {
             );
             let change_host = host.clone();
             let progress_host = host.clone();
-            let initialization = (|| -> Result<()> {
+            let lifecycle = Rc::new(RefCell::new(Lifecycle {
+                services: services.clone(),
+                host: host.clone(),
+                dispatcher,
+                placement: Persistence::open(root.join("window-state.json")),
+                stopped: false,
+                placement_error: false,
+                environment: None,
+            }));
+            *lifecycle_slot.borrow_mut() = Some(lifecycle.clone());
+            let build_error = Rc::new(RefCell::new(None));
+            let opening = (|| -> Result<_> {
                 services.changes.install(move |change| {
                     change_host.emit(DesktopEvent::DataChanged(change.clone()))
                 })?;
                 crate::application::ai::runtime::install_publisher(&services, move |snapshot| {
                     progress_host.emit(DesktopEvent::AiRuntime(snapshot.clone()))
                 })?;
-                let lifecycle = Rc::new(RefCell::new(Lifecycle {
-                    services: services.clone(),
-                    host: host.clone(),
-                    dispatcher: dispatcher.clone(),
-                    placement: Persistence::open(root.join("window-state.json")),
-                    stopped: false,
-                    placement_error: false,
-                    environment: None,
-                }));
                 let state = lifecycle.clone();
                 let bounds = gpui_kit::Bounds::centered(None, size(px(1440.), px(900.)), cx);
-                let resources = resources.clone();
                 let view_services = services.clone();
                 let view_host = host.clone();
-                let root = root.clone();
-                let build_error = Rc::new(RefCell::new(None));
                 let construction_error = build_error.clone();
-                gpui_kit::open_window(
+                Ok(gpui_kit::open_window(
                     WindowOptions {
                         window_bounds: Some(WindowBounds::Windowed(bounds)),
                         titlebar: Some(gpui_kit::TitlebarOptions {
@@ -583,14 +582,12 @@ pub(super) fn run() -> Result<()> {
                             let hwnd = native_handle(window)?;
                             apply_window_icons(hwnd);
                             disable_dwm_border(hwnd);
-                            // DComp puts GPUI above the video child. Keep the
-                            // opaque parent backing paintable beneath that child.
                             native::install_hwnd(hwnd)?;
                             restore(window, &mut state.borrow_mut().placement, cx)?;
                             let click_host = view_host.clone();
                             view_services.initialize_player(
                                 &resources,
-                                hwnd as isize,
+                                crate::player::VideoHost::for_window(hwnd as isize),
                                 move || click_host.emit(DesktopEvent::PlayerSurfaceClick),
                             )?;
                             Ok(())
@@ -656,26 +653,26 @@ pub(super) fn run() -> Result<()> {
                         .detach();
                         entity
                     },
-                )?;
-                if let Some(error) = build_error.borrow_mut().take() {
-                    lifecycle.borrow_mut().stop();
-                    return Err(error);
-                }
-                *lifecycle_slot.borrow_mut() = Some(lifecycle);
-                let update_state = services.clone();
-                host.runtime().spawn(async move {
-                    crate::application::tool_updates::run(update_state).await;
-                });
-                Ok(())
+                ))
             })();
-            if let Err(error) = initialization {
-                host.shutdown();
-                dispatcher.shutdown();
-                services.shutdown();
-                *launch_error.lock().unwrap() = Some(error);
-                cx.quit();
-            }
-            let closing = lifecycle_slot.clone();
+            cx.spawn(async move |cx| {
+                let error = match opening {
+                    Ok(task) => task.await.err(),
+                    Err(error) => Some(error),
+                }
+                .or_else(|| build_error.borrow_mut().take());
+                if let Some(error) = error {
+                    lifecycle.borrow_mut().stop();
+                    *launch_error.lock().unwrap() = Some(error);
+                    cx.update(|cx| cx.quit());
+                } else if !lifecycle.borrow().stopped {
+                    host.runtime().spawn(async move {
+                        crate::application::tool_updates::run(services).await;
+                    });
+                }
+            })
+            .detach();
+            let closing = lifecycle_slot;
             cx.on_window_closed(move |cx, _| {
                 if cx.windows().is_empty() {
                     if let Some(lifecycle) = closing.borrow().as_ref() {

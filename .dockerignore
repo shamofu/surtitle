@@ -10,8 +10,6 @@
 !.github/**
 !crates/
 !crates/**
-!patches/
-!patches/**
 !public/
 !public/**
 !packaging/

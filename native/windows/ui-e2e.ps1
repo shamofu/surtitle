@@ -258,7 +258,7 @@ try {
     $storyNames = $plan.Name
     $profiles = $plan.Profile
     $needsVideo = $true -in $plan.UsesVideo
-    $needsCompositor = 'direct-composition' -in $profiles
+    $needsCompositor = 'dynamic-texture' -in $profiles
     $candidateTimeline = '10-learning' -in $storyNames
     if ($needsVideo) {
         $script:TestFfmpeg = if ($env:SURTITLE_TEST_FFMPEG) {
@@ -269,7 +269,7 @@ try {
     }
     & cargo build --locked -p surtitle --features e2e-test
     if ($candidateTimeline -or $needsCompositor) {
-        & cargo build --locked -p gpui-pre-windows --example candidate_capture
+        & cargo build --locked -p surtitle --example candidate_capture
         $script:CaptureExe = (Resolve-Path 'work/target/debug/examples/candidate_capture.exe').Path
     }
     $script:UiExe = Join-Path $runDirectory 'surtitle-ui-test.exe'
@@ -310,7 +310,7 @@ try {
             $script:ProfileUsesVideo = $step.UsesVideo
             switch ($currentProfile) {
                 'fault' {} # The fault scenario launches and restarts its own fixture.
-                'direct-composition' { Start-UiApp -RealRenderer }
+                'dynamic-texture' { Start-UiApp -RealRenderer }
                 'child-video' { Start-UiApp -RealRenderer -ChildVideo }
                 'caption' { Start-UiApp -AiScenario '' }
                 default { Start-UiApp -CandidateTimeline:($currentProfile -eq 'learning' -and $candidateTimeline) }
@@ -326,7 +326,7 @@ try {
                 'prepare-relinked-media' { Set-UiRelinkedFixture }
                 'multi-file-registration-and-persistence' { Test-UiMultiImport }
                 'ai-fault-recovery' { Test-UiFaultRecovery }
-                'compositor-direct-composition' { Test-UiCompositor 'direct-composition' }
+                'compositor-dynamic-texture' { Test-UiCompositor 'dynamic-texture' }
                 'compositor-child-video' { Test-UiCompositor 'child-video' }
                 'caption' { Test-UiCaption }
                 default { . $step.Script }

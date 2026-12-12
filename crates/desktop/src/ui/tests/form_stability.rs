@@ -4,25 +4,21 @@ use crate::application::operations::OperationContext;
 use gpui_kit::component::ActiveTheme;
 use gpui_kit::test::TestEventExt;
 
-fn settings_window(harness: &Harness, width: f32, cx: &mut TestAppContext) -> AnyWindowHandle {
-    cx.update(|app| {
+fn open_settings(
+    harness: &Harness,
+    width: f32,
+    cx: &mut TestAppContext,
+) -> (AnyWindowHandle, Entity<settings::SettingsView>) {
+    open_test_window(cx, size(px(width), px(1000.)), |window, app| {
         let root = harness.view.read(app);
         let session = root.session.clone();
         let editors = root.editors.clone();
-        gpui_kit::open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(Bounds {
-                    origin: Default::default(),
-                    size: size(px(width), px(1000.)),
-                })),
-                ..Default::default()
-            },
-            app,
-            |window, app| app.new(|cx| settings::SettingsView::new(session, editors, window, cx)),
-        )
-        .unwrap()
-        .0
+        app.new(|cx| settings::SettingsView::new(session, editors, window, cx))
     })
+}
+
+fn settings_window(harness: &Harness, width: f32, cx: &mut TestAppContext) -> AnyWindowHandle {
+    open_settings(harness, width, cx).0
 }
 
 fn bounds(cx: &mut TestAppContext, window: AnyWindowHandle, id: &str) -> Bounds<gpui_kit::Pixels> {
@@ -636,23 +632,7 @@ fn settings_model_candidates_survive_provider_autosave_and_clear_on_context_chan
     cx: &mut TestAppContext,
 ) {
     let harness = Harness::open(cx);
-    let (window, settings_view) = cx.update(|app| {
-        let root = harness.view.read(app);
-        let session = root.session.clone();
-        let editors = root.editors.clone();
-        gpui_kit::open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(Bounds {
-                    origin: Default::default(),
-                    size: size(px(1280.), px(1000.)),
-                })),
-                ..Default::default()
-            },
-            app,
-            |window, app| app.new(|cx| settings::SettingsView::new(session, editors, window, cx)),
-        )
-        .unwrap()
-    });
+    let (window, settings_view) = open_settings(&harness, 1280., cx);
     let sample_models = || {
         vec![surtitle_ai::DiscoveredModel {
             id: "gpt-offline-fixture-transcribe".into(),

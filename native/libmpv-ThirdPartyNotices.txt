@@ -1,4 +1,5 @@
 Surtitle source-built libmpv: GPL-3.0-or-later combined distribution.
+This build uses mpv commit 6a981983120a7008d206bfd754837749ab8ea128 and libplacebo v7.387.0.
 This software is based in part on the work of the FreeType Team.
 The source package retains all source copyrights, licenses, build rules and dependency archives.
 Vulkan headers and build tooling below do not imply a Vulkan runtime dependency.

@@ -1,4 +1,4 @@
-use crate::{desktop_crop::DesktopCrop, directx_devices::DirectXDevices};
+use crate::desktop_crop::{CaptureDevice, DesktopCrop};
 use anyhow::{Context, Result, ensure};
 use std::{
     ffi::OsString,
@@ -96,6 +96,21 @@ fn fixture_client(hwnd: HWND, pid: u32) -> Result<RECT> {
     })
 }
 
+// GPUI Fast gives a popup separate visual and input windows. Raising the
+// main window above them would change the very pixels we want to capture.
+fn fixture_popup(window: HWND, main: HWND, pid: u32) -> bool {
+    let mut owner = 0;
+    unsafe { GetWindowThreadProcessId(window, Some(&mut owner)) };
+    if owner != pid || unsafe { GetAncestor(window, GA_ROOTOWNER) } != main {
+        return false;
+    }
+    let mut class = [0; 64];
+    let len = unsafe { GetClassNameW(window, &mut class) } as usize;
+    ["GpuiFast::Popup", "GpuiFast::PopupInput"]
+        .iter()
+        .any(|name| class[..len].iter().copied().eq(name.encode_utf16()))
+}
+
 fn visible_client(hwnd: HWND, pid: u32) -> Result<RECT> {
     let rect = fixture_client(hwnd, pid)?;
 
@@ -106,7 +121,9 @@ fn visible_client(hwnd: HWND, pid: u32) -> Result<RECT> {
         if above == hwnd {
             break;
         }
-        if unsafe { IsWindowVisible(above).as_bool() && !IsIconic(above).as_bool() } {
+        if unsafe { IsWindowVisible(above).as_bool() && !IsIconic(above).as_bool() }
+            && !fixture_popup(above, hwnd, pid)
+        {
             let mut bounds = RECT::default();
             // GetWindowRect can include an invisible resize border. DWM's
             // physical frame bounds describe the visible window on this output.
@@ -155,7 +172,7 @@ fn visible_client(hwnd: HWND, pid: u32) -> Result<RECT> {
         for y in [rect.top, rect.bottom - 1] {
             let hit = unsafe { WindowFromPhysicalPoint(POINT { x, y }) };
             ensure!(
-                unsafe { GetAncestor(hit, GA_ROOT) } == hwnd,
+                unsafe { GetAncestor(hit, GA_ROOT) } == hwnd || fixture_popup(hit, hwnd, pid),
                 "fixture does not cover its corner ({}, {})",
                 x - rect.left,
                 y - rect.top
@@ -255,7 +272,7 @@ pub(super) fn run() -> Result<()> {
     );
 
     let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL) };
-    let devices = DirectXDevices::new()?;
+    let devices = CaptureDevice::for_monitor(monitor)?;
     let output: IDXGIOutput1 = (0..)
         .map_while(|index| unsafe { devices.adapter.EnumOutputs(index) }.ok())
         .find(|output| unsafe { output.GetDesc() }.is_ok_and(|desc| desc.Monitor == monitor))

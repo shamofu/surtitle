@@ -33,19 +33,22 @@ tempfile = "3"
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
 
 [target.'cfg(windows)'.dependencies]
-gpui-windows = { package = "gpui-pre-windows", version = "=0.3.15", default-features = false }
 windows = { version = "0.62", features = ["Win32_Graphics_Direct3D11", "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Direct3D"] }
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Graphics_Dwm", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_HiDpi", "Win32_UI_Shell", "Win32_System_LibraryLoader"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Graphics_Dwm", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_HiDpi", "Win32_UI_Shell", "Win32_UI_Accessibility", "Win32_System_LibraryLoader", "Win32_System_DataExchange"] }
 
 [build-dependencies]
 embed-resource = "3.0"
+
+[target.'cfg(windows)'.dev-dependencies]
+image = { version = "0.25", default-features = false, features = ["png"] }
+windows = { version = "0.62", features = ["Win32_UI_WindowsAndMessaging", "Win32_UI_HiDpi", "Win32_Graphics_Gdi", "Win32_Graphics_Dwm", "Win32_System_Threading"] }
 
 [features]
 default = []
 e2e-test = ["surtitle-ai/e2e-fixtures"]
 
 [dev-dependencies]
-accesskit_consumer = "0.39.2"
+accesskit_consumer = "0.38.0"
 gpui-kit = { workspace = true, features = ["test-support"] }
 surtitle-ai = { path = "../ai", features = ["test-support"] }
 tokio = { version = "1", features = ["macros"] }

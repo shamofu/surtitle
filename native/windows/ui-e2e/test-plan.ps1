@@ -5,7 +5,7 @@ $runner = Join-Path $PSScriptRoot '../ui-e2e.ps1'
 $transcribe = 'select-register-transcribe-and-save'
 $multi = 'multi-file-registration-and-persistence'
 $fault = 'ai-fault-recovery'
-$compositor = @('compositor-direct-composition', 'compositor-child-video')
+$compositor = @('compositor-dynamic-texture', 'compositor-child-video')
 
 function Assert-Sequence([string]$Case, [string[]]$Actual, [string[]]$Expected) {
     if (($Actual -join '|') -cne ($Expected -join '|')) {

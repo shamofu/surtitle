@@ -410,7 +410,6 @@ fn real_mpv_restore_reconciles_resume_audio_subtitles_and_stale_ticks() {
                 value: None,
                 start_ms: None,
                 end_ms: None,
-                bounds: None,
                 track_kind: None,
             })
             .unwrap();

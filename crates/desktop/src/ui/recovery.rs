@@ -335,11 +335,15 @@ impl Render for RecoveryView {
                         let copying = item.clone(); let opening = item.clone(); let recovering = item.clone(); let deleting = item.clone();
                         body.child(muted(item.status(ja)))
                             .child(row().flex_wrap()
-                                .child(button("recovery-copy").accessibility_id("recovery-copy").label(t("内容をコピー", "Copy text")).on_click(cx.listener(move|this,_,_,cx|{
-                                    cx.write_to_clipboard(ClipboardItem::new_string(copying.text(ja)));
-                                    let message = t("コピーしました", "Copied");
-                                    this.result = Some((ToastKind::Info, message));
-                                    this.session.update(cx, |session, cx| session.toast(ToastKind::Info, None, message, cx));
+                                .child(button("recovery-copy").accessibility_id("recovery-copy").label(t("内容をコピー", "Copy text")).on_click(cx.listener(move|this,_,window,cx|{
+                                    let (kind, message) = if crate::desktop::clipboard_ready(window, cx) {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(copying.text(ja)));
+                                        (ToastKind::Info, t("コピーしました", "Copied"))
+                                    } else {
+                                        (ToastKind::Warning, t("クリップボードを使用できません。もう一度お試しください。", "Clipboard busy. Try again."))
+                                    };
+                                    this.result = Some((kind, message));
+                                    this.session.update(cx, |session, cx| session.toast(kind, None, message, cx));
                                     cx.notify();
                                 })))
                                 .when(item.can_open(), |buttons| buttons.child(button("recovery-open").accessibility_id("recovery-open").label(t("入力を開く", "Open input")).disabled(frozen).on_click(cx.listener(move|this,_,window,cx|this.reopen(opening.clone(),false,window,cx)))))

@@ -913,9 +913,7 @@ mod tests {
         runtime::DesktopHost,
         ui::session::{Backend, Session},
     };
-    use gpui_kit::{
-        AppContext, Bounds, TestAppContext, WindowBounds, WindowOptions, size, test::TestWindowExt,
-    };
+    use gpui_kit::{AppContext, TestAppContext, size, test::TestWindowExt};
     use std::cell::Cell;
 
     #[test]
@@ -1041,38 +1039,28 @@ mod tests {
         );
         let backend = Backend::new(state, host);
 
-        let (window, view) = cx.update(|app| {
+        cx.update(|app| {
             gpui_kit::init(app);
             crate::ui::style::init(app);
             app.set_reduce_motion(false);
-            gpui_kit::open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(Bounds {
-                        origin: Default::default(),
-                        size: size(px(1200.), px(800.)),
-                    })),
-                    ..Default::default()
-                },
-                app,
-                |window, app| {
-                    app.new(|cx| {
-                        let session = cx.new(|cx| Session::new(backend.clone(), cx));
-                        let editors = cx
-                            .new(|cx| crate::ui::editors::EditorRegistry::new(backend.clone(), cx));
-                        let host = cx.new(|cx| ModalHost::new(session.clone(), window, cx));
-                        let trigger_focus = cx.focus_handle();
-                        trigger_focus.focus(window, cx);
-                        ModalHarness {
-                            session,
-                            editors,
-                            host,
-                            trigger_focus,
-                        }
-                    })
-                },
-            )
-            .unwrap()
         });
+        let (window, view) =
+            crate::ui::tests::open_test_window(cx, size(px(1200.), px(800.)), |window, app| {
+                app.new(|cx| {
+                    let session = cx.new(|cx| Session::new(backend.clone(), cx));
+                    let editors =
+                        cx.new(|cx| crate::ui::editors::EditorRegistry::new(backend.clone(), cx));
+                    let host = cx.new(|cx| ModalHost::new(session.clone(), window, cx));
+                    let trigger_focus = cx.focus_handle();
+                    trigger_focus.focus(window, cx);
+                    ModalHarness {
+                        session,
+                        editors,
+                        host,
+                        trigger_focus,
+                    }
+                })
+            });
         (window, view, root)
     }
 

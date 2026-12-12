@@ -31,7 +31,6 @@ type Destroy = unsafe extern "C" fn(Handle);
 type Get = unsafe extern "C" fn(Handle, *const c_char, i32, *mut c_void) -> i32;
 type FreeNode = unsafe extern "C" fn(*mut Node);
 type Wait = unsafe extern "C" fn(Handle, f64) -> *mut Event;
-type AcquireSwapChain = unsafe extern "C" fn(Handle, *mut *mut c_void) -> i32;
 #[repr(C)]
 struct Event {
     event_id: i32,
@@ -66,38 +65,42 @@ struct NodeList {
     values: *mut Node,
     keys: *mut *mut c_char,
 }
-#[derive(Clone)]
-struct VideoSnapshot {
-    aspect: f64,
-    surface: Option<gpui_windows::CompositionSwapChain>,
-}
 #[derive(Default)]
 struct VideoSnapshotState {
-    value: Option<VideoSnapshot>,
+    aspect: Option<f64>,
     dirty: bool,
-    refresh_failed: bool,
     playback_restarted: bool,
     recover_paused_frame: bool,
     paused_crop_before_change: Option<([i64; 4], Instant)>,
 }
 impl VideoSnapshotState {
     fn clear(&mut self, repair: bool) {
-        self.value = None;
+        self.aspect = None;
         self.dirty = repair;
-        self.refresh_failed = false;
         self.playback_restarted = false;
         self.recover_paused_frame = repair;
         self.paused_crop_before_change = None;
     }
 }
+// Only wid mode owns a Win32 child. The texture path routes all input
+// through the GPUI viewport and creates no hidden window.
+struct VideoChild(windows_sys::Win32::Foundation::HWND);
+
+impl Drop for VideoChild {
+    fn drop(&mut self) {
+        unsafe {
+            DestroyWindow(self.0);
+        }
+    }
+}
+
 pub struct Mpv {
     _library: Arc<Library>,
     handle: Handle,
-    child: windows_sys::Win32::Foundation::HWND,
-    placement: Arc<Mutex<SurfacePlacement>>,
-    composition: Option<AcquireSwapChain>,
+    child: Option<VideoChild>,
+    placement: Mutex<SurfacePlacement>,
+    delegate_input: bool,
     render: Option<render::Host>,
-    composition_size: [u32; 2],
     video_snapshot: Mutex<VideoSnapshotState>,
     set: Set,
     command: Command,
@@ -120,7 +123,7 @@ mod loading_tests {
     #[test]
     fn missing_bundled_library_still_reports_the_missing_file() {
         let directory = tempfile::tempdir().unwrap();
-        let error = Mpv::new(&directory.path().join("mpv-2.dll"), 0)
+        let error = Mpv::new(&directory.path().join("mpv-2.dll"), VideoHost::Native(0))
             .err()
             .expect("A missing library must fail");
         assert!(error.to_string().contains("Bundled libmpv is missing"));
@@ -131,7 +134,7 @@ mod loading_tests {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("mpv-2.dll");
         std::fs::write(&path, b"not a library").unwrap();
-        let error = Mpv::new(&path, 0)
+        let error = Mpv::new(&path, VideoHost::Native(0))
             .err()
             .expect("Invalid native bytes must fail to load");
         assert!(
@@ -142,7 +145,7 @@ mod loading_tests {
 }
 
 impl Mpv {
-    pub fn new(path: &Path, parent: isize) -> Result<Self> {
+    pub fn new(path: &Path, host: VideoHost) -> Result<Self> {
         ensure!(
             path.is_file(),
             "同梱 libmpv がありません。native runtime の準備が必要です / Bundled libmpv is missing"
@@ -167,42 +170,38 @@ impl Mpv {
             let get: Get = *lib.get(b"mpv_get_property\0")?;
             let free_node: FreeNode = *lib.get(b"mpv_free_node_contents\0")?;
             let wait: Wait = *lib.get(b"mpv_wait_event\0")?;
-            let compose = gpui_windows::window_frame_update(parent)
-                .is_some_and(|owner| owner.supports_composition_video());
-            #[cfg(feature = "e2e-test")]
-            let compose =
-                compose && std::env::var("SURTITLE_E2E_CHILD_VIDEO").as_deref() != Ok("1");
-            let public_render = compose && render::available(&lib)?;
-            let composition = (compose && !public_render)
-                .then(|| {
-                    lib.get::<AcquireSwapChain>(b"mpv_surtitle_acquire_d3d11_swapchain\0")
-                        .map(|symbol| *symbol)
-                        .context(
-                            "Bundled libmpv lacks the required owned composition swapchain bridge",
-                        )
-                })
-                .transpose()?;
-            let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
-            let child = CreateWindowExW(
-                0,
-                class.as_ptr(),
-                ptr::null(),
-                // The native child sits below GPUI's composition tree. Its
-                // ordered aperture reveals video while later UI stays above it.
-                WS_CHILD | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
-                0,
-                0,
-                1,
-                1,
-                parent as _,
-                ptr::null_mut(),
-                ptr::null_mut(),
-                ptr::null(),
+            ensure!(
+                render::available(&lib)?,
+                "Bundled libmpv requires client API 2.7 or later (2.x). Rebuild and prepare the native runtime."
             );
-            ensure!(!child.is_null(), "failed to create native video window");
+            let (parent, delegate_input, compose) = match host {
+                VideoHost::Native(hwnd) => (hwnd, false, false),
+                #[cfg(feature = "e2e-test")]
+                VideoHost::Child(hwnd) => (hwnd, true, false),
+                VideoHost::Texture(hwnd) => (hwnd, true, true),
+            };
+            let child = if compose {
+                None
+            } else {
+                let hwnd = CreateWindowExW(
+                    0,
+                    windows_sys::core::w!("STATIC"),
+                    ptr::null(),
+                    WS_CHILD | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
+                    0,
+                    0,
+                    1,
+                    1,
+                    parent as _,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    ptr::null(),
+                );
+                ensure!(!hwnd.is_null(), "failed to create native video window");
+                Some(VideoChild(hwnd))
+            };
             let handle = create();
             if handle.is_null() {
-                DestroyWindow(child);
                 bail!("mpv_create failed");
             }
             let mut settings = vec![
@@ -216,19 +215,22 @@ impl Mpv {
                 // Keep subtitle tracks decoded for selection and study import.
                 ("sub-visibility", "no".into()),
                 ("secondary-sub-visibility", "no".into()),
-                ("wid", (child as usize).to_string()),
-                ("vo", "gpu-next".into()),
-                ("gpu-api", "d3d11".into()),
                 ("hwdec", "auto-safe".into()),
-                ("force-window", "yes".into()),
                 ("pause", "yes".into()),
                 ("keep-open", "yes".into()),
                 ("idle", "yes".into()),
             ];
             let mut composition_size = [0, 0];
-            if compose {
-                // Keep this backing stable through companion-panel movement.
-                // The compositor uniformly fits its letterboxed video content.
+            if let Some(child) = &child {
+                settings.extend([
+                    ("wid", (child.0 as usize).to_string()),
+                    ("vo", "gpu-next".into()),
+                    ("gpu-api", "d3d11".into()),
+                    ("force-window", "yes".into()),
+                ]);
+            } else {
+                // Upper bound for the video render target. GPUI fits the
+                // letterboxed content into the viewport independently.
                 use windows_sys::Win32::Graphics::Gdi::*;
                 let monitor = MonitorFromWindow(parent as _, MONITOR_DEFAULTTONEAREST);
                 let mut info = MONITORINFO {
@@ -244,28 +246,13 @@ impl Mpv {
                     (1920, 1080)
                 };
                 composition_size = [width.max(1) as u32, height.max(1) as u32];
-                settings.retain(|(key, _)| *key != "wid");
-                if public_render {
-                    settings.retain(|(key, _)| !matches!(*key, "vo" | "gpu-api" | "force-window"));
-                    settings.push(("vo", "libmpv".into()));
-                    settings.push(("force-window", "no".into()));
-                } else {
-                    settings.extend([
-                        ("gpu-context", "d3d11".into()),
-                        ("d3d11-output-mode", "composition".into()),
-                        (
-                            "d3d11-composition-size",
-                            format!("{}x{}", composition_size[0], composition_size[1]),
-                        ),
-                    ]);
-                }
+                settings.extend([("vo", "libmpv".into()), ("force-window", "no".into())]);
             }
             for (key, value) in settings {
                 let (k, v) = (CString::new(key)?, CString::new(value.as_str())?);
                 let result = option(handle, k.as_ptr(), v.as_ptr());
                 if !accepts_mpv_option_result(key, &value, result) {
                     destroy(handle);
-                    DestroyWindow(child);
                     bail!(
                         "libmpv rejected required option {key}: {}",
                         describe_error(error_string, result)
@@ -287,7 +274,6 @@ impl Mpv {
                 );
                 if result < 0 {
                     destroy(handle);
-                    DestroyWindow(child);
                     bail!(
                         "libmpv rejected required E2E option {key}: {}",
                         describe_error(error_string, result)
@@ -297,19 +283,17 @@ impl Mpv {
             let result = init(handle);
             if result < 0 {
                 destroy(handle);
-                DestroyWindow(child);
                 bail!(
                     "libmpv initialization failed: {}",
                     describe_error(error_string, result)
                 );
             }
             let lib = Arc::new(lib);
-            let render = if public_render {
+            let render = if compose {
                 match render::Host::start(handle, lib.clone(), composition_size) {
                     Ok(host) => Some(host),
                     Err(error) => {
                         destroy(handle);
-                        DestroyWindow(child);
                         return Err(error);
                     }
                 }
@@ -320,10 +304,9 @@ impl Mpv {
                 _library: lib,
                 handle,
                 child,
-                placement: Arc::default(),
-                composition,
+                placement: Mutex::default(),
+                delegate_input,
                 render,
-                composition_size,
                 video_snapshot: Mutex::default(),
                 set,
                 command,
@@ -383,7 +366,7 @@ impl Mpv {
             if let Some(render) = &self.render {
                 render.retire();
             }
-            if self.uses_composition() {
+            if self.render.is_some() {
                 self.hide();
             }
         }
@@ -477,83 +460,49 @@ impl Mpv {
             value
         }
     }
-    pub fn bounds(&self, b: &Bounds, media_ready: bool) -> Result<()> {
-        input::set_blocked(self.child, b.input_blocked);
-        let epoch = {
+    pub(super) fn place_video(&self, bounds: &Bounds, ready: bool) -> Result<Option<video::Frame>> {
+        if let Some(child) = &self.child {
+            input::set_blocked(child.0, bounds.input_blocked);
             let mut placement = self.placement.lock().unwrap();
-            placement.epoch = placement.epoch.wrapping_add(1);
-            placement.epoch
-        };
-        // Keep GPUI's Rc/Weak handle local to this GUI-thread operation; Mpv is
-        // Send for serialized media commands, but GUI handles must not cross threads.
-        let frame_update =
-            unsafe { gpui_windows::window_frame_update(GetParent(self.child) as isize) };
-        if let Some(frame_update) = frame_update {
-            let shared_placement = self.placement.clone();
-            if self.uses_composition() {
-                let frame = self.composition_frame(b, media_ready);
-                self.placement
-                    .lock()
-                    .unwrap()
-                    .composition_active
-                    .store(frame.is_some(), Ordering::Release);
-                return frame_update.stage_composition_video(frame, false);
+            if self.delegate_input {
+                let aspect = self.video_snapshot.lock().unwrap().aspect;
+                place_video_window(
+                    child.0,
+                    &child_video_bounds(bounds, aspect),
+                    &mut placement.applied,
+                )?;
+            } else {
+                place_video_window(child.0, bounds, &mut placement.applied)?;
             }
-            let aspect = self
-                .video_snapshot
-                .lock()
-                .unwrap()
-                .value
-                .as_ref()
-                .map(|v| v.aspect);
-            let bounds = child_video_bounds(b, aspect);
-            let child = self.child as isize;
-            ensure!(
-                frame_update.stage(move || {
-                    apply_staged_video_geometry(child, epoch, &bounds, &shared_placement)
-                }),
-                "video parent window was destroyed"
-            );
-            Ok(())
-        } else {
-            // Standalone native consumers have no GPUI frame to join.
-            let mut placement = self.placement.lock().unwrap();
-            place_video_window(self.child, b, &mut placement.applied)
+            return Ok(None);
         }
+        let frame = self.composition_frame(bounds, ready);
+        if frame.is_none() {
+            self.hide();
+        }
+        Ok(frame)
     }
-    fn composition_frame(
-        &self,
-        bounds: &Bounds,
-        media_ready: bool,
-    ) -> Option<gpui_windows::CompositionVideoFrame> {
-        // Prepaint must not enter mpv's core lock: even a fast owned acquisition
-        // can wait behind a loop seek. Only clone the last event-owned snapshot.
+    fn composition_frame(&self, bounds: &Bounds, media_ready: bool) -> Option<video::Frame> {
+        // Prepaint only takes a snapshot. Entering mpv's core here can block on a seek.
         let viewport = regions::physical_bounds(bounds);
         if !media_ready || viewport[2] <= 0 || viewport[3] <= 0 {
             return None;
         }
-        let snapshot = self.video_snapshot.lock().unwrap().value.clone()?;
-        let clip = bounds.clip.as_ref().map(|clip| {
-            let mut clipped = bounds.clone();
-            clipped.x = clip.x;
-            clipped.y = clip.y;
-            clipped.width = clip.width;
-            clipped.height = clip.height;
-            regions::physical_bounds(&clipped)
-        });
-        Some(gpui_windows::CompositionVideoFrame {
-            surface: if let Some(render) = &self.render {
-                render.surface()?
-            } else {
-                snapshot.surface?
-            },
+        let aspect = self.video_snapshot.lock().unwrap().aspect?;
+        let render = self.render.as_ref()?;
+        render.resize([viewport[2] as u32, viewport[3] as u32]);
+        let surface = render.surface()?;
+        let active = self.placement.lock().unwrap().composition_active.clone();
+        active.store(true, Ordering::Release);
+        Some(video::Frame {
+            surface,
             viewport,
-            content_aspect: snapshot.aspect,
-            clip,
-            active: self.placement.lock().unwrap().composition_active.clone(),
+            content_aspect: aspect,
+            ready: render.ready(),
+            active,
         })
     }
-    fn refresh_video_snapshot(&self) -> Result<()> {
+    fn refresh_video_snapshot(&self) {
         // The pinned mpv emits VIDEO_RECONFIG for output dimensions, crop, PAR,
         // rotation and filter changes. FILE_LOADED also refreshes same-aspect VOs.
         // A force-window audio placeholder is not a selected video track.
@@ -578,52 +527,24 @@ impl Mpv {
                 aspect
             }
         });
-        let snapshot = if let Some(aspect) = aspect {
-            let surface = if let Some(acquire) = self.composition {
-                let mut pointer = ptr::null_mut();
-                let result = unsafe { acquire(self.handle, &mut pointer) };
-                if result == -10 {
-                    let mut cache = self.video_snapshot.lock().unwrap();
-                    cache.value = None;
-                    cache.dirty = true;
-                    return Ok(());
-                }
-                ensure!(
-                    result >= 0,
-                    "owned video swapchain acquisition failed: {}",
-                    describe_error(self.error_string, result)
-                );
-                Some(unsafe {
-                    gpui_windows::CompositionSwapChain::from_owned_raw(
-                        pointer,
-                        self._library.clone(),
-                        self.composition_size,
-                    )
-                }?)
-            } else {
-                None
-            };
-            Some(VideoSnapshot { aspect, surface })
-        } else {
-            None
-        };
         let mut cache = self.video_snapshot.lock().unwrap();
         if let Some(render) = &self.render {
-            if snapshot.is_some() && cache.playback_restarted {
+            if aspect.is_some() && cache.playback_restarted {
                 render.confirm();
-            } else if snapshot.is_none() && cache.value.is_some() {
+            } else if aspect.is_none() && cache.aspect.is_some() {
                 // Reselecting video in the same paused file need not produce a
                 // playback restart. Its retired surface still needs a new frame.
                 render.retire();
             }
         }
-        cache.value = snapshot;
+        cache.aspect = aspect;
         cache.dirty = false;
-        cache.refresh_failed = false;
-        Ok(())
     }
     pub fn on_surface_click(&self, callback: impl Fn() + Send + Sync + 'static) -> Result<()> {
-        input::install(self.child, std::sync::Arc::new(callback))
+        if let Some(child) = &self.child {
+            input::install_with_routing(child.0, Arc::new(callback), self.delegate_input)?;
+        }
+        Ok(())
     }
     #[cfg(all(test, feature = "e2e-test"))]
     pub(super) fn hold_file_load_for_test(&self, name: &str) -> Result<()> {
@@ -668,38 +589,25 @@ impl Mpv {
     }
     #[cfg(all(test, feature = "e2e-test"))]
     pub(super) fn surface_window(&self) -> windows_sys::Win32::Foundation::HWND {
-        self.child
+        self.child.as_ref().unwrap().0
     }
     pub fn hide(&self) {
-        let was_active = self.placement.lock().unwrap().invalidate(false);
-        // An unready Study canvas can call this on every prepaint. Repeated
-        // already-hidden calls must not create a perpetual frame request.
-        if self.uses_composition()
-            && was_active
-            && let Some(owner) =
-                unsafe { gpui_windows::window_frame_update(GetParent(self.child) as isize) }
-        {
-            // Detach on the owning GUI thread. The renderer-held COM reference
-            // also keeps the DLL loaded until its next matching submission.
-            let _ = owner.stage_composition_video(None, true);
-        }
-        unsafe {
-            ShowWindow(self.child, SW_HIDE);
+        self.placement.lock().unwrap().invalidate();
+        if let Some(child) = &self.child {
+            unsafe {
+                ShowWindow(child.0, SW_HIDE);
+            }
         }
     }
     pub fn visible(&self) -> bool {
-        if self.uses_composition() {
-            return self
-                .placement
-                .lock()
-                .unwrap()
-                .composition_active
-                .load(Ordering::Acquire);
+        if let Some(child) = &self.child {
+            return unsafe { IsWindowVisible(child.0) != 0 };
         }
-        unsafe { IsWindowVisible(self.child) != 0 }
-    }
-    fn uses_composition(&self) -> bool {
-        self.composition.is_some() || self.render.is_some()
+        self.placement
+            .lock()
+            .unwrap()
+            .composition_active
+            .load(Ordering::Acquire)
     }
     pub(super) fn take_render_failure(&self) -> Option<String> {
         self.render.as_ref().and_then(render::Host::take_failure)
@@ -783,17 +691,8 @@ impl Mpv {
             }
         }
         if drained && self.video_snapshot.lock().unwrap().dirty {
-            if let Err(error) = self.refresh_video_snapshot() {
-                let mut cache = self.video_snapshot.lock().unwrap();
-                cache.value = None;
-                if !cache.refresh_failed {
-                    eprintln!("Could not refresh native video composition: {error:#}");
-                }
-                cache.refresh_failed = true;
-                drop(cache);
-                self.hide();
-            }
-            if self.video_snapshot.lock().unwrap().value.is_none() {
+            self.refresh_video_snapshot();
+            if self.video_snapshot.lock().unwrap().aspect.is_none() {
                 self.hide();
             }
         }
@@ -949,8 +848,6 @@ fn describe_error(error_string: ErrorString, code: i32) -> String {
 }
 #[derive(Default)]
 struct SurfacePlacement {
-    epoch: u64,
-    retired: bool,
     applied: Option<AppliedGeometry>,
     composition_active: Arc<AtomicBool>,
 }
@@ -1048,19 +945,13 @@ fn child_video_bounds(viewport: &Bounds, aspect: Option<f64>) -> Bounds {
     fitted
 }
 impl SurfacePlacement {
-    /// Returns whether hiding needs a new composition submission. An already
-    /// inactive generation must not re-arm the owner's frame demand.
-    fn invalidate(&mut self, retired: bool) -> bool {
-        let was_active = self.composition_active.load(Ordering::Acquire);
-        self.epoch = self.epoch.wrapping_add(1);
-        self.retired |= retired;
+    fn invalidate(&mut self) -> bool {
         self.applied = None;
-        self.composition_active.store(false, Ordering::Release);
-        self.composition_active = Arc::default();
+        let was_active = self.composition_active.swap(false, Ordering::AcqRel);
+        if was_active {
+            self.composition_active = Arc::default();
+        }
         was_active
-    }
-    fn accepts(&self, epoch: u64) -> bool {
-        !self.retired && self.epoch == epoch
     }
 }
 
@@ -1139,64 +1030,13 @@ fn apply_video_geometry_with(
     Ok(())
 }
 
-fn apply_staged_video_geometry(
-    child: isize,
-    epoch: u64,
-    bounds: &Bounds,
-    shared_placement: &Arc<Mutex<SurfacePlacement>>,
-) -> Result<Option<gpui_windows::FrameUpdateRollback>> {
-    let mut placement = shared_placement.lock().unwrap();
-    if !placement.accepts(epoch) {
-        return Ok(None);
-    }
-    let previous = placement.applied.clone();
-    if let Err(error) = place_video_window(child as _, bounds, &mut placement.applied) {
-        drop(placement);
-        rollback_video_window(child as _, epoch, previous, shared_placement);
-        return Err(error);
-    }
-    drop(placement);
-    let placement = shared_placement.clone();
-    Ok(Some(Box::new(move || {
-        rollback_video_window(child as _, epoch, previous, &placement)
-    })))
-}
-
-fn rollback_video_window(
-    child: windows_sys::Win32::Foundation::HWND,
-    epoch: u64,
-    previous: Option<AppliedGeometry>,
-    placement: &Mutex<SurfacePlacement>,
-) {
-    let mut placement = placement.lock().unwrap();
-    if !placement.accepts(epoch) {
-        return;
-    }
-    if let Some(previous) = previous {
-        if let Err(error) = apply_video_geometry(child, previous, &mut placement.applied) {
-            placement.applied = None;
-            eprintln!("video frame geometry rollback failed: {error:#}");
-        }
-    } else {
-        // No accepted geometry exists yet. Do not expose an initial native
-        // surface against a parent frame that failed to submit.
-        unsafe {
-            ShowWindow(child, SW_HIDE);
-        }
-        placement.applied = None;
-    }
-}
-
 impl Drop for Mpv {
     fn drop(&mut self) {
         self.hide();
-        // A queued closure must never touch a recycled child HWND.
-        self.placement.lock().unwrap().invalidate(true);
         // Join teardown of the render context before destroying the playback core.
         drop(self.render.take());
         unsafe {
             (self.destroy)(self.handle);
-            DestroyWindow(self.child);
         }
     }
 }
@@ -1209,18 +1049,18 @@ mod surface_tests {
     fn repeated_unready_prepaint_hides_settle_without_reviving_old_content() {
         let mut placement = SurfacePlacement::default();
         assert!(
-            !placement.invalidate(false),
+            !placement.invalidate(),
             "initially hidden needs no submission"
         );
         placement.composition_active.store(true, Ordering::Release);
         let outgoing = placement.composition_active.clone();
         assert!(
-            placement.invalidate(false),
+            placement.invalidate(),
             "visible content needs one detach submission"
         );
         for _ in 0..120 {
             assert!(
-                !placement.invalidate(false),
+                !placement.invalidate(),
                 "an unready canvas must not keep requesting frames"
             );
         }
@@ -1229,8 +1069,8 @@ mod surface_tests {
             !outgoing.load(Ordering::Acquire),
             "new content cannot reactivate the retired generation"
         );
-        assert!(placement.invalidate(true));
-        assert!(!placement.invalidate(true));
+        assert!(placement.invalidate());
+        assert!(!placement.invalidate());
     }
 
     fn viewport(width: f64) -> Bounds {
@@ -1397,12 +1237,11 @@ mod surface_tests {
     }
 
     #[test]
-    fn staged_native_geometry_rolls_back_and_cannot_reappear_after_hide_or_destroy() {
+    fn partial_native_geometry_failure_invalidates_the_cached_region() {
         unsafe {
-            let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
             let child = CreateWindowExW(
                 0,
-                class.as_ptr(),
+                windows_sys::core::w!("STATIC"),
                 ptr::null(),
                 WS_POPUP,
                 10,
@@ -1460,42 +1299,17 @@ mod surface_tests {
                 !region_has_right_half(),
                 "first native mutation took effect"
             );
-            rollback_video_window(child, 0, previous, &placement);
+            apply_video_geometry(
+                child,
+                previous.unwrap(),
+                &mut placement.lock().unwrap().applied,
+            )
+            .unwrap();
             assert!(
                 region_has_right_half(),
-                "rollback must not trust the stale region cache"
+                "retry must restore the actual window region"
             );
-            bounds.clip = None;
-            let rollback = apply_staged_video_geometry(child as isize, 0, &bounds, &placement)
-                .unwrap()
-                .unwrap();
-            let width = || {
-                let mut rect = windows_sys::Win32::Foundation::RECT::default();
-                assert_ne!(GetWindowRect(child, &mut rect), 0);
-                rect.right - rect.left
-            };
-            assert_eq!(width(), 150);
-            rollback();
-            assert_eq!(width(), 100);
-            let late_rollback = apply_staged_video_geometry(child as isize, 0, &bounds, &placement)
-                .unwrap()
-                .unwrap();
-            placement.lock().unwrap().invalidate(false);
-            ShowWindow(child, SW_HIDE);
-            late_rollback();
-            assert_eq!(IsWindowVisible(child), 0);
-            assert!(
-                apply_staged_video_geometry(child as isize, 0, &bounds, &placement)
-                    .unwrap()
-                    .is_none()
-            );
-            placement.lock().unwrap().invalidate(true);
             DestroyWindow(child);
-            assert!(
-                apply_staged_video_geometry(child as isize, 2, &bounds, &placement)
-                    .unwrap()
-                    .is_none()
-            );
         }
     }
 

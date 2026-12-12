@@ -640,27 +640,13 @@ fn review_and_cards_source_jumps_record_study_target(cx: &mut TestAppContext) {
         let editors = cx.update(|app| {
             app.new(|cx| super::super::editors::EditorRegistry::new(backend.clone(), cx))
         });
-        let window = cx.update(|app| {
-            gpui_kit::open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(Bounds {
-                        origin: Default::default(),
-                        size: size(px(1280.), px(900.)),
-                    })),
-                    ..Default::default()
-                },
-                app,
-                |window, app| {
-                    let s = session.clone();
-                    let e = editors.clone();
-                    let sources = harness.view.read(app).sources.clone();
-                    app.new(|cx| {
-                        super::super::cards::CardsView::new(s, e, sources, review_mode, window, cx)
-                    })
-                },
-            )
-            .unwrap()
-            .0
+        let (window, _) = open_test_window(cx, size(px(1280.), px(900.)), |window, app| {
+            let s = session.clone();
+            let e = editors.clone();
+            let sources = harness.view.read(app).sources.clone();
+            app.new(|cx| {
+                super::super::cards::CardsView::new(s, e, sources, review_mode, window, cx)
+            })
         });
         if review_mode {
             harness.wait_window(cx, window, "review-source visible", |window| {

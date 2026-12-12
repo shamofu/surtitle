@@ -1319,7 +1319,6 @@ impl ReviewDialog {
                         value: None,
                         start_ms: Some(start),
                         end_ms: Some(end),
-                        bounds: None,
                         track_kind: None,
                     },
                 )

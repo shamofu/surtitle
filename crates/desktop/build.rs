@@ -13,22 +13,23 @@ fn main() {
             .expect("crates/desktop must live two levels below repository root")
             .join("packaging");
         let rc_file = packaging.join("surtitle.rc");
-        let ico_file = packaging.join("surtitle.ico");
-        println!("cargo:rerun-if-changed={}", rc_file.display());
-        println!("cargo:rerun-if-changed={}", ico_file.display());
-        embed_resource::compile_for(
+        for file in ["surtitle.rc", "surtitle.ico", "surtitle.manifest"] {
+            println!("cargo:rerun-if-changed={}", packaging.join(file).display());
+        }
+        // Both surtitle.exe and the native_host example run GPUI.
+        embed_resource::compile_for_everything(
             &rc_file,
-            ["surtitle"],
             embed_resource::ParamsIncludeDirs([&packaging]),
         )
         .manifest_required()
-        .expect("Failed to compile Windows icon resource for surtitle.exe");
+        .expect("Failed to compile Windows icon and application manifest");
 
         if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
             // GPUI's unoptimized view construction needs more than the PE linker's
             // default 1 MiB main-thread stack. Reserve virtual space; pages are
             // committed only as used. Worker stacks keep their runtime defaults.
             println!("cargo:rustc-link-arg-bin=surtitle=/STACK:8388608");
+            println!("cargo:rustc-link-arg-examples=/STACK:8388608");
         }
     }
 }

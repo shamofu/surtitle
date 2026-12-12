@@ -3,8 +3,9 @@ use anyhow::{Context, Result, ensure};
 use image::RgbaImage;
 use windows::{
     Win32::{
-        Foundation::RECT,
+        Foundation::{HMODULE, RECT},
         Graphics::{
+            Direct3D::D3D_DRIVER_TYPE_UNKNOWN,
             Direct3D11::*,
             Dxgi::{Common::*, *},
         },
@@ -131,5 +132,45 @@ impl DesktopCrop {
             pixel.0[3] = 255;
         }
         Ok(image)
+    }
+}
+
+pub(crate) struct CaptureDevice {
+    pub(crate) adapter: IDXGIAdapter1,
+    pub(crate) device: ID3D11Device,
+    pub(crate) device_context: ID3D11DeviceContext,
+}
+
+impl CaptureDevice {
+    pub(crate) fn for_monitor(monitor: windows::Win32::Graphics::Gdi::HMONITOR) -> Result<Self> {
+        // Desktop Duplication requires a device on the adapter driving the monitor.
+        unsafe {
+            let factory: IDXGIFactory1 = CreateDXGIFactory1()?;
+            let adapter = (0..)
+                .map_while(|i| factory.EnumAdapters1(i).ok())
+                .find(|adapter| {
+                    (0..)
+                        .map_while(|i| adapter.EnumOutputs(i).ok())
+                        .any(|o| o.GetDesc().is_ok_and(|d| d.Monitor == monitor))
+                })
+                .context("no DXGI adapter for fixture monitor")?;
+            let (mut device, mut context) = (None, None);
+            D3D11CreateDevice(
+                &adapter,
+                D3D_DRIVER_TYPE_UNKNOWN,
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                Some(&mut context),
+            )?;
+            Ok(Self {
+                adapter,
+                device: device.context("missing capture device")?,
+                device_context: context.context("missing capture context")?,
+            })
+        }
     }
 }

@@ -33,17 +33,12 @@ fn snapshot_player() -> Mpv {
         let option: Set = *library.get(b"mpv_set_option_string\0").unwrap();
         let handle = create();
         assert!(!handle.is_null());
-        let public = render::available(&library).unwrap();
+        assert!(render::available(&library).unwrap());
         let mut player = Mpv {
             handle,
-            child: ptr::null_mut(),
-            placement: Arc::default(),
-            composition: (!public).then(|| {
-                *library
-                    .get(b"mpv_surtitle_acquire_d3d11_swapchain\0")
-                    .unwrap()
-            }),
-            composition_size: [160, 90],
+            child: None,
+            placement: Mutex::default(),
+            delegate_input: true,
             render: None,
             video_snapshot: Mutex::default(),
             set: *library.get(b"mpv_set_property_string\0").unwrap(),
@@ -61,29 +56,15 @@ fn snapshot_player() -> Mpv {
             ("config", "no"),
             ("load-scripts", "no"),
             ("ao", "null"),
-            ("vo", "gpu-next"),
-            ("gpu-api", "d3d11"),
-            ("gpu-context", "d3d11"),
+            ("vo", "libmpv"),
             ("hwdec", "no"),
-            ("d3d11-output-mode", "composition"),
-            ("d3d11-composition-size", "160x90"),
             ("idle", "yes"),
             ("keep-open", "yes"),
             ("pause", "yes"),
-            ("force-window", "yes"),
+            ("force-window", "no"),
         ] {
             if key == "hwdec" && std::env::var("SURTITLE_E2E_REAL_RENDERER").as_deref() == Ok("1") {
                 value = "auto-safe";
-            }
-            if public {
-                match key {
-                    "vo" => value = "libmpv",
-                    "force-window" => value = "no",
-                    "gpu-api" | "gpu-context" | "d3d11-output-mode" | "d3d11-composition-size" => {
-                        continue;
-                    }
-                    _ => (),
-                }
             }
             assert!(
                 accepts_mpv_option_result(
@@ -99,7 +80,7 @@ fn snapshot_player() -> Mpv {
             );
         }
         assert!(initialize(handle) >= 0);
-        if public {
+        {
             let runtime = crate::runtime::test_runtime();
             let _entered = runtime.enter();
             player.render =
@@ -208,13 +189,7 @@ fn wait_snapshot_until(player: &Mpv, aspect: Option<f64>, applied: impl Fn() -> 
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         player.drain_events();
-        let actual = player
-            .video_snapshot
-            .lock()
-            .unwrap()
-            .value
-            .as_ref()
-            .map(|v| v.aspect);
+        let actual = player.video_snapshot.lock().unwrap().aspect;
         if match (actual, aspect) {
             (Some(a), Some(b)) => {
                 (a - b).abs() < 0.0001
@@ -249,7 +224,7 @@ fn wait_snapshot_until(player: &Mpv, aspect: Option<f64>, applied: impl Fn() -> 
 }
 
 #[test]
-#[ignore = "requires prepared patched native resources and a D3D11 adapter"]
+#[ignore = "requires prepared native resources and a D3D11 adapter"]
 fn composition_snapshot_follows_reconfiguration_without_prepaint_core_calls() {
     let fixture = tempfile::tempdir().unwrap();
     let path = fixture.path().join("snapshot.y4m");
@@ -293,17 +268,9 @@ fn composition_snapshot_follows_reconfiguration_without_prepaint_core_calls() {
         CALLS.fetch_add(1, Ordering::Relaxed);
         -10
     }
-    unsafe extern "C" fn forbidden_acquire(_: Handle, _: *mut *mut c_void) -> i32 {
-        CALLS.fetch_add(1, Ordering::Relaxed);
-        -10
-    }
-    unsafe extern "C" fn failed_acquire(_: Handle, _: *mut *mut c_void) -> i32 {
-        -3
-    }
-    let original = (player.get_string, player.get, player.composition);
+    let original = (player.get_string, player.get);
     player.get_string = forbidden_string;
     player.get = forbidden_get;
-    player.composition = Some(forbidden_acquire);
     CALLS.store(0, Ordering::Relaxed);
     for width in 160..400 {
         let mut next = bounds.clone();
@@ -318,11 +285,12 @@ fn composition_snapshot_follows_reconfiguration_without_prepaint_core_calls() {
         0,
         "geometry-only frames must never enter mpv"
     );
-    (player.get_string, player.get, player.composition) = original;
+    (player.get_string, player.get) = original;
 
     // Exercise the real drain with a valid live VO, including a batch cap whose
     // unseen trailing END_FILE must supersede all earlier reconfig events.
-    if let Some(render) = &player.render {
+    {
+        let render = player.render.as_ref().unwrap();
         let original = player.composition_frame(&bounds, true).unwrap();
         original.active.store(true, Ordering::Release);
         render.simulate_device_removal();
@@ -344,76 +312,32 @@ fn composition_snapshot_follows_reconfiguration_without_prepaint_core_calls() {
         player.drain_events();
         player.wait = wait;
         wait_snapshot(&player, Some(16. / 9.));
-    } else {
-        let wait = player.wait;
-        player.wait = queued_event;
-        queue_events([8, 17, 7]);
-        player.drain_events();
-        assert!(player.composition_frame(&bounds, true).is_none());
-        queue_events([7, 6, 8, 17]);
-        player.drain_events();
-        assert!(player.composition_frame(&bounds, true).is_some());
-        queue_events([8, 6]);
-        player.drain_events();
-        assert!(player.composition_frame(&bounds, true).is_none());
-        queue_events([17]);
-        player.drain_events();
-        assert!(player.composition_frame(&bounds, true).is_some());
-        player.get_string = forbidden_string;
-        player.get = forbidden_get;
-        player.composition = Some(forbidden_acquire);
-        CALLS.store(0, Ordering::Relaxed);
-        queue_events(std::iter::repeat_n(17, 128).chain([7]));
-        player.drain_events();
-        assert_eq!(
-            CALLS.load(Ordering::Relaxed),
-            0,
-            "partial drain must defer refresh"
-        );
-        player.drain_events();
-        assert!(player.composition_frame(&bounds, true).is_none());
-        assert_eq!(
-            CALLS.load(Ordering::Relaxed),
-            0,
-            "trailing END_FILE cancels stale refresh"
-        );
-        (player.get_string, player.get, player.composition) = original;
-        queue_events([17]);
-        player.drain_events();
-        let before_overflow = player.composition_frame(&bounds, true).unwrap();
-        before_overflow.active.store(true, Ordering::Release);
-        queue_events([24]);
-        player.drain_events();
-        assert!(!before_overflow.active.load(Ordering::Acquire));
-        assert!(
-            player.composition_frame(&bounds, true).is_some(),
-            "overflow repairs current media"
-        );
-        player.composition = Some(forbidden_acquire);
-        queue_events([17]);
-        player.drain_events();
-        assert!(player.composition_frame(&bounds, true).is_none());
-        assert!(player.video_snapshot.lock().unwrap().dirty);
-        player.composition = original.2;
-        player.drain_events();
-        assert!(
-            player.composition_frame(&bounds, true).is_some(),
-            "unavailable VO retries on the existing poll without another event"
-        );
-        player.composition = Some(failed_acquire);
-        queue_events([8]);
-        player.drain_events();
-        assert!(player.composition_frame(&bounds, true).is_none());
-        assert!(player.video_snapshot.lock().unwrap().dirty);
-        player.composition = original.2;
-        player.drain_events();
-        assert!(
-            player.composition_frame(&bounds, true).is_some(),
-            "acquisition error cannot leave stale content or strand a loaded same-aspect source"
-        );
-        player.wait = wait;
     }
-
+    let wait = player.wait;
+    player.wait = queued_event;
+    player.get_string = forbidden_string;
+    player.get = forbidden_get;
+    CALLS.store(0, Ordering::Relaxed);
+    queue_events(std::iter::repeat_n(17, 128).chain([7]));
+    player.drain_events();
+    assert_eq!(
+        CALLS.load(Ordering::Relaxed),
+        0,
+        "partial drain must defer refresh"
+    );
+    player.drain_events();
+    assert!(player.composition_frame(&bounds, true).is_none());
+    assert_eq!(
+        CALLS.load(Ordering::Relaxed),
+        0,
+        "trailing END_FILE cancels stale refresh"
+    );
+    (player.get_string, player.get) = original;
+    player.wait = wait;
+    player
+        .command(&["loadfile", path.to_str().unwrap()])
+        .unwrap();
+    wait_snapshot(&player, Some(16. / 9.));
     player.set("video-rotate", "90").unwrap();
     wait_snapshot(&player, Some(9. / 16.));
     player.set("video-rotate", "270").unwrap();
@@ -451,18 +375,9 @@ fn composition_snapshot_follows_reconfiguration_without_prepaint_core_calls() {
     player.set("pause", "yes").unwrap();
     player.command(&["stop"]).unwrap();
     assert!(player.composition_frame(&bounds, true).is_none());
-    old.surface.validate_reference().unwrap();
+    assert_eq!(old.surface.bytes.len(), 160 * 90 * 4);
     player.set("vo", "null").unwrap();
-    player
-        .set(
-            "vo",
-            if player.render.is_some() {
-                "libmpv"
-            } else {
-                "gpu-next"
-            },
-        )
-        .unwrap();
+    player.set("vo", "libmpv").unwrap();
     player
         .command(&["loadfile", path.to_str().unwrap()])
         .unwrap();
@@ -526,205 +441,72 @@ fn composition_snapshot_follows_reconfiguration_without_prepaint_core_calls() {
     assert!(player.composition_frame(&bounds, true).is_none());
 }
 
-/// Exercises the packaged bridge itself, not the unsafe public raw property.
 #[test]
-#[ignore = "requires prepared patched native resources and a D3D11 adapter"]
-fn owned_composition_swapchain_survives_stop_reconfigure_and_player_destruction() {
-    let resources = std::env::var_os("SURTITLE_RESOURCE_DIR").expect("SURTITLE_RESOURCE_DIR");
-    let path = Path::new(&resources).join("native/mpv-2.dll");
-    let library: Library = unsafe {
-        libloading::os::windows::Library::load_with_flags(
-            &path,
-            LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32,
-        )
-        .unwrap()
-        .into()
-    };
-    let library = Arc::new(library);
-    let weak_library = Arc::downgrade(&library);
-    unsafe {
-        if render::available(&library).unwrap() {
-            let fixture = tempfile::tempdir().unwrap();
-            let source = fixture.path().join("render-lifetime.y4m");
-            let mut bytes = b"YUV4MPEG2 W32 H18 F30:1 Ip A1:1 C420jpeg\nFRAME\n".to_vec();
-            bytes.extend(std::iter::repeat_n(128u8, 32 * 18 * 3 / 2));
-            std::fs::write(&source, bytes).unwrap();
-            let mut player = snapshot_player();
-            let render = player.render.as_ref().unwrap();
-            render.confirm();
-            let deadline = Instant::now() + Duration::from_millis(250);
-            while Instant::now() < deadline {
-                assert!(
-                    render.surface().is_none(),
-                    "an idle context published a blank redraw"
-                );
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            render.retire();
-            for load in 0..2 {
-                player
-                    .command(&["loadfile", source.to_str().unwrap()])
-                    .unwrap();
-                assert!(player.render.as_ref().unwrap().surface().is_none());
-                if load == 0 {
-                    // Let paused playback reach its real first restart before
-                    // the GUI processes any events or authorizes publication.
-                    let wait = player.wait;
-                    let deadline = Instant::now() + Duration::from_secs(5);
-                    let mut events = Vec::new();
-                    loop {
-                        let id = (*wait(player.handle, 0.02)).event_id;
-                        if id != 0 {
-                            events.push(id);
-                        }
-                        if id == 21 {
-                            break;
-                        }
-                        assert!(Instant::now() < deadline, "paused video never restarted");
-                    }
-                    assert!(player.render.as_ref().unwrap().surface().is_none());
-                    queue_events(events);
-                    player.wait = queued_event;
-                    player.drain_events();
-                    player.wait = wait;
-                }
-                wait_snapshot(&player, Some(16. / 9.));
-                let owned = player.render.as_ref().unwrap().surface().unwrap();
-                player.command(&["stop"]).unwrap();
-                assert!(player.render.as_ref().unwrap().surface().is_none());
-                owned.validate_reference().unwrap();
-            }
-            player
-                .command(&["loadfile", source.to_str().unwrap()])
-                .unwrap();
-            wait_snapshot(&player, Some(16. / 9.));
-            let owned = player.render.as_ref().unwrap().surface().unwrap();
-            let lifetime = Arc::downgrade(&player._library);
-            drop(player);
-            owned.validate_reference().unwrap();
-            assert!(lifetime.upgrade().is_some());
-            drop(owned);
-            assert!(lifetime.upgrade().is_none());
-            return;
-        }
-        let create: Create = *library.get(b"mpv_create\0").unwrap();
-        let initialize: Init = *library.get(b"mpv_initialize\0").unwrap();
-        let option: Set = *library.get(b"mpv_set_option_string\0").unwrap();
-        let property: Set = *library.get(b"mpv_set_property_string\0").unwrap();
-        let command: Command = *library.get(b"mpv_command\0").unwrap();
-        let destroy: Destroy = *library.get(b"mpv_terminate_destroy\0").unwrap();
-        let wait: Wait = *library.get(b"mpv_wait_event\0").unwrap();
-        let acquire: AcquireSwapChain = *library
-            .get(b"mpv_surtitle_acquire_d3d11_swapchain\0")
-            .unwrap();
-        let handle = create();
-        assert!(!handle.is_null());
-        struct PlayerGuard(Handle, Destroy);
-        impl Drop for PlayerGuard {
-            fn drop(&mut self) {
-                unsafe { (self.1)(self.0) }
-            }
-        }
-        let player = PlayerGuard(handle, destroy);
-        for (key, value) in [
-            ("config", "no"),
-            ("load-scripts", "no"),
-            ("ao", "null"),
-            ("vo", "gpu-next"),
-            ("gpu-api", "d3d11"),
-            ("gpu-context", "d3d11"),
-            ("hwdec", "no"),
-            ("d3d11-output-mode", "composition"),
-            ("d3d11-composition-size", "160x90"),
-            ("idle", "yes"),
-            ("keep-open", "yes"),
-            ("pause", "yes"),
-        ] {
-            assert!(
-                accepts_mpv_option_result(
-                    key,
-                    value,
-                    option(
-                        handle,
-                        CString::new(key).unwrap().as_ptr(),
-                        CString::new(value).unwrap().as_ptr()
-                    )
-                ),
-                "{key}"
-            );
-        }
-        assert!(initialize(handle) >= 0);
-        let run = |arguments: &[&str]| {
-            let values: Vec<_> = arguments
-                .iter()
-                .map(|v| CString::new(*v).unwrap())
-                .collect();
-            let mut pointers: Vec<_> = values.iter().map(|v| v.as_ptr()).collect();
-            pointers.push(ptr::null());
-            assert!(command(handle, pointers.as_ptr()) >= 0, "{arguments:?}");
-        };
-        // A tiny raw Y4M input needs no encoder, network, or external fixture.
-        let fixture = tempfile::tempdir().unwrap();
-        let video_path = fixture.path().join("bridge-lifetime.y4m");
-        let mut video = b"YUV4MPEG2 W32 H18 F30:1 Ip A1:1 C420jpeg\n".to_vec();
-        for _ in 0..4 {
-            video.extend_from_slice(b"FRAME\n");
-            video.extend(std::iter::repeat_n(128u8, 32 * 18 * 3 / 2));
-        }
-        std::fs::write(&video_path, video).unwrap();
-        let acquire_ready = || {
-            let deadline = Instant::now() + Duration::from_secs(10);
-            loop {
-                let mut pointer = ptr::null_mut();
-                let result = acquire(handle, &mut pointer);
-                if result == 0 {
-                    let identity = pointer as usize;
-                    let owned = gpui_windows::CompositionSwapChain::from_owned_raw(
-                        pointer,
-                        library.clone(),
-                        [160, 90],
-                    )
-                    .unwrap();
-                    return (identity, owned);
-                }
-                assert!(pointer.is_null());
-                assert_eq!(result, -10);
-                assert!(
-                    Instant::now() < deadline,
-                    "composition VO never became ready"
-                );
-                wait(handle, 0.01);
-            }
-        };
-        run(&["loadfile", video_path.to_str().unwrap()]);
-        let (first_identity, first) = acquire_ready();
-        first.validate_reference().unwrap();
-        run(&["stop"]);
-        first.validate_reference().unwrap();
-        // Force VO recreation while retaining the previously acquired object.
-        assert!(property(handle, c"vo".as_ptr(), c"null".as_ptr()) >= 0);
-        assert!(property(handle, c"vo".as_ptr(), c"gpu-next".as_ptr()) >= 0);
-        run(&["loadfile", video_path.to_str().unwrap()]);
-        let (second_identity, second) = acquire_ready();
-        assert_ne!(
-            first_identity, second_identity,
-            "VO recreation must rebind a fresh live swapchain while the previous owned reference stays valid"
-        );
-        second.validate_reference().unwrap();
-        run(&["stop"]);
-        drop(player);
-        first.validate_reference().unwrap();
-        second.validate_reference().unwrap();
-        drop(library);
+#[ignore = "requires prepared native resources and a D3D11 adapter"]
+fn only_confirmed_frames_are_published_and_owned_pixels_survive_player_destruction() {
+    let fixture = tempfile::tempdir().unwrap();
+    let source = fixture.path().join("render-lifetime.y4m");
+    let mut bytes = b"YUV4MPEG2 W32 H18 F30:1 Ip A1:1 C420jpeg\nFRAME\n".to_vec();
+    bytes.extend(std::iter::repeat_n(128u8, 32 * 18 * 3 / 2));
+    std::fs::write(&source, bytes).unwrap();
+    let mut player = snapshot_player();
+    let render = player.render.as_ref().unwrap();
+    render.confirm();
+    let deadline = Instant::now() + Duration::from_millis(250);
+    while Instant::now() < deadline {
         assert!(
-            weak_library.upgrade().is_some(),
-            "COM owners retain the native library"
+            render.surface().is_none(),
+            "an idle context published a blank redraw"
         );
-        drop(first);
-        drop(second);
-        assert!(
-            weak_library.upgrade().is_none(),
-            "last COM owner releases the native library"
-        );
+        std::thread::sleep(Duration::from_millis(5));
     }
+    render.retire();
+    for load in 0..2 {
+        player
+            .command(&["loadfile", source.to_str().unwrap()])
+            .unwrap();
+        assert!(player.render.as_ref().unwrap().surface().is_none());
+        if load == 0 {
+            // Let paused playback reach its real first restart before
+            // the GUI processes any events or authorizes publication.
+            let wait = player.wait;
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut events = Vec::new();
+            loop {
+                let id = unsafe { (*wait(player.handle, 0.02)).event_id };
+                if id != 0 {
+                    events.push(id);
+                }
+                if id == 21 {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "paused video never restarted");
+            }
+            assert!(player.render.as_ref().unwrap().surface().is_none());
+            queue_events(events);
+            player.wait = queued_event;
+            player.drain_events();
+            player.wait = wait;
+        }
+        wait_snapshot(&player, Some(16. / 9.));
+        let owned = player.render.as_ref().unwrap().surface().unwrap();
+        player.command(&["stop"]).unwrap();
+        assert!(player.render.as_ref().unwrap().surface().is_none());
+        assert_eq!(owned.bytes.len(), 160 * 90 * 4);
+    }
+    player
+        .command(&["loadfile", source.to_str().unwrap()])
+        .unwrap();
+    wait_snapshot(&player, Some(16. / 9.));
+    let owned = player.render.as_ref().unwrap().surface().unwrap();
+    let render = player.render.as_ref().unwrap();
+    render.resize([64, 36]);
+    wait_snapshot_until(&player, Some(16. / 9.), || {
+        render.surface().is_some_and(|frame| frame.size == [80, 45])
+    });
+    assert_eq!(player.string("pause").as_deref(), Some("yes"));
+    let lifetime = Arc::downgrade(&player._library);
+    drop(player);
+    assert_eq!(owned.bytes.len(), 160 * 90 * 4);
+    assert!(lifetime.upgrade().is_none());
 }

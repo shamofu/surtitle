@@ -18,18 +18,12 @@ struct SurfaceInput {
 
 /// Only our GUI-thread host is subclassed. In wid mode mpv creates a disabled
 /// child on its own thread, so Windows routes its mouse input to this host.
-pub(super) fn install(hwnd: HWND, click: Arc<dyn Fn() + Send + Sync>) -> Result<()> {
-    let parent = unsafe { GetParent(hwnd) };
-    // A composition-backed GPUI owner paints controls above this HWND. Its
-    // hitboxes must also receive input there, including while child geometry
-    // still covers part of a moving panel. Standalone native owners retain the
-    // native callback and capture behavior.
-    let delegate_input = !parent.is_null()
-        && unsafe { gpui_windows::window_frame_update(parent as isize) }.is_some();
-    install_with_routing(hwnd, click, delegate_input)
+#[cfg(test)]
+fn install(hwnd: HWND, click: Arc<dyn Fn() + Send + Sync>) -> Result<()> {
+    install_with_routing(hwnd, click, false)
 }
 
-fn install_with_routing(
+pub(super) fn install_with_routing(
     hwnd: HWND,
     click: Arc<dyn Fn() + Send + Sync>,
     delegate_input: bool,

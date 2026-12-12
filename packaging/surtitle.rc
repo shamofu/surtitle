@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Keep numeric resource ID 1 so Windows Explorer, shortcuts, DisplayIcon, and
-// GPUI's Windows backend (LoadImageW(..., PCWSTR(1 as _), IMAGE_ICON, ...))
-// resolve the same icon. Do not define RT_MANIFEST here; gpui-pre embeds it.
+// Windows and GPUI both load the application icon by numeric ID 1.
 1 ICON "surtitle.ico"
+// RT_MANIFEST (24) is supplied by the host when building with gpui-kit.
+1 24 "surtitle.manifest"

@@ -5,7 +5,7 @@
   "components": [
     {
       "id": "libmpv",
-      "version": "0.41.0-surtitle-ffmpeg-9.0.2-20261011",
+      "version": "6a981983120a7008d206bfd754837749ab8ea128",
       "provider": "Surtitle source build in isolated Linux container (MinGW x64)",
       "archiveUrl": null,
       "archiveFile": null,
