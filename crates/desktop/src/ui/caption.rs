@@ -95,6 +95,7 @@ pub(crate) struct TitleBarProps<'a> {
     pub navigation_focus: &'a [FocusHandle; 4],
     pub activity_focus: &'a FocusHandle,
     pub theme_focus: &'a FocusHandle,
+    pub(super) notifications: &'a Entity<super::toasts::Notifications>,
     pub activity: TitleBarActivity,
     pub back_to_study: Option<(String, String)>,
     pub more_menu: Option<Entity<PopupMenu>>,
@@ -204,20 +205,6 @@ impl TitleBarRow {
             window,
             cx,
         );
-        let drag_spacer = div()
-            .id("title-bar-drag")
-            .test_support()
-            .accessibility_id("title-bar-drag")
-            .h_full()
-            .flex_1()
-            .min_w(px(16.))
-            .role(Role::TitleBar)
-            .window_control_area(WindowControlArea::Drag)
-            .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                // Dragging the title bar moves the window and must not begin a
-                // window-level text selection that tracks pointer release later.
-                GlobalState::suppress_text_selection(cx);
-            });
         let utility_cluster = style::row()
             .flex_shrink_0()
             .gap(px(if narrow { 4. } else { 8. }))
@@ -297,19 +284,23 @@ impl TitleBarRow {
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(if icon_resume {
-                6.
-            } else if narrow {
-                8.
-            } else {
-                14.
-            }))
+            .gap(px(if narrow { 2. } else { 8. }))
             .border_b_1()
             .border_color(surfaces.flyout_border)
             .bg(surfaces.flyout)
+            .capture_any_mouse_down(|event, window, cx| {
+                if event.button == MouseButton::Left
+                    && event.position.x
+                        < window.viewport_size().width - px(3. * CAPTION_BUTTON_WIDTH)
+                {
+                    GlobalState::suppress_text_selection(cx);
+                    #[cfg(windows)]
+                    crate::desktop::arm_caption_drag(window, event.position);
+                }
+            })
             .child(home_brand)
             .child(nav_tabs)
-            .child(drag_spacer)
+            .child(props.notifications.clone())
             .child(utility_cluster)
             .child(caption_column)
     }
@@ -323,6 +314,7 @@ impl TitleBarRow {
         let on_home = Rc::clone(on_navigate);
         Button::new("home-brand")
             .ghost()
+            .accessibility_id("home-brand")
             .h(px(36.))
             .px(px(if icon_navigation { 4. } else { 6. }))
             .rounded(px(style::RADIUS_SM))
@@ -393,7 +385,13 @@ impl TitleBarRow {
         let tabs_row = style::row()
             .h_full()
             .flex_shrink_0()
-            .gap(px(if compact { 2. } else { 4. }))
+            .gap(px(
+                if window.viewport_size().width < px(WIDE_UTILITY_WIDTH) {
+                    2.
+                } else {
+                    4.
+                },
+            ))
             .children(routes.into_iter().enumerate().map(
                 |(focus_index, (id, label, route, icon))| {
                     let selected = route_index == Some(focus_index);
@@ -434,13 +432,19 @@ impl TitleBarRow {
                         })
                         .child(
                             style::row()
-                                .gap(px(6.))
+                                .gap(px(
+                                    if window.viewport_size().width < px(WIDE_UTILITY_WIDTH) {
+                                        4.
+                                    } else {
+                                        6.
+                                    },
+                                ))
                                 .text_size(px(style::TEXT_LABEL))
                                 .font_weight(FontWeight::MEDIUM)
                                 .whitespace_nowrap()
                                 .child(
                                     div()
-                                        .when(review && compact, |icon| {
+                                        .when(review && compact && due > 0, |icon| {
                                             icon.mt(px(10.)).mr(px(12.))
                                         })
                                         .child(icon),
@@ -454,16 +458,14 @@ impl TitleBarRow {
                                             .child(label),
                                     )
                                 })
-                                .when(review && !compact, |row| {
-                                    row.child(div().flex_none().w(px(28.)).when(due > 0, |slot| {
-                                        slot.child(count_badge(
-                                            "title-review-count",
-                                            due,
-                                            false,
-                                            primary,
-                                            surfaces.review_count,
-                                        ))
-                                    }))
+                                .when(review && !compact && due > 0, |row| {
+                                    row.child(count_badge(
+                                        "title-review-count",
+                                        due,
+                                        false,
+                                        primary,
+                                        surfaces.review_count,
+                                    ))
                                 }),
                         )
                         .when(review && compact && due > 0, |button| {
@@ -647,19 +649,12 @@ impl TitleBarRow {
             .tooltip(more_label)
             .toggled(open)
             .child(activity_badge(activity, glyph, cx))
-            .on_click(move |event, window, cx| {
-                if !matches!(event, gpui_kit::ClickEvent::Mouse(_)) {
-                    on_more(open, window, cx);
-                }
+            .on_click(move |_, window, cx| {
+                on_more(open, window, cx);
             });
-        let on_more = Rc::clone(&props.actions.on_toggle_more);
         Popup::new("title-bar-more-popup", trigger)
             .anchor(Anchor::TopRight)
             .offset(px(8.))
-            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                cx.stop_propagation();
-                on_more(open, window, cx);
-            })
             .when_some(props.more_menu.clone(), |popup, menu| popup.content(menu))
     }
 }
@@ -700,7 +695,9 @@ fn count_badge(
     div()
         .id(id)
         .test_support()
-        .w(px(if compact { 24. } else { 28. }))
+        .min_w(height)
+        .px(px(if compact { 2. } else { 4. }))
+        .flex_none()
         .h(height)
         .flex()
         .items_center()
@@ -913,6 +910,7 @@ mod tests {
 
     struct TitleBarFixture {
         title_bar: TitleBarRow,
+        notifications: gpui_kit::Entity<crate::ui::toasts::Notifications>,
         route: Route,
         due: usize,
         ja: bool,
@@ -933,6 +931,7 @@ mod tests {
         fn new(cx: &mut Context<Self>) -> Self {
             Self {
                 title_bar: TitleBarRow::new(),
+                notifications: cx.new(|cx| crate::ui::toasts::Notifications::new(false, cx)),
                 route: Route::Library,
                 due: 3,
                 ja: false,
@@ -981,6 +980,7 @@ mod tests {
                         navigation_focus: &self.navigation_focus,
                         activity_focus: &self.activity_focus,
                         theme_focus: &self.theme_focus,
+                        notifications: &self.notifications,
                         activity: TitleBarActivity {
                             open: self.activity_open,
                             running: self.running,
@@ -1010,8 +1010,98 @@ mod tests {
         }
     }
 
+    const TITLE_WIDTHS: [f32; 12] = [
+        839., 840., 849., 850., 899., 900., 999., 1000., 1024., 1159., 1160., 1600.,
+    ];
+
     #[gpui_kit::test]
-    fn navigation_shows_full_labels_from_840_and_keeps_review_count_stable(
+    fn notification_width_changes_only_the_drag_gap(cx: &mut TestAppContext) {
+        cx.update(|app| {
+            gpui_kit::init(app);
+            style::init(app);
+            app.set_reduce_motion(true);
+        });
+        let view = cx.new(TitleBarFixture::new);
+        let (_, visual) = cx.add_window_view(|window, app| Root::new(view.clone(), window, app));
+        let handle = visual.update(|window, _| window.window_handle());
+        let controls = [
+            "home-brand",
+            "library",
+            "cards",
+            "review",
+            "settings",
+            "back-to-study",
+            "activity",
+            "theme-toggle",
+            "title-bar-more",
+            "minimize",
+            "maximize",
+            "close",
+        ];
+        for width in TITLE_WIDTHS {
+            visual.simulate_window_resize(handle, size(px(width), px(443.)));
+            for ja in [false, true] {
+                for mode in [ThemeMode::Dark, ThemeMode::Light] {
+                    visual.update(|window, app| {
+                        Theme::change(mode, Some(window), app);
+                        let notices = view.update(app, |fixture, cx| {
+                            fixture.ja = ja;
+                            fixture.due = 123;
+                            cx.notify();
+                            fixture.notifications.clone()
+                        });
+                        let text = if ja { "保存しました" } else { "Saved" };
+                        let mut before = None;
+                        for message in [text, &text.repeat(30)] {
+                            notices.update(app, |notices, cx| {
+                                notices.set_locale(ja, cx);
+                                notices.push(
+                                    crate::ui::toasts::ToastKind::Success,
+                                    None,
+                                    message,
+                                    time::OffsetDateTime::UNIX_EPOCH,
+                                    cx,
+                                );
+                            });
+                            window.render_frame(app);
+                            let positions =
+                                controls.map(|id| window.try_find(id).map(|node| node.bounds()));
+                            let button = window.find("notifications").bounds();
+                            let drag = window.find("title-bar-drag").bounds();
+                            assert!(drag.left() >= window.find("settings").bounds().right());
+                            assert!(drag.size.width >= px(16.));
+                            assert_eq!(drag.right(), button.left());
+                            assert!(button.right() <= window.find("back-to-study").bounds().left());
+                            assert_eq!(window.find("close").bounds().right(), px(width));
+                            if let Some((old, right)) = before {
+                                assert_eq!(positions, old);
+                                assert_eq!(button.right(), right);
+                            }
+                            before = Some((positions, button.right()));
+                            let summary = window.try_find("notification-summary");
+                            let available = button.right() - drag.left() - px(16.);
+                            assert_eq!(
+                                summary.is_some(),
+                                available >= px(120.),
+                                "{width}px, Japanese={ja}, available={available:?}"
+                            );
+                            if let Some(summary) = summary {
+                                assert!(summary.bounds().size.height <= button.size.height);
+                                assert!(summary.bounds().right() <= button.right());
+                                assert!(button.size.width <= px(320.));
+                                assert!(message != text || button.size.width < px(140.));
+                            } else {
+                                assert_eq!(button.size.width, px(36.));
+                            }
+                        }
+                    });
+                }
+            }
+        }
+    }
+
+    #[gpui_kit::test]
+    fn navigation_shows_full_labels_from_840_and_fits_review_count_to_content(
         cx: &mut TestAppContext,
     ) {
         cx.update(|app| {
@@ -1023,9 +1113,7 @@ mod tests {
         let (_, visual) = cx.add_window_view(|window, app| Root::new(view.clone(), window, app));
         let handle = visual.update(|window, _| window.window_handle());
         let tabs = ["library", "cards", "review", "settings"];
-        for width in [
-            839., 840., 849., 850., 899., 900., 999., 1000., 1024., 1159., 1160., 1600.,
-        ] {
+        for width in TITLE_WIDTHS {
             visual.simulate_window_resize(handle, size(px(width), px(443.)));
             for ja in [false, true] {
                 visual.update(|window, app| {
@@ -1038,7 +1126,7 @@ mod tests {
                         Some(window),
                         app,
                     );
-                    let mut before = None;
+                    let mut before: Option<[_; 4]> = None;
                     for due in [0, 1, 12, 123] {
                         view.update(app, |fixture, cx| {
                             fixture.ja = ja;
@@ -1047,11 +1135,19 @@ mod tests {
                         });
                         window.render_frame(app);
                         let bounds = tabs.map(|id| window.find(id).bounds());
-                        if let Some(before) = before {
-                            assert_eq!(bounds, before, "{width}px, Japanese={ja}, due={due}");
-                        } else {
-                            before = Some(bounds);
+                        if let Some(previous) = before {
+                            if width < 840. {
+                                assert_eq!(bounds, previous);
+                            } else {
+                                assert_eq!(bounds[..2], previous[..2]);
+                                assert_eq!(bounds[2].left(), previous[2].left());
+                                assert!(bounds[2].size.width > previous[2].size.width,
+                                    "{width}px, Japanese={ja}, due={due}, {bounds:?}");
+                                assert_eq!(bounds[3].left() - bounds[2].right(),
+                                    previous[3].left() - previous[2].right());
+                            }
                         }
+                        before = Some(bounds);
                         for (index, (id, bounds)) in tabs.into_iter().zip(bounds).enumerate() {
                             assert!(window.find(id).visible());
                             assert_eq!(bounds.size.height, px(NAV_HEIGHT));
@@ -1078,6 +1174,10 @@ mod tests {
                         }
                         let drag = window.find("title-bar-drag").bounds().size.width;
                         assert!(drag >= px(16.));
+                        let notifications = window.find("notifications").bounds();
+                        assert_eq!(notifications.size.width, px(36.));
+                        assert!(notifications.left() >= window.find("title-bar-drag").bounds().right());
+                        assert!(notifications.right() <= window.find("back-to-study").bounds().left());
                         assert_eq!(
                             window.find("close").bounds().right(), px(width),
                             "Japanese={ja}, due={due}; tabs={bounds:?}, brand={:?}, drag={:?}, back={:?}, activity={:?}, theme={:?}",
@@ -1092,6 +1192,9 @@ mod tests {
                         if let Some(badge) = badge {
                             assert!(badge.bounds().right() <= bounds[2].right());
                             assert!(badge.bounds().top() >= bounds[2].top());
+                        } else if width >= 840. {
+                            let label = window.find(("title-navigation-label", 2_usize)).bounds();
+                            assert!(bounds[2].right() - label.right() <= px(10.));
                         }
                         assert!(window.find("back-to-study").visible());
                         assert_eq!(window.try_find("title-bar-more").is_some(), width < 840.);

@@ -63,6 +63,7 @@ pub(crate) struct TransferDialog {
     restored: Option<Vec<String>>,
     error: Option<String>,
     cancelled: bool,
+    result: Option<(super::toasts::ToastKind, &'static str)>,
     scroll: ScrollHandle,
 }
 impl TransferDialog {
@@ -97,6 +98,7 @@ impl TransferDialog {
             restored: None,
             error: None,
             cancelled: false,
+            result: None,
             scroll: ScrollHandle::new(),
         }
     }
@@ -109,6 +111,8 @@ impl TransferDialog {
         }
         self.busy = true;
         self.error = None;
+        self.result = None;
+        self.cancelled = false;
         let backend = self.session.read(cx).backend.clone();
         let state = backend.state.clone();
         run(
@@ -147,6 +151,7 @@ impl TransferDialog {
         };
         self.busy = true;
         self.error = None;
+        self.result = None;
         self.cancelled = false;
         let dialog = cx.entity().downgrade();
         let window = self.main_window;
@@ -209,8 +214,10 @@ impl TransferDialog {
             }
         };
         if let Some((kind, ja, en)) = notification {
+            let message = self.session.read(cx).text(ja, en);
+            self.result = (kind != ToastKind::Error).then_some((kind, message));
             self.session.update(cx, |session, cx| {
-                session.toast(kind, None, session.text(ja, en), cx);
+                session.toast(kind, None, message, cx);
             });
         }
         cx.notify();
@@ -276,6 +283,7 @@ impl Render for TransferDialog {
                                     let next = ix == 1;
                                     if this.restore_tab != next {
                                         this.restore_tab = next;
+                                        this.result = None;
                                         this.tab_generation = this.tab_generation.wrapping_add(1);
                                         cx.notify();
                                     }
@@ -518,6 +526,9 @@ impl Render for TransferDialog {
                             })
                             .when(self.cancelled, |body| {
                                 body.child(muted(t("キャンセルしました。", "Cancelled.")))
+                            })
+                            .when_some(self.result.filter(|_| self.error.is_none()), |body, (kind, message)| {
+                                body.child(kind.status("transfer-result", message, cx))
                             })
                             .when_some(self.error.clone(), |body, error| {
                                 let danger = cx.theme().danger;

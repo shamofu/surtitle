@@ -248,6 +248,30 @@ function Test-UiCompositorPlaying([string]$Mode, $Window, [IntPtr]$VideoWindow) 
     }
 }
 
+function Assert-UiVideoCoveredAndRestored($Mode, $Handle, $Origin, $Sample, $BeforePath, $DuringPath, $AfterPath) {
+    $images = @($beforePath, $duringPath, $afterPath) | ForEach-Object { [Drawing.Bitmap]::new($_) }
+    try {
+        $sampleCount = 0
+        $covered = 0
+        $restored = 0
+        for ($screenY = [int]$sample.Top + 3; $screenY -lt $sample.Bottom - 3; $screenY += 2) {
+            for ($screenX = [int]$sample.Left + 3; $screenX -lt $sample.Right - 3; $screenX += 2) {
+                $before, $during, $after = $images | ForEach-Object { $_.GetPixel($screenX - $origin.X, $screenY - $origin.Y) }
+                if (($before.R, $before.G, $before.B | Measure-Object -Maximum -Minimum | ForEach-Object { $_.Maximum - $_.Minimum }) -lt 45) { continue }
+                $sampleCount++
+                $difference = [Math]::Abs($before.R - $during.R) + [Math]::Abs($before.G - $during.G) + [Math]::Abs($before.B - $during.B)
+                if ($difference -ge 65) { $covered++ }
+                $difference = [Math]::Abs($before.R - $after.R) + [Math]::Abs($before.G - $after.G) + [Math]::Abs($before.B - $after.B)
+                if ($difference -le 15) { $restored++ }
+            }
+        }
+        Write-Host "$Mode at $([SurtitleUiDesktop]::GetDpiForWindow($handle)) dpi. Colored video samples $sampleCount, covered $covered, restored $restored."
+        if ($sampleCount -lt 16 -or $covered -lt $sampleCount * 0.9 -or $restored -lt $sampleCount * 0.9) {
+            throw 'The before, during and after captures do not prove video was covered and restored.'
+        }
+    } finally { $images | ForEach-Object Dispose }
+}
+
 function Test-UiCompositor([string]$Mode) {
     Click-Ui -Id library-empty-action
     Complete-FileDialog -Paths @($script:CompositorVideo)
@@ -293,26 +317,33 @@ function Test-UiCompositor([string]$Mode) {
     }
     $afterPath = Save-UiCompositorImage $handle "$Mode-after"
 
-    $images = @($beforePath, $duringPath, $afterPath) | ForEach-Object { [Drawing.Bitmap]::new($_) }
-    try {
-        $sampleCount = 0
-        $covered = 0
-        $restored = 0
-        for ($screenY = [int]$sample.Top + 3; $screenY -lt $sample.Bottom - 3; $screenY += 2) {
-            for ($screenX = [int]$sample.Left + 3; $screenX -lt $sample.Right - 3; $screenX += 2) {
-                $before, $during, $after = $images | ForEach-Object { $_.GetPixel($screenX - $origin.X, $screenY - $origin.Y) }
-                if (($before.R, $before.G, $before.B | Measure-Object -Maximum -Minimum | ForEach-Object { $_.Maximum - $_.Minimum }) -lt 45) { continue }
-                $sampleCount++
-                $difference = [Math]::Abs($before.R - $during.R) + [Math]::Abs($before.G - $during.G) + [Math]::Abs($before.B - $during.B)
-                if ($difference -ge 65) { $covered++ }
-                $difference = [Math]::Abs($before.R - $after.R) + [Math]::Abs($before.G - $after.G) + [Math]::Abs($before.B - $after.B)
-                if ($difference -le 15) { $restored++ }
-            }
-        }
-        Write-Host "$Mode at $([SurtitleUiDesktop]::GetDpiForWindow($handle)) dpi. Colored video samples $sampleCount, covered $covered, restored $restored."
-        if ($sampleCount -lt 16 -or $covered -lt $sampleCount * 0.9 -or $restored -lt $sampleCount * 0.9) {
-            throw 'The before, during and after captures do not prove video was covered and restored.'
-        }
-    } finally { $images | ForEach-Object Dispose }
+    Assert-UiVideoCoveredAndRestored "$Mode dialog" $handle $origin $sample $beforePath $duringPath $afterPath
+
+    # Test the actual intersection with the video, including the native child input region.
+    Set-UiForeground $window
+    Click-Ui -Id notifications -Physical
+    $history = Wait-Ui -Id notification-history
+    $null = Wait-Ui -Root $history -Name '*Added 1 item*' -LikeName
+    $sample = [Windows.Rect]::Intersect($viewport, $history.Current.BoundingRectangle)
+    if ($sample.Width -lt 12 -or $sample.Height -lt 12) { throw 'Notification history must overlap the video.' }
+    $target = [Windows.Point]::new([int]($sample.Left + $sample.Width / 2), [int]($sample.Top + $sample.Height / 2))
+    if ($videoWindow -ne [IntPtr]::Zero) {
+        $null = Wait-UiState {
+            ![SurtitleCompositorProbe]::VideoContains($videoWindow, $target.X, $target.Y)
+        } 'the child video to clear beneath notification history'
+    }
+    $opened = Save-UiCompositorImage $handle "$Mode-history"
+    Click-UiCompositorVideoPoint $window (Wait-Ui -Id player-viewport) $videoWindow $target -Blocked
+    $null = Wait-Ui -Id notification-history -Seconds 5
+    $null = Wait-Ui -Id play-toggle -Name Play -Seconds 5
+    Send-UiKeys '{ESC}'
+    Wait-UiGone -Id notification-history -Seconds 5
+    if ($videoWindow -ne [IntPtr]::Zero) {
+        $null = Wait-UiState {
+            [SurtitleCompositorProbe]::VideoContains($videoWindow, $target.X, $target.Y)
+        } 'the native video to reopen beneath notification history'
+    }
+    $closed = Save-UiCompositorImage $handle "$Mode-history-closed"
+    Assert-UiVideoCoveredAndRestored "$Mode history" $handle $origin $sample $afterPath $opened $closed
     Test-UiCompositorPlaying $Mode $window $videoWindow
 }

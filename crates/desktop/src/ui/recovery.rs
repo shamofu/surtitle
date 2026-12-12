@@ -7,6 +7,7 @@ use super::{
     source_editors::SourceEditors,
     source_form,
     style::*,
+    toasts::ToastKind,
 };
 use gpui_kit::base::{Disableable, Selectable, SelectableText, TestSupportExt};
 use gpui_kit::component::ActiveTheme;
@@ -40,6 +41,7 @@ pub(crate) struct RecoveryView {
     busy: bool,
     generation: u64,
     error: Option<String>,
+    result: Option<(ToastKind, &'static str)>,
     _subscriptions: Vec<Subscription>,
 }
 impl EventEmitter<RecoveryAction> for RecoveryView {}
@@ -99,6 +101,7 @@ impl RecoveryView {
             busy: false,
             generation,
             error: None,
+            result: None,
             _subscriptions: vec![changes, editing, source_changes],
         };
         this.refresh(cx);
@@ -169,13 +172,13 @@ impl RecoveryView {
         match result {
             Ok(()) => {
                 self.error = None;
+                let message = self
+                    .session
+                    .read(cx)
+                    .text("下書きを破棄しました", "Draft discarded");
+                self.result = Some((ToastKind::Success, message));
                 self.session.update(cx, |session, cx| {
-                    session.toast(
-                        super::toasts::ToastKind::Success,
-                        None,
-                        session.text("下書きを破棄しました", "Draft discarded"),
-                        cx,
-                    );
+                    session.toast(ToastKind::Success, None, message, cx);
                 });
             }
             Err(error) => self.error = Some(error),
@@ -202,6 +205,7 @@ impl RecoveryView {
                 let _ = view.update(cx, |this, cx| {
                     if !this.frozen(cx) && !this.loading && this.generation == generation && this.selected.as_ref() == Some(&item.id()) {
                         this.busy = true;
+                        this.result = None;
                         cx.emit(RecoveryAction::Discard(Box::new(item.clone())));
                         cx.notify();
                     }
@@ -288,7 +292,7 @@ impl Render for RecoveryView {
                             .accessibility_label(label.clone())
                             .selected(selected)
                             .child(div().truncate().w_full().text_left().child(label))
-                            .on_click(cx.listener(move |this,_,_,cx| {this.selected=Some(id.clone());cx.notify();}))
+                            .on_click(cx.listener(move |this,_,_,cx| {this.selected=Some(id.clone());this.result=None;cx.notify();}))
                     })))
                     .child(Scrollbar::vertical("recovery-list-scrollbar", &self.list_scroll)))
                 .child(column().flex_1().h_full().min_h(px(0.)).min_w(px(0.)).gap_2()
@@ -333,7 +337,10 @@ impl Render for RecoveryView {
                             .child(row().flex_wrap()
                                 .child(button("recovery-copy").accessibility_id("recovery-copy").label(t("内容をコピー", "Copy text")).on_click(cx.listener(move|this,_,_,cx|{
                                     cx.write_to_clipboard(ClipboardItem::new_string(copying.text(ja)));
-                                    this.session.update(cx, |session, cx| session.toast(super::toasts::ToastKind::Info, None, t("コピーしました", "Copied"), cx));
+                                    let message = t("コピーしました", "Copied");
+                                    this.result = Some((ToastKind::Info, message));
+                                    this.session.update(cx, |session, cx| session.toast(ToastKind::Info, None, message, cx));
+                                    cx.notify();
                                 })))
                                 .when(item.can_open(), |buttons| buttons.child(button("recovery-open").accessibility_id("recovery-open").label(t("入力を開く", "Open input")).disabled(frozen).on_click(cx.listener(move|this,_,window,cx|this.reopen(opening.clone(),false,window,cx)))))
                                 .when(item.can_recover(), |buttons| buttons.child(button("recovery-recover").accessibility_id("recovery-recover").label(t("以前の入力から続ける", "Recover input")).disabled(frozen).on_click(cx.listener(move|this,_,window,cx|this.reopen(recovering.clone(),true,window,cx)))))
@@ -341,6 +348,7 @@ impl Render for RecoveryView {
                             )
                     })))
             .child(column().id("recovery-status").h(px(42.)).flex_shrink_0().overflow_y_scroll().gap_1()
+                .when_some(self.result.filter(|_| self.error.is_none()), |body, (kind, message)| body.child(kind.status("recovery-result", message, cx)))
                 .when_some(self.error.clone(), |body,error| body.child(div().id("recovery-error").role(gpui_kit::accesskit::Role::Alert).aria_label(error.clone()).text_color(cx.theme().danger).child(error))))
             .child(row().justify_end().child(button("recovery-close").accessibility_id("recovery-close").label(t("閉じる", "Close")).disabled(self.busy).on_click(|_,window,cx| { crate::ui::modals::request_close(window,cx); })))
     }

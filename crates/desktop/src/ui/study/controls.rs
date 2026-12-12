@@ -1313,9 +1313,9 @@ fn render_shortcut_help_popover(
         .child(popover_occlusion_probe(measured, measurement_view))
 }
 
-fn popover_occlusion_probe(
+pub(in crate::ui) fn popover_occlusion_probe<V: 'static>(
     measured: Arc<std::sync::Mutex<Option<crate::player::SurfaceRect>>>,
-    measurement_view: WeakEntity<StudyView>,
+    measurement_view: WeakEntity<V>,
 ) -> impl IntoElement {
     canvas(
         move |bounds, _, cx| {

@@ -15,6 +15,7 @@ mod motion;
 mod native_aperture;
 #[cfg(feature = "e2e-test")]
 mod notebook_flow;
+mod notifications;
 mod review_motion;
 mod study_accessibility;
 mod study_fullscreen;

@@ -47,6 +47,40 @@ function Assert-UiCaptionHit([IntPtr]$Handle, [double]$X, [double]$Y, [int]$Expe
     } "$Label to return WM_NCHITTEST $Expected" 3
 }
 
+function Assert-UiCaptionDrag($Window, [string]$Id) {
+    $handle = [IntPtr]$Window.Current.NativeWindowHandle
+    $bounds = (Wait-Ui -Root $Window -Id $Id -Enabled -Seconds 5).Current.BoundingRectangle
+    $before = [SurtitleCaptionWindow+Rect]::new()
+    if (![SurtitleCaptionWindow]::GetWindowRect($handle, [ref]$before)) { throw "Cannot locate $Id." }
+    $x = [int]($bounds.Left + $bounds.Width / 2)
+    $y = [int]($bounds.Top + $bounds.Height / 2)
+    Assert-UiCaptionHit $handle $x $y 1 $Id
+    $screen = [Windows.Forms.Screen]::FromHandle($handle).WorkingArea
+    $step = if ($x -lt $screen.Left + $screen.Width / 2) { 24 } else { -24 }
+    $after = [SurtitleCaptionWindow+Rect]::new()
+    try {
+        [SurtitleUiDesktop]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero)
+        try {
+            # Cross the drag threshold, then move again inside the system move loop.
+            foreach ($offset in 1, 2, 3) {
+                if ([SurtitleUiDesktop]::GetForegroundWindow() -ne $handle -or
+                    ![SurtitleUiDesktop]::SetCursorPos($x + $step * $offset, $y + 8 * $offset)) {
+                    throw "Lost the foreground caption while dragging $Id."
+                }
+                Start-Sleep -Milliseconds 80
+            }
+        } finally {
+            [SurtitleUiDesktop]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero)
+        }
+        $null = Wait-UiState {
+            [SurtitleCaptionWindow]::GetWindowRect($handle, [ref]$after) -and
+                [Math]::Abs($after.Left - $before.Left) -gt 4
+        } "a window move from $Id" 3
+    } finally {
+        if (![SurtitleCaptionWindow]::Resize($handle, $before)) { throw "Cannot restore window after dragging $Id." }
+    }
+}
+
 function Test-UiCaption {
     $window = Get-AppWindow
     Set-UiForeground $window
@@ -118,11 +152,18 @@ function Test-UiCaption {
             }
             $back = Find-Ui -Id back-to-study -Root $window
             $firstUtility = if ($back) { $back } else { $activity }
-            $dragRight = $firstUtility.Current.BoundingRectangle.Left
-            if ($dragRight - $lastRight -lt 16 * $scale - 1) { throw "The $width px caption has no 16 px drag gap." }
-            Assert-UiCaptionHit $handle (($lastRight + $dragRight) / 2) ($origin.Y + 24 * $scale) 2 'central drag gap'
+            $drag = (Wait-Ui -Id title-bar-drag -Root $window -Seconds 5).Current.BoundingRectangle
+            $notices = Wait-Ui -Id notifications -Root $window -Type Button -Enabled -Seconds 5
+            $slot = $notices.Current.BoundingRectangle
+            if ($drag.IsEmpty -or $drag.Left -lt $lastRight -or $drag.Width -lt 16 * $scale - 1 -or
+                $drag.Right -gt $slot.Left + 1 -or $slot.Width -lt 36 * $scale - 1 -or
+                $slot.Width -gt 320 * $scale + 1 -or $slot.Right -gt $firstUtility.Current.BoundingRectangle.Left + 1) {
+                throw "Invalid drag and notification bounds at $width px. Drag $drag, notifications $slot."
+            }
+            Assert-UiCaptionHit $handle ($drag.Left + $drag.Width / 2) ($origin.Y + 24 * $scale) 2 'central drag gap'
+            Assert-UiCaptionHit $handle ($slot.Left + $slot.Width / 2) ($slot.Top + $slot.Height / 2) 1 'notifications'
 
-            $utilityRight = $dragRight
+            $utilityRight = $slot.Right
             foreach ($button in (@($back, $activity, $theme) | Where-Object { $_ })) {
                 $bounds = $button.Current.BoundingRectangle
                 $id = $button.Current.AutomationId
@@ -142,12 +183,26 @@ function Test-UiCaption {
             Assert-UiCaptionHit $handle ($right - 23 * $scale) ($origin.Y + 16 * $scale) 20 'native close button'
             Assert-UiCaptionHit $handle ($right - 23 * $scale) ($origin.Y + 40 * $scale) 2 'drag strip below the caption buttons'
 
+            $initialDark = [SurtitleCaptionWindow]::IsDark($handle)
+            foreach ($id in 'home-brand','nav-library','nav-cards','nav-review','nav-settings','notifications','nav-activity','theme-toggle') {
+                Assert-UiCaptionDrag $window $id
+                $current = (Wait-Ui -Id nav-settings -Root $window -Seconds 5).Current.Name
+                if ($current -notmatch '\((Current page|現在のページ)\)$' -or
+                    (Find-Ui -Id notification-history -Root $window) -or (Find-Ui -Id activity-close -Root $window) -or
+                    [SurtitleCaptionWindow]::IsDark($handle) -ne $initialDark) {
+                    throw "Dragging $id activated a caption action."
+                }
+            }
+            Click-Ui -Id notifications -Physical
+            $null = Wait-Ui -Id notification-history -Seconds 5
+            Click-Ui -Id notifications -Physical
+            Wait-UiGone -Id notification-history -Seconds 5
+
             Click-Ui -Element $activity
             $null = Wait-Ui -Id activity-close -Root $window -Enabled -Seconds 5
             Click-Ui -Id nav-activity -Root $window -Seconds 5
             Wait-UiGone -Id activity-close -Root $window -Seconds 5
 
-            $initialDark = [SurtitleCaptionWindow]::IsDark($handle)
             Click-Ui -Element $theme
             $null = Wait-UiState { [SurtitleCaptionWindow]::IsDark($handle) -ne $initialDark } 'the direct Theme button to switch themes' 5
             Click-Ui -Id theme-toggle -Root $window -Seconds 5

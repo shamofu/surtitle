@@ -139,6 +139,7 @@ pub(crate) struct MediaView {
     removed: bool,
     scroll: ScrollHandle,
     error: Option<String>,
+    success: Option<&'static str>,
     generation: u64,
     source_path: Option<String>,
     _subscriptions: Vec<gpui_kit::Subscription>,
@@ -196,6 +197,7 @@ impl MediaView {
             removed: false,
             scroll: ScrollHandle::new(),
             error: None,
+            success: None,
             generation,
             source_path,
             _subscriptions: vec![changed],
@@ -370,6 +372,7 @@ impl MediaView {
         }
         let view = cx.entity().downgrade();
         let id = self.id.clone();
+        self.success = None;
         match self
             .owner
             .update(cx, |root, cx| root.perform_media(id, action, view, cx))
@@ -409,6 +412,7 @@ impl MediaView {
                         ("字幕を切り替えました", "Subtitle version changed")
                     }
                 };
+                self.success = Some(self.session.read(cx).text(ja, en));
                 self.session.update(cx, |session, cx| {
                     session.toast(
                         super::toasts::ToastKind::Success,
@@ -570,6 +574,10 @@ impl Render for MediaView {
                 .py_4()
                 .border_t_1()
                 .border_color(tokens.flyout_border)
+                .child(div().flex_1().min_w_0().mr_3().when_some(
+                    self.success.filter(|_| self.error.is_none()),
+                    |slot, message| slot.child(super::toasts::ToastKind::Success.status("media-success", message, cx))
+                ))
                 .child(
                     button("close-media")
                         .accessibility_id("close-media")

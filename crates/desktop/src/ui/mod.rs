@@ -87,7 +87,7 @@ pub(crate) struct DesktopView {
     title_bar_menu: Option<TitleBarMenu>,
     theme_focus: gpui_kit::FocusHandle,
     modals: Entity<modals::ModalHost>,
-    toasts: Entity<toasts::ToastHost>,
+    notifications: Entity<toasts::Notifications>,
     close_pending: bool,
     close_ready: bool,
     transfer_pending: bool,
@@ -139,10 +139,30 @@ impl DesktopView {
         let ai = cx.new(|cx| ai::AiView::new(session.clone(), editors.clone(), window, cx));
         let title_bar = caption::TitleBarRow::new();
         let modals = cx.new(|cx| modals::ModalHost::new(session.clone(), window, cx));
-        let toasts = cx.new(|cx| toasts::ToastHost::new(session.clone(), cx));
-        let modals_observer = cx.observe(&modals, |_, _, cx| cx.notify());
-        let subscription =
-            cx.subscribe_in(&session, window, |this, _, event: &UiEvent, window, cx| {
+        let notifications =
+            cx.new(|cx| toasts::Notifications::new(session.read(cx).text("ja", "en") == "ja", cx));
+        let modals_observer = cx.observe(&modals, |this, modals, cx| {
+            let open = modals.read(cx).is_open();
+            this.notifications.update(cx, |notifications, cx| {
+                notifications.set_modal_open(open, cx);
+            });
+            cx.notify();
+        });
+        let subscription = cx.subscribe_in(
+            &session,
+            window,
+            |this, session, event: &UiEvent, window, cx| {
+                if let UiEvent::Toast { kind, title, text } = event {
+                    let now = session.read(cx).utc_now();
+                    this.notifications.update(cx, |notifications, cx| {
+                        notifications.push(*kind, title.as_deref(), text, now, cx);
+                    });
+                }
+                if matches!(event, UiEvent::SurfaceClick) {
+                    // A native video child can receive the outside click before GPUI does.
+                    this.notifications
+                        .update(cx, |notifications, cx| notifications.dismiss(cx));
+                }
                 if let UiEvent::Navigate(route) = event {
                     this.navigate(route.clone(), window, cx);
                 }
@@ -162,6 +182,9 @@ impl DesktopView {
                     this.navigate(Route::Review, window, cx);
                 }
                 if matches!(event, UiEvent::Snapshot) {
+                    let ja = session.read(cx).text("ja", "en") == "ja";
+                    this.notifications
+                        .update(cx, |notifications, cx| notifications.set_locale(ja, cx));
                     this.appearance(window, cx);
                     cx.notify();
                 }
@@ -252,7 +275,8 @@ impl DesktopView {
                     this.editors
                         .update(cx, |editors, cx| editors.refresh_all(cx));
                 }
-            });
+            },
+        );
         let panel_subscription =
             cx.subscribe_in(&ai, window, |this, ai, _: &ai::PanelOpened, window, cx| {
                 if let Some(media) = ai.read(cx).panel_media(cx) {
@@ -335,7 +359,7 @@ impl DesktopView {
             title_bar_menu: None,
             theme_focus: cx.focus_handle(),
             modals,
-            toasts,
+            notifications,
             close_pending: false,
             close_ready: false,
             transfer_pending: false,
@@ -382,6 +406,8 @@ impl DesktopView {
         if self.editors.read(cx).frozen() {
             return;
         }
+        self.notifications
+            .update(cx, |notifications, cx| notifications.dismiss(cx));
         if route == Route::Activity {
             self.ai.update(cx, |ai, cx| ai.open_index(cx));
             self.open_activity(window, cx);
@@ -418,6 +444,7 @@ impl DesktopView {
                         self.session.clone(),
                         self.editors.clone(),
                         self.sources.clone(),
+                        &self.notifications,
                         window,
                         cx,
                     )
@@ -1242,6 +1269,9 @@ impl Render for DesktopView {
         self.motion_viewport = Some(viewport);
         if resized || window.is_fullscreen() {
             self.dismiss_title_bar_menu_on_resize(window, cx);
+            self.notifications.update(cx, |notifications, cx| {
+                notifications.dismiss_on_layout_change(window, &self.page_focus, cx);
+            });
         }
         let content = if let Some(index) = route_index {
             let view = match index {
@@ -1366,6 +1396,7 @@ impl Render for DesktopView {
                 navigation_focus: &self.navigation_focus,
                 activity_focus: &self.activity_focus,
                 theme_focus: &self.theme_focus,
+                notifications: &self.notifications,
                 activity: caption::TitleBarActivity {
                     open: self.activity_open,
                     running: activity.running,
@@ -1499,6 +1530,5 @@ impl Render for DesktopView {
                     .when_some(shell_error_banner, |body, banner| body.child(banner)),
             )
             .child(self.modals.clone())
-            .child(self.toasts.clone())
     }
 }

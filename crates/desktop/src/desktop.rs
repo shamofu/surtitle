@@ -13,6 +13,9 @@ mod snapping;
 #[cfg(windows)]
 mod windows;
 
+#[cfg(windows)]
+pub(crate) use windows::arm_caption_drag;
+
 fn normal_profile(local_data: Option<std::ffi::OsString>) -> Result<PathBuf> {
     let local_data = PathBuf::from(local_data.context("LOCALAPPDATA is unavailable")?);
     ensure!(

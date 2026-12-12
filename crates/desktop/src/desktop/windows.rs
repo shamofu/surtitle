@@ -160,6 +160,16 @@ fn native_handle(window: &Window) -> Result<HWND> {
     };
     Ok(handle.hwnd.get() as HWND)
 }
+
+pub(crate) fn arm_caption_drag(window: &Window, point: gpui_kit::Point<gpui_kit::Pixels>) {
+    if let Ok(hwnd) = native_handle(window) {
+        let point = point.scale(window.scale_factor());
+        native::arm_caption_drag(
+            hwnd,
+            PhysicalPosition::new(point.x.0.round() as i32, point.y.0.round() as i32),
+        );
+    }
+}
 fn apply_window_icons(hwnd: HWND) {
     let module = unsafe { GetModuleHandleW(std::ptr::null()) };
     if module.is_null() {

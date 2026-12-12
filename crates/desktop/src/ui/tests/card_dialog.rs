@@ -71,7 +71,30 @@ fn recovery_discard_confirms_above_the_draft_and_escape_preserves_it(cx: &mut Te
     harness.wait(cx, "confirmed draft discarded", |_, _| saved().is_none());
     harness.wait_window(cx, harness.window, "draft discard announced", |window| {
         window.try_find_by_label("Draft discarded").is_some()
+            && window
+                .try_find("recovery-result")
+                .is_some_and(|result| result.visible())
+            && window.try_find(("notification-live", 0_usize)).is_none()
     });
+    cx.executor().advance_clock(Duration::from_secs(10));
+    cx.update_window(harness.window, |_, window, app| {
+        window.click("recovery-close", app);
+    })
+    .unwrap();
+    harness.wait_window(
+        cx,
+        harness.window,
+        "draft result in the title bar",
+        |window| {
+            window.try_find("recovery-close").is_none()
+                && window.try_find("notifications").is_some_and(|button| {
+                    button
+                        .label()
+                        .is_some_and(|text| text.ends_with("Draft discarded"))
+                })
+                && window.try_find("notification-history").is_none()
+        },
+    );
     assert_eq!(cx.read(|app| app.windows().len()), 1);
     harness.close(cx);
 }

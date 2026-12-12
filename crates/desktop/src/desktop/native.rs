@@ -10,13 +10,14 @@ use windows_sys::Win32::{
         Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect},
     },
     UI::{
-        HiDpi::GetDpiForWindow,
-        Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON},
-        Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
+        HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi},
+        Input::KeyboardAndMouse::{GetAsyncKeyState, GetCapture, VK_LBUTTON, VK_RBUTTON},
+        Shell::{DefSubclassProc, GetWindowSubclass, RemoveWindowSubclass, SetWindowSubclass},
         WindowsAndMessaging::{
-            GetClientRect, GetCursorPos, GetSystemMetrics, GetWindowRect, IsIconic, IsZoomed,
-            MINMAXINFO, SM_SWAPBUTTON, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_GETMINMAXINFO,
-            WM_MOVING, WM_NCDESTROY,
+            DefWindowProcW, GetClientRect, GetCursorPos, GetSystemMetrics, GetWindowRect,
+            HTCAPTION, IsIconic, IsZoomed, MINMAXINFO, SM_CXDRAG, SM_CYDRAG, SM_SWAPBUTTON,
+            WM_CANCELMODE, WM_CAPTURECHANGED, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_GETMINMAXINFO,
+            WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOVING, WM_NCDESTROY, WM_NCLBUTTONDOWN,
         },
     },
 };
@@ -32,6 +33,43 @@ struct DragState {
     normal_frame: Cell<Option<(u32, PhysicalSize<u32>)>>,
     drag: Cell<Option<snapping::Drag>>,
     pointer_drag: Cell<bool>,
+    caption_press: Cell<Option<CaptionPress>>,
+}
+
+#[derive(Clone, Copy)]
+struct CaptionPress {
+    origin: PhysicalPosition<i32>,
+    tolerance: PhysicalSize<u32>,
+}
+
+impl CaptionPress {
+    fn moved(self, point: PhysicalPosition<i32>) -> bool {
+        self.origin.x.abs_diff(point.x) > self.tolerance.width
+            || self.origin.y.abs_diff(point.y) > self.tolerance.height
+    }
+}
+
+// Only live client-area presses routed through the title bar by GPUI can arm
+// this gesture. Native caption buttons, modal scrims and UIA Invoke bypass it.
+pub(super) fn arm_caption_drag(hwnd: HWND, origin: PhysicalPosition<i32>) {
+    let mut data = 0;
+    unsafe {
+        if GetCapture() != hwnd
+            || GetWindowSubclass(hwnd, Some(window_proc), SUBCLASS_ID, &mut data) == 0
+        {
+            return;
+        }
+        let dpi = GetDpiForWindow(hwnd);
+        let tolerance = PhysicalSize::new(
+            GetSystemMetricsForDpi(SM_CXDRAG, dpi).unsigned_abs(),
+            GetSystemMetricsForDpi(SM_CYDRAG, dpi).unsigned_abs(),
+        );
+        // The subclass owns this allocation until WM_NCDESTROY on this thread.
+        let state = &*(data as *const DragState);
+        state
+            .caption_press
+            .set(Some(CaptionPress { origin, tolerance }));
+    }
 }
 
 fn primary_button_down() -> bool {
@@ -174,6 +212,7 @@ pub(super) fn install_hwnd(hwnd: HWND) -> anyhow::Result<()> {
         normal_frame: Cell::new(None),
         drag: Cell::new(None),
         pointer_drag: Cell::new(false),
+        caption_press: Cell::new(None),
     }));
     // Called during setup on the owning GUI thread; comctl subclass helpers
     // cannot cross threads. Pair the allocation with WM_NCDESTROY cleanup.
@@ -196,6 +235,29 @@ unsafe extern "system" fn window_proc(
 ) -> LRESULT {
     let state = unsafe { &*(data as *const DragState) };
     match message {
+        WM_LBUTTONUP | WM_CAPTURECHANGED | WM_CANCELMODE => state.caption_press.set(None),
+        WM_MOUSEMOVE => {
+            if let Some(press) = state.caption_press.get() {
+                let point =
+                    PhysicalPosition::new(lparam as i16 as i32, (lparam >> 16) as i16 as i32);
+                if !primary_button_down() || unsafe { GetCapture() } != hwnd {
+                    state.caption_press.set(None);
+                } else if press.moved(point)
+                    && let Some(cursor) = cursor_position()
+                {
+                    state.caption_press.set(None);
+                    // Release outside the client (-1, -1) so GPUI clears its
+                    // press, mouse capture and pending click before the native
+                    // move loop consumes the real release. Do not send a second
+                    // press through GPUI or reenter its input callback.
+                    let screen = (cursor.x as u16 as isize) | ((cursor.y as u16 as isize) << 16);
+                    unsafe {
+                        DefSubclassProc(hwnd, WM_LBUTTONUP, 0, -1);
+                        return DefWindowProcW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION as usize, screen);
+                    }
+                }
+            }
+        }
         WM_GETMINMAXINFO if lparam != 0 => {
             let result = unsafe { DefSubclassProc(hwnd, message, wparam, lparam) };
             let mut outer = RECT::default();
@@ -312,6 +374,17 @@ mod tests {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DestroyWindow, SendMessageW, SetWindowPos, WS_OVERLAPPEDWINDOW,
     };
+
+    #[test]
+    fn caption_drag_allows_click_jitter_and_crossing_either_axis() {
+        let press = CaptionPress {
+            origin: PhysicalPosition::new(12, 8),
+            tolerance: PhysicalSize::new(4, 6),
+        };
+        assert!(!press.moved(PhysicalPosition::new(8, 14)));
+        assert!(press.moved(PhysicalPosition::new(17, 8)));
+        assert!(press.moved(PhysicalPosition::new(12, -1)));
+    }
 
     #[test]
     fn owned_native_subclass_preserves_alignment_and_clears_finished_drags() {

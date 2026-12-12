@@ -1,22 +1,45 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Bottom-right stacked toast notifications.
-use gpui_kit::accesskit::Role;
+//! Session notifications live in the title bar. Only the user can open the overlay.
+use super::{motion, scrollbar::Scrollbar, style};
+use gpui_kit::accesskit::{Live, Role};
 use gpui_kit::assets::IconName;
-use gpui_kit::base::TestSupportExt;
-use gpui_kit::component::{ActiveTheme, Icon};
+use gpui_kit::base::{DeferredPopover, GlobalState, Popup, TestSupportExt};
+use gpui_kit::component::{ActiveTheme, Icon, button::ButtonVariants};
 use gpui_kit::{
-    Context, IntoElement, ParentElement, Render, SharedString, StatefulInteractiveElement, Styled,
-    Subscription, Task, Window, anchored, deferred, div, point, prelude::*, px,
+    Anchor, App, Bounds, Context, FocusHandle, Hsla, IntoElement, MouseButton, Pixels, Render,
+    ScrollHandle, SharedString, Task, Window, WindowControlArea, container_query, div, point,
+    prelude::*, px,
 };
-use std::time::{Duration, Instant};
+use std::{
+    cell::Cell,
+    collections::VecDeque,
+    rc::Rc,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
 
-const MAX_LIVE_TOASTS: usize = 4;
-const DEFAULT_TTL: Duration = Duration::from_millis(5000);
-const HOVER_GRACE: Duration = Duration::from_millis(2500);
-const ENTER_DURATION: Duration = Duration::from_millis(240);
-const LEAVE_DURATION: Duration = Duration::from_millis(167);
+const HISTORY_LIMIT: usize = 30;
+const PREVIEW_DURATION: Duration = Duration::from_secs(5);
+const FADE_OUT_AT: Duration = PREVIEW_DURATION.saturating_sub(motion::COLOR);
+const MAX_WIDTH: f32 = 320.;
+const ICON_WIDTH: f32 = 36.;
+const DRAG_WIDTH: f32 = 16.;
 
-/// Visual and semantic tone for a toast notification.
+fn fade_opacity(elapsed: Duration, reduce_motion: bool) -> f32 {
+    if elapsed >= PREVIEW_DURATION {
+        0.
+    } else if reduce_motion {
+        1.
+    } else if elapsed < motion::COLOR {
+        motion::entering_easing().sample(elapsed.as_secs_f32() / motion::COLOR.as_secs_f32())
+    } else if elapsed >= FADE_OUT_AT {
+        1. - motion::exiting_easing()
+            .sample((elapsed - FADE_OUT_AT).as_secs_f32() / motion::COLOR.as_secs_f32())
+    } else {
+        1.
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ToastKind {
     Info,
@@ -25,599 +48,501 @@ pub(crate) enum ToastKind {
     Error,
 }
 
-#[derive(Clone, Debug)]
-pub(crate) struct ToastItem {
-    pub id: u64,
-    pub kind: ToastKind,
-    pub title: Option<SharedString>,
-    pub text: SharedString,
-    born: Instant,
-    expires: Option<Instant>,
-    hovered: bool,
-    leaving: Option<Instant>,
-}
+impl ToastKind {
+    fn appearance(self, cx: &App) -> (IconName, Hsla) {
+        let theme = cx.theme();
+        match self {
+            Self::Error => (IconName::CircleX, theme.danger),
+            Self::Warning => (IconName::TriangleAlert, theme.warning),
+            Self::Success => (IconName::CircleCheck, theme.primary),
+            Self::Info => (IconName::Info, theme.primary),
+        }
+    }
 
-impl ToastItem {
-    pub(crate) fn role(&self) -> Role {
-        match self.kind {
-            ToastKind::Error => Role::Alert,
-            ToastKind::Info | ToastKind::Success | ToastKind::Warning => Role::Status,
+    fn role(self) -> Role {
+        if self == Self::Error {
+            Role::Alert
+        } else {
+            Role::Status
+        }
+    }
+
+    fn live(self) -> Live {
+        if self == Self::Error {
+            Live::Assertive
+        } else {
+            Live::Polite
+        }
+    }
+
+    pub(super) fn status(self, id: &'static str, text: &'static str, cx: &App) -> impl IntoElement {
+        let (icon, color) = self.appearance(cx);
+        style::row()
+            .id(id)
+            .test_support()
+            .accessibility_id(id)
+            .role(self.role())
+            .aria_label(text)
+            .a11y_synthetic_children(move |builder| builder.parent_node().set_live(self.live()))
+            .gap_2()
+            .min_w_0()
+            .text_size(px(style::TEXT_CAPTION))
+            .child(
+                Icon::new(icon)
+                    .size(px(16.))
+                    .text_color(color)
+                    .flex_shrink_0(),
+            )
+            .child(div().min_w_0().truncate().child(text))
+    }
+
+    fn label(self, ja: bool) -> &'static str {
+        match (self, ja) {
+            (Self::Error, true) => "エラー",
+            (Self::Error, false) => "Error",
+            (Self::Warning, true) => "警告",
+            (Self::Warning, false) => "Warning",
+            (Self::Success, true) => "完了",
+            (Self::Success, false) => "Success",
+            (Self::Info, true) => "お知らせ",
+            (Self::Info, false) => "Information",
         }
     }
 }
 
-pub(crate) struct ToastHost {
-    next_id: u64,
-    items: Vec<ToastItem>,
+struct Notice {
+    id: usize,
+    kind: ToastKind,
+    text: SharedString,
+    timestamp: SharedString,
+}
+
+enum Preview {
+    Hidden,
+    Pending,
+    Showing { since: Instant, _timer: Task<()> },
+}
+
+pub(super) struct Notifications {
+    items: VecDeque<Notice>,
+    preview: Preview,
     ja: bool,
-    timer_generation: u64,
-    timer_task: Option<Task<()>>,
-    _subscriptions: Vec<Subscription>,
+    modal_open: bool,
+    trigger: FocusHandle,
+    list: FocusHandle,
+    open: Option<DeferredPopover>,
+    scroll: ScrollHandle,
+    pub(super) footprint: Arc<Mutex<Option<crate::player::SurfaceRect>>>,
 }
 
-impl ToastHost {
-    pub(crate) fn new(
-        session: gpui_kit::Entity<super::session::Session>,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        let ja = session.read(cx).text("ja", "en") == "ja";
-        let sub = cx.subscribe(
-            &session,
-            |this, session, event: &super::session::UiEvent, cx| match event {
-                super::session::UiEvent::Snapshot => {
-                    this.ja = session.read(cx).text("ja", "en") == "ja";
-                }
-                super::session::UiEvent::Toast { kind, title, text } => {
-                    this.push(*kind, title.clone(), text.clone(), cx);
-                }
-                _ => {}
-            },
-        );
+impl Notifications {
+    pub(super) fn new(ja: bool, cx: &mut Context<Self>) -> Self {
         Self {
-            next_id: 0,
-            items: Vec::new(),
+            items: VecDeque::new(),
+            preview: Preview::Hidden,
             ja,
-            timer_generation: 0,
-            timer_task: None,
-            _subscriptions: vec![sub],
+            modal_open: false,
+            trigger: cx.focus_handle(),
+            list: cx.focus_handle().tab_stop(false),
+            open: None,
+            scroll: ScrollHandle::new(),
+            footprint: Default::default(),
         }
     }
 
-    #[cfg(test)]
-    fn standalone() -> Self {
-        Self {
-            next_id: 0,
-            items: Vec::new(),
-            ja: false,
-            timer_generation: 0,
-            timer_task: None,
-            _subscriptions: Vec::new(),
+    pub(super) fn set_locale(&mut self, ja: bool, cx: &mut Context<Self>) {
+        if self.ja != ja {
+            self.ja = ja;
+            cx.notify();
         }
     }
 
-    pub(crate) fn push(
+    pub(super) fn set_modal_open(&mut self, open: bool, cx: &mut Context<Self>) {
+        if self.modal_open != open {
+            self.modal_open = open;
+            if open {
+                self.dismiss(cx);
+            }
+            cx.notify();
+        }
+    }
+
+    pub(super) fn push(
         &mut self,
         kind: ToastKind,
-        title: Option<String>,
-        text: impl Into<SharedString>,
+        title: Option<&str>,
+        text: &str,
+        now: time::OffsetDateTime,
         cx: &mut Context<Self>,
-    ) -> u64 {
-        let now = cx.background_executor().now();
-        let immediate = cx.reduce_motion();
-        let id = self.push_at(kind, title, text, DEFAULT_TTL, now, immediate);
-        self.schedule_wakeup(cx);
-        cx.notify();
-        id
-    }
-
-    pub(crate) fn dismiss(&mut self, id: u64, cx: &mut Context<Self>) {
-        let now = cx.background_executor().now();
-        let immediate = cx.reduce_motion();
-        if self.dismiss_at(id, now, immediate) {
-            self.schedule_wakeup(cx);
-            cx.notify();
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn is_empty(&self) -> bool {
-        self.items.is_empty()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn live_count(&self) -> usize {
-        self.items.iter().filter(|t| t.leaving.is_none()).count()
-    }
-
-    fn set_hovered(&mut self, id: u64, hovered: bool, cx: &mut Context<Self>) {
-        let now = cx.background_executor().now();
-        if self.set_hovered_at(id, hovered, now) {
-            self.schedule_wakeup(cx);
-            cx.notify();
-        }
-    }
-
-    fn push_at(
-        &mut self,
-        kind: ToastKind,
-        title: Option<String>,
-        text: impl Into<SharedString>,
-        ttl: Duration,
-        now: Instant,
-        immediate: bool,
-    ) -> u64 {
-        self.next_id += 1;
-        let id = self.next_id;
-        let live = self.items.iter().filter(|t| t.leaving.is_none()).count();
-        if live >= MAX_LIVE_TOASTS {
-            let mut excess = live - (MAX_LIVE_TOASTS - 1);
-            for toast in self.items.iter_mut().filter(|t| t.leaving.is_none()) {
-                if excess == 0 {
-                    break;
-                }
-                toast.leaving = Some(now);
-                excess -= 1;
-            }
-            if immediate {
-                self.items.retain(|t| t.leaving.is_none());
-            }
-        }
-        self.items.push(ToastItem {
+    ) {
+        let id = self.items.front().map_or(0, |item| item.id.wrapping_add(1));
+        self.items.push_front(Notice {
             id,
             kind,
-            title: title.map(SharedString::from),
-            text: text.into(),
-            born: now,
-            expires: Some(now + ttl),
-            hovered: false,
-            leaving: None,
+            text: match title {
+                Some(title) => format!("{title} · {text}").into(),
+                None => text.to_owned().into(),
+            },
+            timestamp: super::format_local_date_time(now).into(),
         });
-        id
+        self.items.truncate(HISTORY_LIMIT);
+        // Replacing the preview drops its timer, so it cannot hide the next notice.
+        self.preview = Preview::Pending;
+        cx.notify();
     }
 
-    fn dismiss_at(&mut self, id: u64, now: Instant, immediate: bool) -> bool {
-        if immediate {
-            let before = self.items.len();
-            self.items.retain(|t| t.id != id);
-            return self.items.len() != before;
-        }
-        if let Some(toast) = self
-            .items
-            .iter_mut()
-            .find(|t| t.id == id && t.leaving.is_none())
-        {
-            toast.leaving = Some(now);
-            true
-        } else {
-            false
-        }
-    }
-
-    fn set_hovered_at(&mut self, id: u64, hovered: bool, now: Instant) -> bool {
-        let Some(toast) = self
-            .items
-            .iter_mut()
-            .find(|t| t.id == id && t.leaving.is_none())
-        else {
-            return false;
-        };
-        if toast.hovered == hovered {
-            return false;
-        }
-        toast.hovered = hovered;
-        toast.expires = if hovered {
-            None
-        } else {
-            Some(now + HOVER_GRACE)
-        };
-        true
-    }
-
-    fn tick_at(&mut self, now: Instant, immediate: bool) -> bool {
-        let mut changed = false;
-        for toast in &mut self.items {
-            if toast.leaving.is_none() && toast.expires.is_some_and(|at| at <= now) {
-                toast.leaving = Some(now);
-                changed = true;
-            }
-        }
-        let before = self.items.len();
-        self.items.retain(|t| {
-            t.leaving
-                .is_none_or(|at| !immediate && now.saturating_duration_since(at) < LEAVE_DURATION)
-        });
-        changed || self.items.len() != before
-    }
-
-    fn next_wakeup(&self) -> Option<Instant> {
-        self.items
-            .iter()
-            .filter_map(|toast| match toast.leaving {
-                Some(at) => Some(at + LEAVE_DURATION),
-                None => toast.expires,
-            })
-            .min()
-    }
-
-    fn schedule_wakeup(&mut self, cx: &mut Context<Self>) {
-        self.timer_generation = self.timer_generation.wrapping_add(1);
-        let Some(deadline) = self.next_wakeup() else {
-            self.timer_task = None;
-            return;
-        };
-        let now = cx.background_executor().now();
-        let wait = deadline.saturating_duration_since(now);
-        let generation = self.timer_generation;
-        self.timer_task = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(wait).await;
+    fn start_preview(&mut self, cx: &mut Context<Self>) {
+        let since = cx.background_executor().now();
+        let fade_out = cx.background_executor().timer(FADE_OUT_AT);
+        let expire = cx.background_executor().timer(PREVIEW_DURATION);
+        let timer = cx.spawn(async move |this, cx| {
+            fade_out.await;
+            let _ = this.update(cx, |_, cx| cx.notify());
+            expire.await;
             let _ = this.update(cx, |this, cx| {
-                if this.timer_generation != generation {
-                    return;
-                }
-                let now = cx.background_executor().now();
-                let immediate = cx.reduce_motion();
-                if this.tick_at(now, immediate) {
-                    cx.notify();
-                }
-                this.schedule_wakeup(cx);
+                this.preview = Preview::Hidden;
+                cx.notify();
             });
-        }));
+        });
+        self.preview = Preview::Showing {
+            since,
+            _timer: timer,
+        };
+    }
+
+    pub(super) fn dismiss(&mut self, cx: &mut Context<Self>) {
+        if self.open.take().is_some() {
+            *self.footprint.lock().unwrap() = None;
+            cx.notify();
+        }
+    }
+
+    pub(super) fn dismiss_on_layout_change(
+        &mut self,
+        window: &mut Window,
+        page: &FocusHandle,
+        cx: &mut Context<Self>,
+    ) {
+        let in_list = self.list.contains_focused(window, cx);
+        self.dismiss(cx);
+        if window.is_fullscreen() && (in_list || self.trigger.is_focused(window)) {
+            page.focus(window, cx);
+        } else if in_list {
+            self.trigger.focus(window, cx);
+        }
+    }
+
+    fn toggle(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.open.is_some() {
+            self.dismiss(cx);
+            self.trigger.focus(window, cx);
+        } else {
+            self.open = Some(GlobalState::register_deferred_popover(cx));
+            self.scroll.set_offset(Default::default());
+            self.list.focus(window, cx);
+            cx.notify();
+        }
+    }
+
+    fn history(
+        &self,
+        title: &'static str,
+        trigger: Rc<Cell<Bounds<Pixels>>>,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let colors = style::surfaces(cx);
+        let max_height = (window.viewport_size().height - px(super::caption::CAPTION_HEIGHT + 20.))
+            .min(px(360.));
+        let rows = self.items.iter().map(|item| {
+            let (icon, color) = item.kind.appearance(cx);
+            let kind = item.kind.label(self.ja);
+            div()
+                .id(("notification-item", item.id))
+                .test_support()
+                .role(Role::Label)
+                .aria_value(format!("{kind} · {} · {}", item.timestamp, item.text))
+                .flex()
+                .flex_col()
+                .flex_shrink_0()
+                .gap_1()
+                .border_t_1()
+                .border_color(colors.flyout_border)
+                .px_4()
+                .py_2()
+                .child(
+                    style::row()
+                        .gap_2()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(Icon::new(icon).size(px(15.)).text_color(color))
+                        .child(kind)
+                        .child(item.timestamp.clone()),
+                )
+                .child(div().whitespace_normal().child(item.text.clone()))
+        });
+        div()
+            .id("notification-history")
+            .test_support()
+            .accessibility_id("notification-history")
+            .role(Role::Dialog)
+            .aria_label(title)
+            .track_focus(&self.list)
+            .occlude()
+            .relative()
+            .w(px(MAX_WIDTH).min(window.viewport_size().width - px(16.)))
+            .max_h(max_height)
+            .flex()
+            .flex_col()
+            .rounded(px(style::RADIUS_LG))
+            .border_1()
+            .border_color(colors.flyout_border)
+            .bg(colors.flyout)
+            .shadow_md()
+            .text_size(px(style::TEXT_CAPTION))
+            .text_color(cx.theme().foreground)
+            .on_mouse_down_out(
+                cx.listener(move |this, event: &gpui_kit::MouseDownEvent, _, cx| {
+                    if !trigger.get().contains(&event.position) {
+                        this.dismiss(cx);
+                    }
+                }),
+            )
+            .on_key_down(
+                cx.listener(|this, event: &gpui_kit::KeyDownEvent, window, cx| {
+                    let scroll = &this.scroll;
+                    let y = scroll.offset().y;
+                    let page = scroll.bounds().size.height;
+                    let end = -scroll.max_offset().y;
+                    let target = match event.keystroke.key.as_str() {
+                        "escape" => {
+                            this.toggle(window, cx);
+                            cx.stop_propagation();
+                            return;
+                        }
+                        "tab" => {
+                            this.dismiss(cx);
+                            this.trigger.focus(window, cx);
+                            return;
+                        }
+                        "up" => y + px(42.),
+                        "down" => y - px(42.),
+                        "pageup" => y + page,
+                        "pagedown" => y - page,
+                        "home" => px(0.),
+                        "end" => end,
+                        _ => return,
+                    };
+                    scroll.set_offset(point(px(0.), target.clamp(end, px(0.))));
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .px_4()
+                    .py_3()
+                    .flex_shrink_0()
+                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                    .child(title),
+            )
+            .child(
+                div()
+                    .relative()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .id("notification-scroll")
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.scroll)
+                            .when(self.items.is_empty(), |body| {
+                                let empty = if self.ja {
+                                    "通知はありません"
+                                } else {
+                                    "No notifications"
+                                };
+                                body.child(
+                                    div()
+                                        .id("notification-empty")
+                                        .test_support()
+                                        .accessibility_id("notification-empty")
+                                        .role(Role::Label)
+                                        .aria_value(empty)
+                                        .px_4()
+                                        .pb_3()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(empty),
+                                )
+                            })
+                            .children(rows),
+                    )
+                    .child(Scrollbar::vertical("notification-scrollbar", &self.scroll)),
+            )
+            .child(super::study::popover_occlusion_probe(
+                self.footprint.clone(),
+                cx.weak_entity(),
+            ))
+    }
+
+    fn slot(&self, width: Pixels, window: &mut Window, cx: &Context<Self>) -> gpui_kit::Div {
+        let title = if self.ja {
+            "通知履歴"
+        } else {
+            "Notification history"
+        };
+        let (latest, fade) = if let Preview::Showing { since, .. } = self.preview {
+            let elapsed = cx
+                .background_executor()
+                .now()
+                .saturating_duration_since(since);
+            let reduce_motion = cx.reduce_motion() || !window.is_visible();
+            if !reduce_motion
+                && (elapsed < motion::COLOR || (FADE_OUT_AT..PREVIEW_DURATION).contains(&elapsed))
+            {
+                window.request_animation_frame();
+            }
+            (self.items.front(), fade_opacity(elapsed, reduce_motion))
+        } else {
+            (None, 1.)
+        };
+        let available = (width - px(DRAG_WIDTH)).min(px(MAX_WIDTH));
+        let summary = latest.filter(|_| available >= px(120.));
+        let (icon, color) = latest.map_or((IconName::Bell, cx.theme().muted_foreground), |item| {
+            item.kind.appearance(cx)
+        });
+        let label: SharedString = latest.map_or_else(
+            || title.into(),
+            |item| format!("{title} · {} · {}", item.kind.label(self.ja), item.text).into(),
+        );
+        let open = self.open.is_some();
+        let trigger = style::button("notifications")
+            .ghost()
+            .track_focus(&self.trigger)
+            .accessibility_id("notifications")
+            .accessibility_label(label)
+            .aria_expanded(open)
+            .toggled(open)
+            .h(px(ICON_WIDTH))
+            .min_w(px(ICON_WIDTH))
+            .max_w(available)
+            .p_0()
+            .on_click(cx.listener(|this, _, window, cx| this.toggle(window, cx)))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .overflow_hidden()
+                    .opacity(fade)
+                    .max_w(available - px(4.))
+                    .text_size(px(style::TEXT_CAPTION))
+                    .child(
+                        div()
+                            .w(px(32.))
+                            .flex_shrink_0()
+                            .flex()
+                            .justify_center()
+                            .child(Icon::new(icon).size(px(17.)).text_color(color)),
+                    )
+                    .when_some(summary, |row, item| {
+                        row.child(
+                            div()
+                                .id("notification-summary")
+                                .test_support()
+                                .min_w_0()
+                                .max_w(available - px(44.))
+                                .mr(px(8.))
+                                .truncate()
+                                .child(item.text.replace(['\n', '\r'], " ")),
+                        )
+                    }),
+            );
+        let trigger_bounds = Rc::new(Cell::new(Bounds::default()));
+        let popup = Popup::new("notification-popup", trigger)
+            .anchor(Anchor::TopRight)
+            .offset(px(8.))
+            .when(open, |popup| {
+                let measured = trigger_bounds.clone();
+                popup
+                    .on_position(move |_, bounds| measured.set(bounds))
+                    .content(self.history(title, trigger_bounds, window, cx))
+            });
+        div()
+            .size_full()
+            .flex()
+            .items_center()
+            .child(
+                div()
+                    .id("title-bar-drag")
+                    .test_support()
+                    .accessibility_id("title-bar-drag")
+                    .role(Role::TitleBar)
+                    .h_full()
+                    .flex_1()
+                    .min_w(px(DRAG_WIDTH))
+                    .window_control_area(WindowControlArea::Drag)
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        GlobalState::suppress_text_selection(cx)
+                    }),
+            )
+            .child(
+                div()
+                    .relative()
+                    // Only the foreground dialog announces its result while the title bar is covered.
+                    .when_some(latest.filter(|_| !self.modal_open), |body, item| {
+                        body.child(
+                            div()
+                                .id(("notification-live", item.id))
+                                .test_support()
+                                .absolute()
+                                .size(px(1.))
+                                .role(item.kind.role())
+                                .aria_label(item.text.clone())
+                                .a11y_synthetic_children({
+                                    let live = item.kind.live();
+                                    move |builder| builder.parent_node().set_live(live)
+                                }),
+                        )
+                    })
+                    .child(popup),
+            )
     }
 }
 
-impl Render for ToastHost {
+impl Render for Notifications {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.items.is_empty() {
-            return div().into_any_element();
+        // Fullscreen omits the title bar. A modal can cover it even when it is rendered.
+        if matches!(self.preview, Preview::Pending) && !self.modal_open && window.is_visible() {
+            self.start_preview(cx);
         }
-        let now = cx.background_executor().now();
-        let reduce = cx.reduce_motion();
-        let viewport = window.viewport_size();
-        let width = px(380.).min((viewport.width - px(40.)).max(px(200.)));
-        let tokens = super::style::surfaces(cx);
-        let theme = cx.theme();
-        let close_label = if self.ja { "閉じる" } else { "Close" };
-        let mut animating = false;
-
-        let cards: Vec<_> = self
-            .items
-            .iter()
-            .map(|toast| {
-                let id = toast.id;
-                let enter = if reduce {
-                    1.
-                } else {
-                    (now.saturating_duration_since(toast.born).as_secs_f32()
-                        / ENTER_DURATION.as_secs_f32())
-                    .min(1.)
-                };
-                let leave = toast.leaving.map(|at| {
-                    if reduce {
-                        1.
-                    } else {
-                        (now.saturating_duration_since(at).as_secs_f32()
-                            / LEAVE_DURATION.as_secs_f32())
-                        .min(1.)
-                    }
-                });
-                if enter < 1. || leave.is_some_and(|l| l < 1.) {
-                    animating = true;
-                }
-                let entered = super::motion::entering_easing().sample(enter);
-                let left = leave
-                    .map(|l| super::motion::exiting_easing().sample(l))
-                    .unwrap_or(0.);
-                let (glyph, tone_color) = match toast.kind {
-                    ToastKind::Error => (IconName::CircleX, theme.danger),
-                    ToastKind::Warning => (IconName::TriangleAlert, theme.warning),
-                    ToastKind::Success => (IconName::CircleCheck, theme.primary),
-                    ToastKind::Info => (IconName::Info, theme.primary),
-                };
-                let a11y_label: SharedString = match &toast.title {
-                    Some(title) => format!("{title}: {}", toast.text).into(),
-                    None => toast.text.clone(),
-                };
-                let card = div()
-                    .id(("toast", id))
-                    .test_support()
-                    .role(toast.role())
-                    .aria_label(a11y_label)
-                    .occlude()
-                    .relative()
-                    .w_full()
-                    .flex()
-                    .items_start()
-                    .gap(px(10.))
-                    .pl(px(14.))
-                    .pr(px(8.))
-                    .py(px(10.))
-                    .border_1()
-                    .border_color(tokens.flyout_border)
-                    .rounded(px(super::style::RADIUS_MD))
-                    .bg(tokens.flyout)
-                    .text_color(theme.foreground)
-                    .text_size(px(super::style::TEXT_CAPTION))
-                    .overflow_hidden()
-                    .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                        this.set_hovered(id, *hovered, cx);
-                    }))
-                    .child(
-                        div()
-                            .absolute()
-                            .left_0()
-                            .top_0()
-                            .bottom_0()
-                            .w(px(3.))
-                            .bg(tone_color),
-                    )
-                    .child(
-                        div()
-                            .mt(px(2.))
-                            .flex_shrink_0()
-                            .child(Icon::new(glyph).size(px(16.)).text_color(tone_color)),
-                    )
-                    .child(div().flex_1().min_w_0().flex().flex_col().map(|d| {
-                        match &toast.title {
-                            Some(title) => d
-                                .child(
-                                    div()
-                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                        .whitespace_normal()
-                                        .child(title.clone()),
-                                )
-                                .child(
-                                    div()
-                                        .mt(px(3.))
-                                        .line_height(super::style::chrome_line_height())
-                                        .text_color(theme.muted_foreground)
-                                        .whitespace_normal()
-                                        .child(toast.text.clone()),
-                                ),
-                            None => d.child(
-                                div()
-                                    .line_height(super::style::chrome_line_height())
-                                    .whitespace_normal()
-                                    .child(toast.text.clone()),
-                            ),
-                        }
-                    }))
-                    .child(
-                        super::style::icon_button(
-                            SharedString::from(format!("toast-{id}-close")),
-                            IconName::X,
-                            close_label,
-                        )
-                        .w(px(28.))
-                        .h(px(28.))
-                        .flex_shrink_0()
-                        .accessibility_id(format!("toast-{id}-close"))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.dismiss(id, cx);
-                        })),
-                    );
-                // Keep all card quads 100% opaque (a == 1.0) using clip mask + offset
-                // rather than opacity fading.
-                let reveal_progress = (entered * (1. - left)).clamp(0., 1.);
-                let offset_px = if leave.is_some() {
-                    left * 12.
-                } else {
-                    (1. - entered) * 12.
-                };
-                super::motion_controls::entrance_lift(card, reveal_progress, offset_px)
-            })
-            .collect();
-
-        if animating && !reduce {
-            window.request_animation_frame();
-        }
-
-        let stack = div()
-            .id("toast-host")
-            .test_support()
-            .absolute()
-            .right(px(20.))
-            .bottom(px(24.))
-            .w(width)
-            .max_w(px(380.))
-            .flex()
-            .flex_col()
-            .gap(px(8.))
-            .children(cards);
-
-        deferred(
-            anchored()
-                .position(point(px(0.), px(0.)))
-                .child(div().w(viewport.width).h(viewport.height).child(stack)),
-        )
-        .with_priority(50)
-        .into_any_element()
+        // Measure the actual gap after the localized tabs and utilities have been laid out.
+        let owner = cx.entity();
+        container_query(move |size, window, cx| {
+            owner.update(cx, |this, cx| this.slot(size.width, window, cx))
+        })
+        .flex_1()
+        .min_w(px(DRAG_WIDTH + ICON_WIDTH))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        application::Services,
-        commands,
-        runtime::DesktopHost,
-        ui::session::{Backend, Session},
-    };
-    use gpui_kit::{
-        AppContext, Bounds, TestAppContext, WindowBounds, WindowOptions, size,
-        test::{TestQueryExt, TestWindowExt},
-    };
 
     #[test]
-    fn max_four_live_notices_rotates_oldest() {
-        let mut host = ToastHost::standalone();
-        let start = Instant::now();
-        let ttl = Duration::from_secs(5);
-        for i in 1..=6 {
-            host.push_at(ToastKind::Info, None, format!("msg {i}"), ttl, start, false);
+    fn notification_fade_finishes_in_160_ms_and_respects_reduced_motion() {
+        assert_eq!(fade_opacity(Duration::ZERO, false), 0.);
+        let halfway = fade_opacity(Duration::from_millis(80), false);
+        assert!(halfway > 0. && halfway < 1.);
+        assert_eq!(fade_opacity(Duration::from_millis(160), false), 1.);
+        assert_eq!(fade_opacity(Duration::ZERO, true), 1.);
+        assert_eq!(fade_opacity(Duration::from_millis(4840), false), 1.);
+        let fading = fade_opacity(Duration::from_millis(4920), false);
+        assert!(fading > 0. && fading < 1.);
+        assert_eq!(fade_opacity(Duration::from_millis(4920), true), 1.);
+        for reduced in [false, true] {
+            assert_eq!(fade_opacity(Duration::from_secs(5), reduced), 0.);
         }
-        assert_eq!(host.live_count(), 4);
-        let live_texts: Vec<_> = host
-            .items
-            .iter()
-            .filter(|t| t.leaving.is_none())
-            .map(|t| t.text.as_ref())
-            .collect();
-        assert_eq!(live_texts, ["msg 3", "msg 4", "msg 5", "msg 6"]);
-
-        // Once leave duration completes, evicted items are dropped.
-        assert!(host.tick_at(start + LEAVE_DURATION, false));
-        assert_eq!(host.items.len(), 4);
-    }
-
-    #[test]
-    fn hover_pauses_expiry_and_grants_two_point_five_seconds_on_leave() {
-        let mut host = ToastHost::standalone();
-        let t0 = Instant::now();
-        let id = host.push_at(
-            ToastKind::Success,
-            Some("Saved".into()),
-            "Done",
-            Duration::from_secs(5),
-            t0,
-            false,
-        );
-        // Hover at 4s before expiry.
-        let t_hover = t0 + Duration::from_secs(4);
-        assert!(host.set_hovered_at(id, true, t_hover));
-        assert!(host.next_wakeup().is_none());
-
-        // Even well past the original 5s deadline, hovered toast stays live.
-        let t_later = t0 + Duration::from_secs(30);
-        assert!(!host.tick_at(t_later, false));
-        assert_eq!(host.live_count(), 1);
-
-        // Leave grants +2.5s.
-        assert!(host.set_hovered_at(id, false, t_later));
-        assert_eq!(host.next_wakeup(), Some(t_later + HOVER_GRACE));
-        assert!(!host.tick_at(t_later + Duration::from_millis(2400), false));
-        assert_eq!(host.live_count(), 1);
-
-        // At +2.5s it transitions to leaving, and after 167ms it is removed.
-        assert!(host.tick_at(t_later + HOVER_GRACE, false));
-        assert_eq!(host.live_count(), 0);
-        assert!(host.tick_at(t_later + HOVER_GRACE + LEAVE_DURATION, false));
-        assert!(host.is_empty());
-    }
-
-    struct ToastTestShell {
-        session: gpui_kit::Entity<Session>,
-        toasts: gpui_kit::Entity<ToastHost>,
-    }
-
-    impl Render for ToastTestShell {
-        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-            div().size_full().child(self.toasts.clone())
-        }
-    }
-
-    #[gpui_kit::test]
-    fn toast_host_renders_opaque_roles_and_dismisses_on_click(cx: &mut TestAppContext) {
-        cx.executor().allow_parking();
-        let root = tempfile::tempdir().unwrap();
-        let runtime = crate::runtime::test_runtime();
-        let state = Services::open_with_runtime(root.path().to_owned(), runtime.clone()).unwrap();
-        let mut settings = state.settings().unwrap();
-        settings.locale = "en".into();
-        commands::models::update_settings(&state, settings).unwrap();
-        let host = DesktopHost::new(
-            runtime,
-            |task| {
-                task();
-                Ok(())
-            },
-            |_| Ok(()),
-            |_| {},
-        );
-        let backend = Backend::new(state, host);
-
-        let (window, shell) = cx.update(|app| {
-            gpui_kit::init(app);
-            crate::ui::style::init(app);
-            app.set_reduce_motion(true);
-            gpui_kit::open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(Bounds {
-                        origin: Default::default(),
-                        size: size(px(1000.), px(700.)),
-                    })),
-                    ..Default::default()
-                },
-                app,
-                |_, app| {
-                    app.new(|cx| {
-                        let session = cx.new(|cx| Session::new(backend.clone(), cx));
-                        let toasts = cx.new(|cx| ToastHost::new(session.clone(), cx));
-                        ToastTestShell { session, toasts }
-                    })
-                },
-            )
-            .unwrap()
-        });
-
-        cx.update_window(window, |_, _, app| {
-            let session = shell.read(app).session.clone();
-            session.update(app, |s, cx| {
-                s.toast(ToastKind::Info, None, "Background notice", cx);
-                s.toast(ToastKind::Error, Some("Failed".into()), "Disk full", cx);
-            });
-        })
-        .unwrap();
-        cx.run_until_parked();
-        let (id_info, id_err) = cx
-            .update_window(window, |_, window, app| {
-                window.render_frame(app);
-                let alerts = window.find_all_by_role(Role::Alert);
-                let statuses = window.find_all_by_role(Role::Status);
-                assert_eq!(alerts.len(), 1);
-                assert_eq!(statuses.len(), 1);
-                assert!(alerts[0].bounds().size.width <= px(380.));
-                assert!(statuses[0].bounds().size.width <= px(380.));
-
-                let tokens = crate::ui::style::surfaces(app);
-                assert_eq!(tokens.flyout.a, 1.);
-                let scale = window.scale_factor();
-                for toast in [&alerts[0], &statuses[0]] {
-                    let bounds = toast.bounds();
-                    assert!(
-                        window.painted_quads().iter().any(|quad| {
-                            quad.background.as_solid() == Some(tokens.flyout)
-                                && (quad.bounds.origin.y.0 / scale - f32::from(bounds.top())).abs()
-                                    <= 1.
-                                && (quad.bounds.size.width.0 / scale - f32::from(bounds.size.width))
-                                    .abs()
-                                    <= 1.
-                        }),
-                        "each toast must paint its own opaque card"
-                    );
-                }
-
-                let ids: Vec<_> = shell
-                    .read(app)
-                    .toasts
-                    .read(app)
-                    .items
-                    .iter()
-                    .map(|t| t.id)
-                    .collect();
-                (ids[0], ids[1])
-            })
-            .unwrap();
-
-        cx.update_window(window, |_, window, app| {
-            window.click(SharedString::from(format!("toast-{id_err}-close")), app);
-            window.render_frame(app);
-            assert!(window.find_all_by_role(Role::Alert).is_empty());
-            assert_eq!(window.find_all_by_role(Role::Status).len(), 1);
-            window.click(SharedString::from(format!("toast-{id_info}-close")), app);
-            window.render_frame(app);
-            assert!(shell.read(app).toasts.read(app).is_empty());
-        })
-        .unwrap();
     }
 }

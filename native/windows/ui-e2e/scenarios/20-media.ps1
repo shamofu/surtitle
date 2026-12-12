@@ -37,6 +37,7 @@ Click-Ui -Id restore-subtitles-0 -Enabled
 Click-Ui -Id confirm-media-change -Enabled
 $null = Wait-Ui -Id restore-subtitles-3 -Enabled
 Wait-UiGone -Id confirm-media-change
+$null = Wait-Ui -Id media-success -Name 'Subtitle version changed'
 # With four subtitle editions in a compact window, Remove is below the fixed footer.
 $mediaWindow = Get-AppWindow
 $previousBounds = $mediaWindow.Current.BoundingRectangle
@@ -51,9 +52,31 @@ $null = Wait-UiState {
 Click-Ui -Id remove-media -Enabled
 Click-Ui -Id cancel-media-change
 Wait-UiGone -Id confirm-media-change
-$mediaWindow.GetCurrentPattern([Windows.Automation.TransformPattern]::Pattern).Resize($previousBounds.Width, $previousBounds.Height)
-Click-Ui -Id close-media -Enabled
+# The result and Close share the compact footer without covering one another.
+$result = (Wait-Ui -Id media-success).Current.BoundingRectangle
+$close = Wait-Ui -Id close-media -Enabled
+if ($result.IsEmpty -or $result.Right -gt $close.Current.BoundingRectangle.Left) {
+    throw 'The subtitle result must fit to the left of Close.'
+}
+Click-Ui -Element $close -Physical
 Wait-UiGone -Id close-media
+Assert-UiCaptionDrag $mediaWindow 'back-to-study'
+Assert-UiCaptionDrag $mediaWindow 'notifications'
+if ((Find-Ui -Id player-viewport) -or (Find-Ui -Id notification-history)) {
+    throw 'Dragging the caption opened Study or notification history.'
+}
+Click-Ui -Id notifications -Physical
+$history = Wait-Ui -Id notification-history
+$null = Wait-Ui -Root $history -Name '*Subtitle version changed*' -LikeName
+$null = Wait-Ui -Root $history -Name '*Subtitles imported*' -LikeName
+Send-UiKeys '{ESC}'
+Wait-UiGone -Id notification-history
+$mediaWindow.GetCurrentPattern([Windows.Automation.TransformPattern]::Pattern).Resize($previousBounds.Width, $previousBounds.Height)
+$null = Wait-UiState {
+    $current = $mediaWindow.Current.BoundingRectangle
+    [Math]::Abs($current.Width - $previousBounds.Width) -le 2 -and
+        [Math]::Abs($current.Height - $previousBounds.Height) -le 2
+} 'the original window size after closing media management'
 Click-Ui -Name $script:MainTitle -Type Button
 $null = Wait-Ui -Id player-viewport
 if (!(Find-Ui -Id 'cue-play-*')) { Click-Ui -Id study-rail-transcript }

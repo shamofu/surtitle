@@ -908,6 +908,7 @@ fn title_bar_at_840_keeps_direct_actions_and_returns_focus_across_resize(cx: &mu
 
 #[gpui_kit::test]
 fn compact_title_bar_more_supports_keyboard_and_restores_current_trigger(cx: &mut TestAppContext) {
+    use gpui_kit::test::TestEventExt;
     let harness = Harness::open(cx);
     let mut settings = harness.state.settings().unwrap();
     settings.locale = "ja".into();
@@ -980,6 +981,13 @@ fn compact_title_bar_more_supports_keyboard_and_restores_current_trigger(cx: &mu
     });
 
     cx.update_window(harness.window, |_, window, app| {
+        let position = window.find("title-bar-more").bounds().center();
+        window.pointer_down(position, gpui_kit::MouseButton::Left, app);
+        window.render_frame(app);
+        assert!(window.try_find("popup-menu").is_none());
+        window.pointer_up(point(px(1.), px(100.)), gpui_kit::MouseButton::Left, app);
+        window.render_frame(app);
+        assert!(window.try_find("popup-menu").is_none());
         window.click("title-bar-more", app);
         assert_eq!(window.find("popup-menu").focused(), Some(true));
         window.click("title-bar-more", app);

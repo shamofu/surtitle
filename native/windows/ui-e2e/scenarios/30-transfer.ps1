@@ -14,6 +14,7 @@ foreach ($format in 'srt', 'vtt', 'csv', 'tsv', 'json', 'zip') {
     $null = Wait-Ui -Id export-data -Enabled
     $null = Wait-UiState { Test-Path -LiteralPath $destination -PathType Leaf } "the $format export"
     $null = Wait-Ui -Id reveal-export-0
+    $null = Wait-Ui -Id transfer-result -Name 'Export complete'
     $null = Wait-Ui -Id export-path-0 -Name $destination
     switch ($format) {
         { $_ -in 'srt','vtt' } {
@@ -51,6 +52,7 @@ Click-Ui -Id choose-backup -Enabled
 Complete-FileDialog -Paths @((Join-Path $exportDir 'lesson.zip'))
 Click-Ui -Id confirm-restore -Enabled
 Wait-UiGone -Id confirm-restore
+$null = Wait-Ui -Id transfer-result -Name 'Backup restored*' -LikeName
 Click-Ui -Id close-transfer -Enabled
 Wait-UiGone -Id close-transfer
 # A restore rebuilds the Library from its new database in the same running
@@ -58,6 +60,11 @@ Wait-UiGone -Id close-transfer
 $null = Wait-Ui -Id 'study-*' -Name $script:MainTitle -Type Button -Enabled
 Restart-UiApp
 $null = Wait-Ui -Name $script:MainTitle -Type Button
+Click-Ui -Id notifications
+$history = Wait-Ui -Id notification-history
+$null = Wait-Ui -Root $history -Id notification-empty -Name 'No notifications'
+Send-UiKeys '{ESC}'
+Wait-UiGone -Id notification-history
 Click-Ui -Id nav-cards
 Click-Ui -Id notebook-cards
 $null = Wait-Ui -Id 'edit-card-*' -Enabled

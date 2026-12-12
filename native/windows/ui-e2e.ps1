@@ -299,7 +299,7 @@ try {
     }
     if ('fault' -in $profiles) { . (Join-Path $PSScriptRoot 'ui-e2e/fault-recovery.ps1') }
     if ($needsCompositor) { . (Join-Path $PSScriptRoot 'ui-e2e/compositor.ps1') }
-    if ('caption' -in $profiles) { . (Join-Path $PSScriptRoot 'ui-e2e/caption.ps1') }
+    if ('caption' -in $profiles -or '20-media' -in $storyNames) { . (Join-Path $PSScriptRoot 'ui-e2e/caption.ps1') }
 
     $currentProfile = $null
     foreach ($step in $plan) {

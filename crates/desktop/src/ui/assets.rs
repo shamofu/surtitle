@@ -12,6 +12,7 @@ gpui_kit::assets::icon_assets!(
         ArrowDownToLine,
         ArrowLeft,
         AudioLines,
+        Bell,
         BookmarkCheck,
         BookmarkPlus,
         BookOpen,

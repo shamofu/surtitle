@@ -41,6 +41,7 @@ use surtitle_core::SubtitleSegment;
 
 mod controls;
 mod panels;
+pub(super) use controls::popover_occlusion_probe;
 use controls::{PendingControl, WheelSteps};
 use panels::{BoundCandidate, CompanionTab};
 
@@ -194,6 +195,7 @@ pub(crate) struct StudyView {
     rate_footprint: Arc<std::sync::Mutex<Option<crate::player::SurfaceRect>>>,
     settings_footprint: Arc<std::sync::Mutex<Option<crate::player::SurfaceRect>>>,
     shortcuts_footprint: Arc<std::sync::Mutex<Option<crate::player::SurfaceRect>>>,
+    notifications_footprint: Arc<std::sync::Mutex<Option<crate::player::SurfaceRect>>>,
     rate_open: bool,
     rate_open_generation: u64,
     settings_open: bool,
@@ -215,6 +217,7 @@ impl StudyView {
         session: Entity<Session>,
         editors: Entity<super::editors::EditorRegistry>,
         sources: Entity<SourceEditors>,
+        notifications: &Entity<super::toasts::Notifications>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -287,6 +290,7 @@ impl StudyView {
                 cx.notify();
             }
         });
+        let notifications_changed = cx.observe(notifications, |_, _, cx| cx.notify());
         let changes =
             cx.subscribe_in(
                 &session,
@@ -482,6 +486,7 @@ impl StudyView {
             rate_footprint: Default::default(),
             settings_footprint: Default::default(),
             shortcuts_footprint: Default::default(),
+            notifications_footprint: notifications.read(cx).footprint.clone(),
             rate_open: false,
             rate_open_generation: 0,
             settings_open: false,
@@ -495,6 +500,7 @@ impl StudyView {
             meaning_signature: String::new(),
             meaning_waiting: false,
             _subscriptions: vec![
+                notifications_changed,
                 seek_events,
                 volume_events,
                 rate_events,
@@ -1540,6 +1546,7 @@ impl Render for StudyView {
         let rate_footprint = self.rate_footprint.clone();
         let settings_footprint = self.settings_footprint.clone();
         let shortcuts_footprint = self.shortcuts_footprint.clone();
+        let notifications_footprint = self.notifications_footprint.clone();
         let show_surface = self.playback_ready(cx);
         let video = div()
             .relative()
@@ -1565,23 +1572,18 @@ impl Render for StudyView {
                                 border_radius: 0.,
                             });
                         }
-                        if let Some(rect) = rate_footprint.lock().unwrap().clone() {
-                            occlusions.push(crate::player::SurfaceOcclusion {
-                                rect,
-                                border_radius: RADIUS_LG as f64,
-                            });
-                        }
-                        if let Some(rect) = settings_footprint.lock().unwrap().clone() {
-                            occlusions.push(crate::player::SurfaceOcclusion {
-                                rect,
-                                border_radius: RADIUS_LG as f64,
-                            });
-                        }
-                        if let Some(rect) = shortcuts_footprint.lock().unwrap().clone() {
-                            occlusions.push(crate::player::SurfaceOcclusion {
-                                rect,
-                                border_radius: RADIUS_LG as f64,
-                            });
+                        for footprint in [
+                            &rate_footprint,
+                            &settings_footprint,
+                            &shortcuts_footprint,
+                            &notifications_footprint,
+                        ] {
+                            if let Some(rect) = footprint.lock().unwrap().clone() {
+                                occlusions.push(crate::player::SurfaceOcclusion {
+                                    rect,
+                                    border_radius: RADIUS_LG as f64,
+                                });
+                            }
                         }
                         let visible = rect.intersect(&window.content_mask().bounds);
                         if visible.size.width <= px(0.) || visible.size.height <= px(0.) {
