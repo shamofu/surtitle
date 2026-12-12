@@ -18,6 +18,9 @@ time = { version = "0.3.55", features = ["formatting", "parsing", "macros", "lar
 [profile.dev]
 debug = 1
 
+[profile.dev.package."*"]
+debug = 0
+
 [profile.release]
 lto = "thin"
 strip = true
