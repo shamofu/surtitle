@@ -211,7 +211,7 @@ function Wait-UiState {
     do {
         if ($script:UiApp.HasExited) { throw "Surtitle exited ($($script:UiApp.ExitCode)) waiting for $Description" }
         try {
-            $value = & $Check
+            $private:value = & $Check
             if ($value) { return $value }
         } catch [Windows.Automation.ElementNotAvailableException] {
             # GPUI can replace a control between the query and reading its properties.
@@ -489,17 +489,33 @@ function Complete-FileDialog {
             }
         } 'the native filename field'
         $text = if ($Paths.Count -eq 1) { $Paths[0] } else { ($Paths | ForEach-Object { '"' + $_ + '"' }) -join ' ' }
-        $value = $edit.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern)
-        try {
-            $value.SetValue($text)
-        } catch [System.InvalidOperationException], [System.Runtime.InteropServices.COMException] {
+        $fileNamePattern = $edit.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern)
+        $useKeyboard = $Save.IsPresent
+        if ($Save) {
+            $null = Wait-UiState {
+                if (![SurtitleUiDesktop]::IsWindowVisible($dialogHandle)) {
+                    throw 'The Save dialog closed before it supplied a file name.'
+                }
+                $edit.Current.IsEnabled -and ![string]::IsNullOrWhiteSpace($fileNamePattern.Current.Value)
+            } 'the suggested file name in the Save dialog'
+            $null = [SurtitleUiDesktop]::Activate($dialogHandle)
+        } else {
+            try {
+                $fileNamePattern.SetValue($text)
+            } catch [System.InvalidOperationException], [System.Runtime.InteropServices.COMException] {
+                $useKeyboard = $true
+            }
+        }
+        if ($useKeyboard) {
             if (![SurtitleUiDesktop]::IsWindowVisible($dialogHandle)) {
                 throw 'The native file dialog closed before its file name could be set.'
             }
-            # A provider can refuse to edit the value. Fall back to physical
-            # input only while this exact picker and filename field own focus.
             $edit.SetFocus()
-            if (!(Test-UiFileDialogFieldFocus $edit $dialogHandle)) { throw }
+            if ($Save) {
+                $null = Wait-UiState { Test-UiFileDialogFieldFocus $edit $dialogHandle } 'focus on the Save dialog filename field'
+            } elseif (!(Test-UiFileDialogFieldFocus $edit $dialogHandle)) {
+                throw 'The native filename field does not have focus.'
+            }
             Send-UiKeys '^a'
             if (!(Test-UiFileDialogFieldFocus $edit $dialogHandle)) {
                 throw 'The native filename field lost focus before typing.'
@@ -510,10 +526,18 @@ function Complete-FileDialog {
             if (![SurtitleUiDesktop]::IsWindowVisible($dialogHandle)) {
                 throw 'The native file dialog closed before the selected paths were confirmed.'
             }
-            $value.Current.Value -ceq $text
+            if ($Save -and !(Test-UiFileDialogFieldFocus $edit $dialogHandle)) {
+                throw 'The Save dialog lost filename focus during input.'
+            }
+            $fileNamePattern.Current.Value -ceq $text
         } 'selected paths in the native file name field'
+        if ($Save -and $fileNamePattern.Current.Value -cne $text) {
+            throw 'The Save dialog changed the file name before confirmation.'
+        }
         if (Test-UiFileDialogFieldFocus $edit $dialogHandle) {
             Send-UiKeys '{ENTER}'
+        } elseif ($Save) {
+            throw 'The Save dialog lost filename focus before confirmation.'
         } else {
             # Depending on the shell version IDOK is a Button or SplitButton.
             # Resolve the actual HWND for this specific dialog and dispatch

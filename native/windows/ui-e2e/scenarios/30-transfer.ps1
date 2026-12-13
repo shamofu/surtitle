@@ -12,10 +12,19 @@ foreach ($format in 'srt', 'vtt', 'csv', 'tsv', 'json', 'zip') {
     $destination = Join-Path $exportDir "lesson.$format"
     Complete-FileDialog -Save -Paths @($destination)
     $null = Wait-Ui -Id export-data -Enabled
+    $actualPath = Wait-UiState {
+        $transferError = Find-Ui -Id transfer-error
+        if ($transferError) { throw "The $format export failed with '$($transferError.Current.Name)'" }
+        if (Find-Ui -Id transfer-result -Name 'Export complete') {
+            $path = Find-Ui -Id export-path-0
+            if ($path) { return $path.Current.Name }
+        }
+    } "the completed $format export path"
+    if ($actualPath -cne $destination) {
+        throw "Expected the $format export at '$destination' but Surtitle reported '$actualPath'"
+    }
     $null = Wait-UiState { Test-Path -LiteralPath $destination -PathType Leaf } "the $format export"
     $null = Wait-Ui -Id reveal-export-0
-    $null = Wait-Ui -Id transfer-result -Name 'Export complete'
-    $null = Wait-Ui -Id export-path-0 -Name $destination
     switch ($format) {
         { $_ -in 'srt','vtt' } {
             $contents = [IO.File]::ReadAllText($destination)

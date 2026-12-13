@@ -76,3 +76,4 @@ try {
 }
 Write-Output 'Native UI scenario planner tests passed.'
 & (Join-Path $PSScriptRoot 'test-affected.ps1')
+if ($IsWindows) { & (Join-Path $PSScriptRoot 'test-driver.ps1') }
