@@ -10,8 +10,10 @@ function Assert-Affected([string[]]$Paths, [string[]]$Expected) {
 
 Assert-Affected @() @()
 Assert-Affected @('docs/testing.md', 'crates/desktop/src/ui/tests/keyboard.rs') @()
-Assert-Affected @('crates/desktop/src/ui/caption.rs', 'native/windows/ui-e2e/caption.ps1') @('caption')
-Assert-Affected @('crates/desktop/src/ui/caption.rs', 'crates/desktop/src/ui/settings/forms.rs') @('caption', '40-settings')
+Assert-Affected @('crates/desktop/src/ui/caption.rs') @('20-media', 'caption')
+Assert-Affected @('native/windows/ui-e2e/caption.ps1') @('20-media', 'caption')
+Assert-Affected @('crates/desktop/src/ui/caption.rs', 'native/windows/ui-e2e/caption.ps1') @('20-media', 'caption')
+Assert-Affected @('crates/desktop/src/ui/caption.rs', 'crates/desktop/src/ui/settings/forms.rs') @('20-media', 'caption', '40-settings')
 Assert-Affected @('crates/desktop/src/ui/settings/render.rs') @('40-settings', '30-transfer')
 Assert-Affected @('crates/desktop/src/ui/media.rs') @('20-media', '50-management', 'compositor')
 Assert-Affected @('crates/desktop/src/player/video.rs', 'crates/desktop/src/player/native/render.rs') @('20-media', 'compositor')

@@ -1,3 +1,10 @@
+function Get-UiCaptionWidths([int]$AvailablePixels, [int]$Dpi) {
+    $scale = $Dpi / 96.0
+    if ($AvailablePixels -ge [Math]::Round(1120 * $scale)) { return 840, 1120 }
+    if ($AvailablePixels -ge [Math]::Round(1000 * $scale)) { return 840, 1000 }
+    throw "The caption fixture needs at least 1000 px of logical width. Available: $AvailablePixels physical px at $Dpi DPI."
+}
+
 function Get-UiE2ePlan {
     param(
         [Parameter(Mandatory)][AllowEmptyCollection()][string[]]$Scenario,

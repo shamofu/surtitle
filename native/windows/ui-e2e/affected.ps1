@@ -2,7 +2,7 @@
 function Get-UiScenarioForPath([string]$Path) {
     switch -Regex ($Path) {
         '^(docs/.*\.md|README\.md|AGENTS\.md|crates/desktop/src/ui/tests(/.*\.rs|\.rs))$' { return }
-        '^(crates/desktop/src/ui/caption\.rs|native/windows/ui-e2e/caption\.ps1)$' { return 'caption' }
+        '^(crates/desktop/src/ui/caption\.rs|native/windows/ui-e2e/caption\.ps1)$' { return '20-media', 'caption' }
         '^crates/desktop/src/ui/settings/(forms|tools|models)\.rs$' { return '40-settings' }
         '^crates/desktop/src/ui/settings(/.*)?\.rs$' { return '40-settings', '30-transfer' }
         '^crates/desktop/src/ui/media\.rs$' { return '20-media', '50-management', 'compositor' }

@@ -42,6 +42,15 @@ $caption = Get-UiE2ePlan -Scenario @('caption') -ScenarioDirectory $scenarioDire
 if ($caption.Profile -ne 'caption' -or $caption.UsesVideo) {
     throw 'Caption must have its own fixture profile without a video.'
 }
+Assert-Sequence 'Runner caption widths' (Get-UiCaptionWidths 1022 96) @(840, 1000)
+Assert-Sequence 'Wide caption at 150% DPI' (Get-UiCaptionWidths 1680 144) @(840, 1120)
+Assert-Sequence 'Narrow caption at 150% DPI' (Get-UiCaptionWidths 1679 144) @(840, 1000)
+try {
+    Get-UiCaptionWidths 999 96
+    throw 'The wide caption check was skipped.'
+} catch {
+    if ($_.Exception.Message -notlike '*1000 px*') { throw }
+}
 $settings = Get-UiE2ePlan -Scenario @('40-settings') -ScenarioDirectory $scenarioDirectory
 if ($settings.Profile -ne 'settings' -or $settings.UsesVideo) {
     throw 'Standalone Settings must have its own fixture profile without a video.'

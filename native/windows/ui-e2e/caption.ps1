@@ -4,6 +4,19 @@ using System.Runtime.InteropServices;
 public static class SurtitleCaptionWindow {
     [StructLayout(LayoutKind.Sequential)] public struct Rect { public int Left, Top, Right, Bottom; }
     [StructLayout(LayoutKind.Sequential)] public struct Point { public int X, Y; }
+    [StructLayout(LayoutKind.Sequential)]
+    public struct GuiThreadInfo {
+        public uint cbSize, flags;
+        public IntPtr hwndActive, hwndFocus, hwndCapture, hwndMenuOwner, hwndMoveSize, hwndCaret;
+        public Rect rcCaret;
+    }
+    [DllImport("user32.dll", SetLastError=true)] static extern bool GetGUIThreadInfo(uint thread, ref GuiThreadInfo info);
+    public static GuiThreadInfo InputState(uint thread) {
+        var info = new GuiThreadInfo { cbSize = (uint)Marshal.SizeOf<GuiThreadInfo>() };
+        if (!GetGUIThreadInfo(thread, ref info))
+            throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+        return info;
+    }
     [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hwnd, out Rect rect);
     [DllImport("user32.dll")] public static extern bool GetCursorPos(out Point point);
     [DllImport("user32.dll")] public static extern IntPtr WindowFromPhysicalPoint(Point point);
@@ -54,30 +67,69 @@ function Assert-UiCaptionDrag($Window, [string]$Id) {
     if (![SurtitleCaptionWindow]::GetWindowRect($handle, [ref]$before)) { throw "Cannot locate $Id." }
     $x = [int]($bounds.Left + $bounds.Width / 2)
     $y = [int]($bounds.Top + $bounds.Height / 2)
-    Assert-UiCaptionHit $handle $x $y 1 $Id
+    $ownerId = 0
+    $thread = [SurtitleUiDesktop]::GetWindowThreadProcessId($handle, [ref]$ownerId)
+    $dpi = [SurtitleUiDesktop]::GetDpiForWindow($handle)
+    if (!$thread -or $ownerId -ne $script:UiApp.Id -or !$dpi) { throw "Invalid caption window for $Id." }
     $screen = [Windows.Forms.Screen]::FromHandle($handle).WorkingArea
-    $step = if ($x -lt $screen.Left + $screen.Width / 2) { 24 } else { -24 }
+    $direction = if ($x -lt $screen.Left + $screen.Width / 2) { 1 } else { -1 }
+    $nudge = $direction * [int][Math]::Round(12 * $dpi / 96.0)
+    $pastSnapZone = $direction * [int][Math]::Round(64 * $dpi / 96.0)
+    $offset = 0
+    $timeout = [TimeSpan]::FromSeconds(3)
     $after = [SurtitleCaptionWindow+Rect]::new()
+    $stage = 'hit test'
+    $dragError = $null
     try {
+        Assert-UiCaptionHit $handle $x $y 1 $Id
+        $stage = 'mouse capture'
+        $clock = [Diagnostics.Stopwatch]::StartNew()
         [SurtitleUiDesktop]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero)
         try {
-            # Cross the drag threshold, then move again inside the system move loop.
-            foreach ($offset in 1, 2, 3) {
-                if ([SurtitleUiDesktop]::GetForegroundWindow() -ne $handle -or
-                    ![SurtitleUiDesktop]::SetCursorPos($x + $step * $offset, $y + 8 * $offset)) {
-                    throw "Lost the foreground caption while dragging $Id."
+            while ($true) {
+                if ($clock.Elapsed -ge $timeout) { throw "Timed out waiting for $stage." }
+                if ([SurtitleUiDesktop]::GetForegroundWindow() -ne $handle) { throw 'Lost the foreground window.' }
+                $state = [SurtitleCaptionWindow]::InputState($thread)
+                if ($state.hwndMoveSize -eq $handle) { break }
+                if ($state.hwndCapture -eq $handle) {
+                    $stage = 'native move loop'
+                    # Both the client and Windows can require motion before starting a drag.
+                    $offset = if ($offset -eq $nudge) { 2 * $nudge } else { $nudge }
+                    if (![SurtitleUiDesktop]::SetCursorPos($x + $offset, $y)) { throw 'Cannot start the drag.' }
                 }
-                Start-Sleep -Milliseconds 80
+                Start-Sleep -Milliseconds 16
+            }
+            $stage = 'move past snap zone'
+            if (![SurtitleUiDesktop]::SetCursorPos($x + $offset + $pastSnapZone, $y)) { throw 'Cannot move the pointer.' }
+            # Outline-only desktops commit the new rectangle on button release.
+            while ([Windows.Forms.SystemInformation]::DragFullWindows -and $clock.Elapsed -lt $timeout) {
+                if ([SurtitleCaptionWindow]::GetWindowRect($handle, [ref]$after) -and
+                    [Math]::Abs($after.Left - $before.Left) -gt 4) { break }
+                Start-Sleep -Milliseconds 16
             }
         } finally {
             [SurtitleUiDesktop]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero)
         }
-        $null = Wait-UiState {
-            [SurtitleCaptionWindow]::GetWindowRect($handle, [ref]$after) -and
+        $stage = 'window position after release'
+        do {
+            $moved = [SurtitleCaptionWindow]::InputState($thread).hwndMoveSize -ne $handle -and
+                [SurtitleCaptionWindow]::GetWindowRect($handle, [ref]$after) -and
                 [Math]::Abs($after.Left - $before.Left) -gt 4
-        } "a window move from $Id" 3
+            if ($moved) { break }
+            Start-Sleep -Milliseconds 16
+        } while ($clock.Elapsed -lt $timeout)
+        if (!$moved) { throw "Timed out waiting for a window move from $Id." }
+        $stage = 'window restoration'
+    } catch {
+        $dragError = $_.Exception.Message
     } finally {
-        if (![SurtitleCaptionWindow]::Resize($handle, $before)) { throw "Cannot restore window after dragging $Id." }
+        $position = if ([SurtitleCaptionWindow]::GetWindowRect($handle, [ref]$after)) {
+            "($($after.Left),$($after.Top))"
+        } else { 'unavailable' }
+        if (![SurtitleCaptionWindow]::Resize($handle, $before)) { $dragError += ' Cannot restore window.' }
+    }
+    if ($dragError) {
+        throw "Dragging $Id failed during $stage at $dpi DPI. Before ($($before.Left),$($before.Top)), after $position. $dragError"
     }
 }
 
@@ -104,7 +156,7 @@ function Test-UiCaption {
         'nav-settings' = 'Settings|設定'
     }
     try {
-        foreach ($width in 840, 1120) {
+        foreach ($width in (Get-UiCaptionWidths $client.Right $dpi)) {
             $physicalWidth = [int][Math]::Round($width * $scale)
             $target = [SurtitleCaptionWindow+Rect]::new()
             $target.Left = $original.Left
