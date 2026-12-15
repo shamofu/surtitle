@@ -30,6 +30,9 @@ public static class SurtitleCompositorProbe {
         GetClassName(hit, name, name.Capacity);
         return $"HWND={hit}, class={name}";
     }
+    public static bool IsVideoColor(byte r, byte g, byte b) =>
+        Math.Max(r, Math.Max(g, b)) - Math.Min(r, Math.Min(g, b)) >= 45;
+
     public static IntPtr VideoWindow(IntPtr parent) {
         IntPtr result = IntPtr.Zero;
         EnumChildWindows(parent, (window, unused) => {
@@ -58,6 +61,58 @@ function Save-UiCompositorImage([IntPtr]$Handle, [string]$Stem) {
     if (![SurtitleUiDesktop]::GetClientRect($Handle, [ref]$client)) { throw 'Cannot measure the compositor fixture client.' }
     $null = Save-UiClientImage $Handle $client.Right $client.Bottom $Stem
     Join-Path $script:EvidenceDir "$Stem.png"
+}
+
+function Measure-UiVideoViewport($Origin, $Viewport, [string]$ImagePath) {
+    $image = [Drawing.Bitmap]::new($ImagePath)
+    try {
+        $client = [Windows.Rect]::new($Origin.X, $Origin.Y, $image.Width, $image.Height)
+        $visible = [Windows.Rect]::Intersect($Viewport, $client)
+        $sampleCount = 0
+        $colored = 0
+        if (!$visible.IsEmpty) {
+            $left = [int][Math]::Ceiling($visible.Left - $Origin.X)
+            $top = [int][Math]::Ceiling($visible.Top - $Origin.Y)
+            $right = $visible.Right - $Origin.X
+            $bottom = $visible.Bottom - $Origin.Y
+            for ($y = $top + 4; $y -lt $bottom; $y += 8) {
+                for ($x = $left + 4; $x -lt $right; $x += 8) {
+                    $pixel = $image.GetPixel($x, $y)
+                    $sampleCount++
+                    if ([SurtitleCompositorProbe]::IsVideoColor($pixel.R, $pixel.G, $pixel.B)) { $colored++ }
+                }
+            }
+        }
+        # The compositor fixture uses testsrc2. Its color bars distinguish video
+        # from a black viewport even when playback is already paused at zero.
+        $ratio = if ($sampleCount) { $colored / $sampleCount } else { 0 }
+        [pscustomobject]@{
+            SampleCount = $sampleCount
+            Colored = $colored
+            Ratio = $ratio
+            Rendered = $colored -ge 64 -and $ratio -ge 0.25
+        }
+    } finally { $image.Dispose() }
+}
+
+function Wait-UiCompositorVideoImage([IntPtr]$Handle, $Origin, $Viewport, [string]$Mode, [int]$Seconds = 25) {
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    $progress = @{ Attempts = 0 }
+    try {
+        $path = Wait-UiState {
+            $progress.Attempts++
+            $progress.Samples = $null
+            $candidate = Save-UiCompositorImage $Handle "$Mode-before"
+            $frame = Measure-UiVideoViewport $Origin $Viewport $candidate
+            $progress.Samples = 'colored {0}/{1} ({2:P1})' -f $frame.Colored, $frame.SampleCount, $frame.Ratio
+            if ($frame.Rendered) { $candidate }
+        } "the first $Mode video frame" $Seconds
+    } catch {
+        if (!$progress.Samples -or $script:UiApp.HasExited) { throw }
+        throw "$_. Captures: $($progress.Attempts) in $($timer.ElapsedMilliseconds) ms, $($progress.Samples)."
+    }
+    Write-Host "$Mode first frame. Captures: $($progress.Attempts) in $($timer.ElapsedMilliseconds) ms, $($progress.Samples)."
+    return $path
 }
 
 function Test-UiCompositorVideoPoint($Video, [IntPtr]$VideoWindow, [Windows.Point]$Point) {
@@ -251,8 +306,12 @@ function Assert-UiVideoCoveredAndRestored($Mode, $Handle, $Origin, $Sample, $Bef
         $restored = 0
         for ($screenY = [int]$sample.Top + 3; $screenY -lt $sample.Bottom - 3; $screenY += 2) {
             for ($screenX = [int]$sample.Left + 3; $screenX -lt $sample.Right - 3; $screenX += 2) {
-                $before, $during, $after = $images | ForEach-Object { $_.GetPixel($screenX - $origin.X, $screenY - $origin.Y) }
-                if (($before.R, $before.G, $before.B | Measure-Object -Maximum -Minimum | ForEach-Object { $_.Maximum - $_.Minimum }) -lt 45) { continue }
+                $x = $screenX - $origin.X
+                $y = $screenY - $origin.Y
+                $before = $images[0].GetPixel($x, $y)
+                if (![SurtitleCompositorProbe]::IsVideoColor($before.R, $before.G, $before.B)) { continue }
+                $during = $images[1].GetPixel($x, $y)
+                $after = $images[2].GetPixel($x, $y)
                 $sampleCount++
                 $difference = [Math]::Abs($before.R - $during.R) + [Math]::Abs($before.G - $during.G) + [Math]::Abs($before.B - $during.B)
                 if ($difference -ge 65) { $covered++ }
@@ -302,7 +361,7 @@ function Test-UiCompositorOverlays($Mode, $Window, $Handle) {
     if (($videoWindow -ne [IntPtr]::Zero) -ne ($Mode -eq 'child-video')) {
         throw "Unexpected visible child video HWND ($videoWindow) for $Mode."
     }
-    $beforePath = Save-UiCompositorImage $handle "$Mode-before"
+    $beforePath = Wait-UiCompositorVideoImage $handle $origin $viewport $Mode
     Click-Ui -Id study-manage-media
     $control = (Wait-Ui -Id media-relink -Enabled).Current.BoundingRectangle
     $sample = [Windows.Rect]::Intersect($viewport, $control)
