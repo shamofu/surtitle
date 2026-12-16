@@ -153,8 +153,6 @@ fn approve_for_execution_with_retry(
     Ok(ApprovedExecution { plan, approval_id })
 }
 
-// This seam stays inside the application. Production creates the shared provider service;
-// integration tests use the same AI worker with offline authorization/transport.
 trait JobExecutor: Send + Sync {
     fn execute_next_with_guard(
         &self,
@@ -164,15 +162,14 @@ trait JobExecutor: Send + Sync {
     ) -> impl std::future::Future<Output = surtitle_ai::Result<Option<ExecutionResult>>> + Send;
 }
 
-impl JobExecutor for ProviderService {
+impl JobExecutor for VertexService {
     async fn execute_next_with_guard(
         &self,
         job_id: &str,
         approval_id: &str,
         before_send: impl FnMut() -> surtitle_ai::Result<()> + Send,
     ) -> surtitle_ai::Result<Option<ExecutionResult>> {
-        ProviderService::execute_next_scoped_with_guard(self, job_id, approval_id, before_send)
-            .await
+        VertexService::execute_next_scoped_with_guard(self, job_id, approval_id, before_send).await
     }
 }
 
@@ -206,7 +203,7 @@ pub(super) async fn run_approved(
         .await;
     }
     run_approved_with(state, quote_id, approved, |state| {
-        Ok(ProviderService::new(
+        Ok(VertexService::new(
             state.ai.clone(),
             CredentialVault::new(state.root.join("credentials"))?,
         )?
@@ -536,7 +533,6 @@ pub(crate) fn record_failure(
 fn failure_issue(phase: &str, error: &anyhow::Error) -> (&'static str, Option<u16>, &'static str) {
     match error.downcast_ref::<AiError>() {
         Some(AiError::Credentials) => ("credentials", None, "settings"),
-        Some(AiError::CreditExhausted) => ("credit_exhausted", Some(429), "review_unknown"),
         Some(AiError::Provider(429)) => ("provider", Some(429), "resume"),
         Some(AiError::Provider(status)) => ("provider", Some(*status), "settings"),
         Some(AiError::UnknownOutcome) => ("unknown_outcome", None, "review_unknown"),
@@ -618,24 +614,18 @@ pub fn resolve_unknown_attempt(
     attempt_id: String,
 ) -> std::result::Result<(), String> {
     (|| {
-        let mut pending = None;
-        for provider in [AiProvider::Vertex, AiProvider::Openai] {
-            if let Some(attempt) = state
-                .ai
-                .summary_for(provider)?
-                .unknown_attempts
-                .into_iter()
-                .find(|attempt| attempt.id == attempt_id)
-            {
-                pending = Some((provider, attempt.job_id));
-                break;
-            }
-        }
-        let (provider, job_id) = pending.context("Unknown request is no longer pending")?;
+        let job_id = state
+            .ai
+            .summary()?
+            .unknown_attempts
+            .into_iter()
+            .find(|attempt| attempt.id == attempt_id)
+            .context("Unknown request is no longer pending")?
+            .job_id;
         state.ai.acknowledge_unknown(&attempt_id)?;
         if !state
             .ai
-            .summary_for(provider)?
+            .summary()?
             .unknown_attempts
             .iter()
             .any(|attempt| attempt.job_id == job_id && attempt.state == "unknown")
@@ -649,14 +639,11 @@ pub fn resolve_unknown_attempt(
     .map_err(err)
 }
 
-pub fn resolve_all_unknown_attempts(
-    state: AppState,
-    provider: AiProvider,
-) -> std::result::Result<usize, String> {
+pub fn resolve_all_unknown_attempts(state: &AppState) -> std::result::Result<usize, String> {
     (|| {
         let attempts: Vec<String> = state
             .ai
-            .summary_for(provider)?
+            .summary()?
             .unknown_attempts
             .into_iter()
             .filter(|attempt| attempt.state == "unknown")

@@ -1,6 +1,6 @@
 //! Task validation and provider request bodies.
 use super::{AudioAttachment, RequestScope};
-use crate::{AiError, AiProvider, AudioRequestLimits, ExecutionConfig, Result, VertexAudioPolicy};
+use crate::{AiError, AudioRequestLimits, ExecutionConfig, Result, VertexAudioPolicy};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -99,30 +99,23 @@ impl RequestTask {
     }
 
     pub fn validate(&self) -> Result<()> {
-        self.validate_for_provider(AiProvider::Vertex)
-    }
-
-    pub fn validate_for_provider(&self, provider: AiProvider) -> Result<()> {
-        self.validate_with_limits(AudioRequestLimits::for_provider(provider))
+        self.validate_with_limits(AudioRequestLimits::legacy())
     }
 
     pub fn validate_with_execution(&self, execution: &ExecutionConfig) -> Result<()> {
         if let Some(policy) = execution.vertex_audio_policy {
-            if execution.provider != AiProvider::Vertex
-                || !matches!(
-                    (policy, self),
-                    (
-                        VertexAudioPolicy::TranscribeFileV1,
-                        Self::TranscribePreview { .. }
-                    ) | (
-                        VertexAudioPolicy::AudioUnderstandingFileV1,
-                        Self::AudioTranscription { .. }
-                    )
+            if !matches!(
+                (policy, self),
+                (
+                    VertexAudioPolicy::TranscribeFileV1,
+                    Self::TranscribePreview { .. }
+                ) | (
+                    VertexAudioPolicy::AudioUnderstandingFileV1,
+                    Self::AudioTranscription { .. }
                 )
-            {
+            ) {
                 return Err(AiError::Invalid(
-                    "Vertex audio preparation policy does not match the provider and audio task"
-                        .into(),
+                    "Vertex audio preparation policy does not match the audio task".into(),
                 ));
             }
         }

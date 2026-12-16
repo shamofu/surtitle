@@ -181,9 +181,7 @@ impl SileroVad {
             };
             let probability = self.infer_frame(&frame)?;
             detector.push(probability, valid)?;
-            // End conservative pause evidence at any uncertain frame. Review and
-            // the new OpenAI file policy use it; legacy planning keeps hysteresis.
-            conservative.push(conservative_probability(probability), valid)?;
+            conservative.push(review_speech_probability(probability), valid)?;
             total_samples += valid as u64;
             if total_samples >= next_progress {
                 progress(total_samples, &detector)?;
@@ -204,7 +202,7 @@ impl SileroVad {
     }
 }
 
-fn conservative_probability(probability: f32) -> f32 {
+fn review_speech_probability(probability: f32) -> f32 {
     if (0.35..0.5).contains(&probability) {
         0.5
     } else {
@@ -320,7 +318,7 @@ mod tests {
             {
                 planning.push(posterior, 512).unwrap();
                 review
-                    .push(conservative_probability(posterior), 512)
+                    .push(review_speech_probability(posterior), 512)
                     .unwrap();
             }
             assert_eq!(
@@ -343,7 +341,7 @@ mod tests {
         }
         let mut invalid = PauseDetector::new(16_000).unwrap();
         assert!(invalid
-            .push(conservative_probability(f32::NAN), 512)
+            .push(review_speech_probability(f32::NAN), 512)
             .is_err());
     }
     #[test]

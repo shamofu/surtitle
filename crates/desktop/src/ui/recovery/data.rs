@@ -213,7 +213,6 @@ fn field_label(key: &str, ja: bool) -> &str {
         "theme" => t("テーマ", "Theme"),
         "targetRetention" | "retentionInput" => t("目標記憶率", "Target retention"),
         "newPerDay" | "newCardsPerDay" => t("1日の新規カード数", "New cards per day"),
-        "activeProvider" => t("AI サービス", "AI provider"),
         "vertexProjectId" => t("Vertex プロジェクト ID", "Vertex project ID"),
         "vertexLocation" => t("Vertex リージョン", "Vertex location"),
         "term" => t("フレーズ", "Phrase"),
@@ -287,13 +286,9 @@ fn format_ai_continuation(value: &AiContinuation, ja: bool) -> String {
         "vocabulary" => t("語彙・解説", "Vocabulary & explanation"),
         other => other,
     };
-    let provider = match value.provider {
-        surtitle_core::AiProvider::Vertex => "Vertex AI",
-        surtitle_core::AiProvider::Openai => "OpenAI",
-    };
     let mut lines = vec![
         format!("{}: {}", t("処理内容", "Task"), purpose),
-        format!("{}: {}", t("AI サービス", "AI provider"), provider),
+        t("AI サービス: Vertex AI", "AI service: Vertex AI").into(),
         if value.whole_media {
             format!("{}: {}", t("範囲", "Range"), t("全編", "Whole media"))
         } else {

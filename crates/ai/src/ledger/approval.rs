@@ -19,16 +19,15 @@ pub(super) fn insert_job(
 ) -> Result<String> {
     let id = uuid::Uuid::new_v4().to_string();
     tx.execute(
-        "INSERT INTO ai_jobs(id,digest,plan_json,state,created_at_ms,quote_expires_at_ms,provider)
-         VALUES (?,?,?,?,?,?,?)",
+        "INSERT INTO ai_jobs(id,digest,plan_json,state,created_at_ms,quote_expires_at_ms)
+         VALUES (?,?,?,?,?,?)",
         params![
             id,
             digest,
             serde_json::to_string(plan)?,
             state,
             at,
-            at + 30 * 60 * 1000,
-            plan.provider().as_str()
+            at + 30 * 60 * 1000
         ],
     )?;
     for ordinal in 0..plan.requests.len() {
@@ -231,7 +230,7 @@ impl AiStore {
             return Err(AiError::ApprovalRequired);
         }
         self.check_model_permission(&plan, job_id, at)?;
-        if has_unknown_attempt(&tx, plan.execution.provider)? {
+        if has_unknown_attempt(&tx)? {
             return Err(AiError::UnknownOutcome);
         }
         // Other approved jobs may join the native dispatch queue. A currently

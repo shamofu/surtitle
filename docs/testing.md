@@ -48,7 +48,7 @@ Windows CI は PR で差分に対応するシナリオを実行し、共通 UI�
 
 ## 有料送信の台帳
 
-Linux CI は[台帳モデルの4設定](../.agents/skills/ai-dispatch-ledger/spec/)を TLC で検査します。Rust 実装との過去の照合点は `bda807a0eabb09b52558831cca5429705d4f85ea` です。SQLite と送信境界をローカルで検査するには次を実行します。
+Linux CI は[台帳モデルの3設定](../.agents/skills/ai-dispatch-ledger/spec/)を TLC で検査します。Rust 実装との過去の照合点は `bda807a0eabb09b52558831cca5429705d4f85ea` です。SQLite と送信境界をローカルで検査するには次を実行します。
 
 ```powershell
 cargo test -p surtitle-ai --lib --locked model_boundary_replay

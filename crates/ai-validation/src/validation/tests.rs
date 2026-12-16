@@ -116,7 +116,7 @@ fn old_root_marker_is_rejected_before_opening_or_creating_a_lock() {
     .unwrap();
     assert!(Context::open(directory.path()).is_err());
     assert!(!directory.path().join("instance.lock").exists());
-    assert!(!directory.path().join("ai-usage.sqlite").exists());
+    assert!(!directory.path().join("vertex-usage.sqlite").exists());
 }
 fn manifest() -> Manifest {
     let prepared = make_plan(
@@ -125,15 +125,11 @@ fn manifest() -> Manifest {
         "fixture-credential".into(),
         task(),
         ExecutionConfig {
-            provider: surtitle_ai::AiProvider::Vertex,
             model_id: "gemini-unlisted-fixture".into(),
             location: "global".into(),
             max_output_tokens: 1024,
             thinking: ThinkingConfig::Omit,
             response_mode: surtitle_ai::ResponseMode::GenerateContent,
-            openai_audio_chunking_strategy: None,
-            openai_audio_language_hint_format: None,
-            openai_audio_prompt: None,
             vertex_audio_policy: None,
         },
         None,
@@ -331,7 +327,7 @@ async fn validation_cli_reviews_request_and_campaign_scope_without_sending() {
 #[test]
 fn exact_scope_approval_and_explicit_retry_are_required() {
     let directory = tempfile::tempdir().unwrap();
-    let store = AiStore::open(directory.path().join("ai-usage.sqlite")).unwrap();
+    let store = AiStore::open(directory.path().join("vertex-usage.sqlite")).unwrap();
     let mut manifest = manifest();
     let quote = store.prepare(manifest.prepared.clone()).unwrap();
     manifest.job_id = quote.id.clone();
@@ -368,7 +364,7 @@ fn audio_duration_comes_from_pcm_data_and_cannot_be_declared_by_caller() {
 fn replaced_staged_audio_cannot_pair_a_new_identity_with_the_measured_duration() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("staged.wav");
-    let store = AiStore::open(directory.path().join("ai-usage.sqlite")).unwrap();
+    let store = AiStore::open(directory.path().join("vertex-usage.sqlite")).unwrap();
     fs::write(&path, wav(16000)).unwrap();
     let (measured, duration) = read_wav(&path, 30).unwrap();
     assert_eq!(duration, 1000);

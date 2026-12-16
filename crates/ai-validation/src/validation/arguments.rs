@@ -87,15 +87,11 @@ pub(super) fn parse_execution(args: &mut Arguments) -> Result<ExecutionConfig> {
         _ => return Err("Thinking level and budget are mutually exclusive".into()),
     };
     let config = ExecutionConfig {
-        provider: surtitle_ai::AiProvider::Vertex,
         model_id,
         location,
         max_output_tokens,
         thinking,
         response_mode,
-        openai_audio_chunking_strategy: None,
-        openai_audio_language_hint_format: None,
-        openai_audio_prompt: None,
         vertex_audio_policy: None,
     };
     config.validate().map_err(ai_error)?;

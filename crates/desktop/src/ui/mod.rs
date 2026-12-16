@@ -136,7 +136,7 @@ impl DesktopView {
             )
         });
         let settings =
-            cx.new(|cx| settings::SettingsView::new(session.clone(), editors.clone(), window, cx));
+            cx.new(|cx| settings::SettingsView::new(session.clone(), editors.clone(), cx));
         let ai = cx.new(|cx| ai::AiView::new(session.clone(), editors.clone(), window, cx));
         let title_bar = caption::TitleBarRow::new();
         let modals = cx.new(|cx| modals::ModalHost::new(session.clone(), window, cx));
@@ -218,7 +218,7 @@ impl DesktopView {
                         ai.open_draft_study(media_id.clone(), window, cx)
                     });
                 }
-                if let UiEvent::OpenAiJob(job_id) = event {
+                if let UiEvent::ShowAiJob(job_id) = event {
                     this.ai
                         .update(cx, |ai, cx| ai.open_job(job_id.clone(), window, cx));
                 }
@@ -910,7 +910,7 @@ impl DesktopView {
                         recovery::RecoveryAction::OpenUi { draft, recover } => {
                             this.open_ui_draft(draft.clone(), *recover, window, cx)
                         }
-                        recovery::RecoveryAction::OpenAi { id } => {
+                        recovery::RecoveryAction::ResumeAiRequest { id } => {
                             this.navigate(Route::Activity, window, cx);
                             this.ai
                                 .update(cx, |ai, cx| ai.open_continuation(id.clone(), window, cx));

@@ -374,7 +374,7 @@ fn activity_entry_and_local_dialog_save_reload_durable_unfinished_requests(
 }
 
 #[gpui_kit::test]
-fn activity_groups_show_the_selected_work_and_report_provider_usage(cx: &mut TestAppContext) {
+fn activity_groups_show_the_selected_work_and_report_vertex_usage(cx: &mut TestAppContext) {
     let harness = Harness::open(cx);
     harness.route(cx, "activity");
     let window = harness.activity_window(cx);
@@ -390,13 +390,6 @@ fn activity_groups_show_the_selected_work_and_report_provider_usage(cx: &mut Tes
                 .label()
                 .unwrap()
                 .contains("Vertex AI")
-        );
-        assert!(
-            window
-                .find("ai-usage-openai")
-                .label()
-                .unwrap()
-                .contains("OpenAI")
         );
         window.click("activity-tab-running", app);
         window.render_frame(app);
@@ -426,7 +419,6 @@ fn top_bar_activity_announces_and_displays_attention_badge(cx: &mut TestAppConte
         root.session.update(cx, |session, cx| {
             let mut snapshot = commands::ai::get_app_snapshot(&harness.state).unwrap();
             snapshot.jobs.push(crate::application::ai::JobSummary {
-                provider: surtitle_core::AiProvider::Vertex,
                 id: "attention-badge-job".into(),
                 media_id: Some("ui-media".into()),
                 kind: "translate".into(),
@@ -449,7 +441,6 @@ fn top_bar_activity_announces_and_displays_attention_badge(cx: &mut TestAppConte
                 usage: Default::default(),
             });
             snapshot.jobs.push(crate::application::ai::JobSummary {
-                provider: surtitle_core::AiProvider::Openai,
                 id: "running-job".into(),
                 media_id: Some("ui-media".into()),
                 kind: "transcribe".into(),
@@ -490,7 +481,6 @@ fn top_bar_activity_announces_and_displays_attention_badge(cx: &mut TestAppConte
             let mut snapshot = commands::ai::get_app_snapshot(&harness.state).unwrap();
             snapshot.settings.locale = "ja".into();
             snapshot.jobs.push(crate::application::ai::JobSummary {
-                provider: surtitle_core::AiProvider::Vertex,
                 id: "attention-badge-job".into(),
                 media_id: Some("ui-media".into()),
                 kind: "translate".into(),
@@ -580,11 +570,8 @@ fn request_dialog_ai_settings_button_persists_input_and_opens_settings_ai_tab(
     });
     harness.wait_window(cx, harness.window, "AI settings panel visible", |window| {
         window
-            .try_find("setting-activeProvider")
+            .try_find("vertex-credential-import")
             .is_some_and(|node| node.visible())
-            && window
-                .try_find("vertex-credential-import")
-                .is_some_and(|node| node.visible())
     });
     harness.close(cx);
 }
@@ -806,15 +793,11 @@ fn ai_request_dialog_uses_semantic_segmented_and_switch_controls(cx: &mut TestAp
             .any(|value| {
                 !value.whole_media
                     && value.kind == "translate"
-                    && value
-                        .model_inputs
-                        .get("vertex:transcription")
-                        .is_some_and(|raw| {
-                            raw.get("enabled").map(String::as_str) == Some("true")
-                                && raw.get("transcriptionMode").map(String::as_str)
-                                    == Some("subtitles")
-                                && raw.get("thinkingLevel").map(String::as_str) == Some("HIGH")
-                        })
+                    && value.model_inputs.get("transcription").is_some_and(|raw| {
+                        raw.get("enabled").map(String::as_str) == Some("true")
+                            && raw.get("transcriptionMode").map(String::as_str) == Some("subtitles")
+                            && raw.get("thinkingLevel").map(String::as_str) == Some("HIGH")
+                    })
             })
     });
     harness.close(cx);
@@ -826,8 +809,8 @@ fn request_dialog_acknowledges_unknown_inline_and_activity_shows_live_runtime(
 ) {
     let harness = Harness::open(cx);
     let execution = crate::application::models::fixture_execution();
-    let store =
-        surtitle_ai::AiStore::open(harness.root.path().join("data-v1/ai-usage.sqlite")).unwrap();
+    let store = surtitle_ai::AiStore::open(harness.root.path().join("data-v1/vertex-usage.sqlite"))
+        .unwrap();
     let plan = surtitle_ai::PreparedJob::new(
         "Inline ack test".into(),
         "inline-project".into(),
@@ -865,7 +848,7 @@ fn request_dialog_acknowledges_unknown_inline_and_activity_shows_live_runtime(
             .read(app)
             .snapshot
             .as_ref()
-            .and_then(|s| s.usage.get(&surtitle_core::AiProvider::Vertex))
+            .map(|s| &s.usage)
             .is_some_and(|b| b.unknown_attempts.iter().any(|a| a.id == attempt_id))
     });
     harness.update(cx, |root, window, cx| {
@@ -913,7 +896,7 @@ fn request_dialog_acknowledges_unknown_inline_and_activity_shows_live_runtime(
             .read(app)
             .snapshot
             .as_ref()
-            .and_then(|s| s.usage.get(&surtitle_core::AiProvider::Vertex))
+            .map(|s| &s.usage)
             .is_some_and(|b| b.unknown_attempts.is_empty())
     });
     // Exercise the approval callback with an already persisted job, without dispatching HTTP.
@@ -1016,7 +999,7 @@ fn selected_subtitles_prepare_offline_and_wait_for_a_paid_action(cx: &mut TestAp
     harness.update(cx, |root, _, cx| {
         root.session.update(cx, |s, cx| s.refresh(cx))
     });
-    harness.wait(cx, "offline provider configuration", |root, app| {
+    harness.wait(cx, "offline Vertex AI configuration", |root, app| {
         root.session
             .read(app)
             .snapshot
@@ -1054,12 +1037,7 @@ fn selected_subtitles_prepare_offline_and_wait_for_a_paid_action(cx: &mut TestAp
     let snapshot = commands::ai::get_app_snapshot(&harness.state).unwrap();
     assert_eq!(snapshot.prepared_requests.len(), 1);
     assert!(snapshot.jobs.is_empty());
-    assert_eq!(
-        snapshot.usage[&surtitle_core::AiProvider::Vertex]
-            .totals
-            .started_sends,
-        0
-    );
+    assert_eq!(snapshot.usage.totals.started_sends, 0);
     for (width, height) in [(1024., 720.), (760., 540.)] {
         cx.simulate_window_resize(harness.window, size(px(width), px(height)));
         cx.update_window(harness.window, |_, window, app| {
@@ -1479,8 +1457,8 @@ fn preparation_counts_use_elapsed_time_and_a_known_total_only(cx: &mut TestAppCo
 #[gpui_kit::test]
 fn unapproved_request_without_an_open_editor_can_be_discarded(cx: &mut TestAppContext) {
     let harness = Harness::open(cx);
-    let store =
-        surtitle_ai::AiStore::open(harness.root.path().join("data-v1/ai-usage.sqlite")).unwrap();
+    let store = surtitle_ai::AiStore::open(harness.root.path().join("data-v1/vertex-usage.sqlite"))
+        .unwrap();
     let plan = surtitle_ai::PreparedJob::new(
         "Unfinished offline request".into(),
         "offline".into(),

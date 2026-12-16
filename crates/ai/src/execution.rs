@@ -1,4 +1,4 @@
-use crate::{AiError, AiProvider, RequestTask, Result};
+use crate::{AiError, RequestTask, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -23,54 +23,28 @@ pub enum ResponseMode {
     #[default]
     GenerateContent,
     StreamGenerateContent,
-    Responses,
-    StreamResponses,
-    AudioTranscriptions,
 }
 pub(crate) const TRANSCRIBE_OUTPUT_TOKENS: u32 = 32_768;
 pub(crate) const GEMINI_4_STREAM_OUTPUT_TOKENS: u32 = 65_536;
 
 /// Single foreground request recommendation. Unknown models retain the conservative default.
-pub fn recommended_output_tokens(
-    provider: AiProvider,
-    model_id: &str,
-    response_mode: ResponseMode,
-) -> u32 {
-    if provider == AiProvider::Vertex {
-        match model_id.trim() {
-            "gemini-3.5-transcribe" | "gemini-3.5-transcribe-preview" => {
-                return TRANSCRIBE_OUTPUT_TOKENS
-            }
-            "gemini-4-argon" | "gemini-4-carbon"
-                if response_mode == ResponseMode::GenerateContent =>
-            {
-                return 32_768
-            }
-            "gemini-4-hydrogen" | "gemini-4-neon" | "gemini-4-argon" | "gemini-4-carbon" => {
-                return GEMINI_4_STREAM_OUTPUT_TOKENS
-            }
-            _ => {}
+pub fn recommended_output_tokens(model_id: &str, response_mode: ResponseMode) -> u32 {
+    match model_id.trim() {
+        "gemini-3.5-transcribe" | "gemini-3.5-transcribe-preview" => TRANSCRIBE_OUTPUT_TOKENS,
+        "gemini-4-argon" | "gemini-4-carbon" if response_mode == ResponseMode::GenerateContent => {
+            32_768
         }
+        "gemini-4-hydrogen" | "gemini-4-neon" | "gemini-4-argon" | "gemini-4-carbon" => {
+            GEMINI_4_STREAM_OUTPUT_TOKENS
+        }
+        _ => 16_384,
     }
-    16_384
 }
 
 impl ResponseMode {
     fn is_buffered(&self) -> bool {
         *self == Self::GenerateContent
     }
-}
-
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum OpenAiAudioChunkingStrategy {
-    Auto,
-}
-
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum OpenAiAudioLanguageHintFormat {
-    Languages,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,16 +54,10 @@ pub struct AudioRequestLimits {
 }
 
 impl AudioRequestLimits {
-    pub const fn for_provider(provider: AiProvider) -> Self {
-        match provider {
-            AiProvider::Vertex => Self {
-                maximum_bytes: 12 * 1024 * 1024,
-                maximum_duration_ms: 240_000,
-            },
-            AiProvider::Openai => Self {
-                maximum_bytes: crate::AudioAttachment::MAX_OPENAI_FILE_BYTES,
-                maximum_duration_ms: crate::AudioAttachment::MAX_OPENAI_DURATION_MS,
-            },
+    pub const fn legacy() -> Self {
+        Self {
+            maximum_bytes: 12 * 1024 * 1024,
+            maximum_duration_ms: 240_000,
         }
     }
 }
@@ -144,8 +112,6 @@ impl VertexAudioPolicy {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ExecutionConfig {
-    #[serde(default, skip_serializing_if = "AiProvider::is_vertex")]
-    pub provider: AiProvider,
     pub model_id: String,
     pub location: String,
     pub max_output_tokens: u32,
@@ -154,18 +120,6 @@ pub struct ExecutionConfig {
     // Omitting the legacy default preserves historical serialized plan digests.
     #[serde(default, skip_serializing_if = "ResponseMode::is_buffered")]
     pub response_mode: ResponseMode,
-    /// Frozen only for newly prepared OpenAI audio requests. Legacy absence is
-    /// significant: neither serialization nor resume adds an upstream option.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub openai_audio_chunking_strategy: Option<OpenAiAudioChunkingStrategy>,
-    /// New quotes can select plural hints; absence retains the legacy frozen
-    /// singular field and does not change existing plan serialization.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub openai_audio_language_hint_format: Option<OpenAiAudioLanguageHintFormat>,
-    /// Optional recording context, preserved verbatim in each frozen request.
-    /// Absence preserves historical plan bytes and upstream behavior.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub openai_audio_prompt: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vertex_audio_policy: Option<VertexAudioPolicy>,
 }
@@ -173,59 +127,22 @@ pub struct ExecutionConfig {
 impl ExecutionConfig {
     pub fn for_task(task: &RequestTask) -> Self {
         Self {
-            provider: AiProvider::Vertex,
             model_id: String::new(),
             location: "global".into(),
             max_output_tokens: task.max_output_tokens(),
             thinking: ThinkingConfig::Omit,
             response_mode: ResponseMode::GenerateContent,
-            openai_audio_chunking_strategy: None,
-            openai_audio_language_hint_format: None,
-            openai_audio_prompt: None,
             vertex_audio_policy: None,
         }
     }
     pub fn audio_limits(&self) -> AudioRequestLimits {
         self.vertex_audio_policy
             .map(VertexAudioPolicy::limits)
-            .unwrap_or_else(|| AudioRequestLimits::for_provider(self.provider))
+            .unwrap_or_else(AudioRequestLimits::legacy)
     }
     pub fn validate(&self) -> Result<()> {
-        if self.vertex_audio_policy.is_some() && self.provider != AiProvider::Vertex {
-            return Err(AiError::Invalid(
-                "Vertex audio preparation policy requires the Vertex provider".into(),
-            ));
-        }
-        if let Some(prompt) = &self.openai_audio_prompt {
-            // This is a local input bound, not an upstream model token limit.
-            if prompt.trim().is_empty()
-                || prompt.len() > 2000
-                || self.provider != AiProvider::Openai
-                || self.response_mode != ResponseMode::AudioTranscriptions
-            {
-                return Err(AiError::Invalid(
-                    "Audio context requires OpenAI audio transcriptions and 1–2000 UTF-8 bytes of nonblank text".into(),
-                ));
-            }
-        }
-        if self.openai_audio_language_hint_format.is_some()
-            && (self.provider != AiProvider::Openai
-                || self.response_mode != ResponseMode::AudioTranscriptions)
-        {
-            return Err(AiError::Invalid(
-                "Audio language hints require OpenAI audio transcriptions".into(),
-            ));
-        }
-        if self.openai_audio_chunking_strategy.is_some()
-            && (self.provider != AiProvider::Openai
-                || self.response_mode != ResponseMode::AudioTranscriptions)
-        {
-            return Err(AiError::Invalid(
-                "Audio chunking requires OpenAI audio transcriptions".into(),
-            ));
-        }
-        // Vertex model IDs become URL path segments; OpenAI IDs stay JSON values.
-        if !valid_provider_model_id(self.provider, &self.model_id)
+        // Model IDs are endpoint path segments.
+        if !valid_model_id(&self.model_id)
             || !(1..=63).contains(&self.location.len())
             || !self
                 .location
@@ -240,28 +157,7 @@ impl ExecutionConfig {
                 "Invalid model ID, location, or explicit output limit".into(),
             ));
         }
-        if self.provider == AiProvider::Openai {
-            if self.location != "global"
-                || !matches!(
-                    self.response_mode,
-                    ResponseMode::Responses
-                        | ResponseMode::StreamResponses
-                        | ResponseMode::AudioTranscriptions
-                )
-                || self.thinking != ThinkingConfig::Omit
-            {
-                return Err(AiError::Invalid(
-                    "Invalid OpenAI endpoint or unsupported thinking setting".into(),
-                ));
-            }
-        } else if !matches!(
-            self.response_mode,
-            ResponseMode::GenerateContent | ResponseMode::StreamGenerateContent
-        ) {
-            return Err(AiError::Invalid("Invalid Vertex response mode".into()));
-        }
-        if self.provider == AiProvider::Vertex
-            && self.model_id.to_ascii_lowercase().starts_with("gemini-4-")
+        if self.model_id.to_ascii_lowercase().starts_with("gemini-4-")
             && (matches!(self.thinking, ThinkingConfig::Budget { .. })
                 || matches!(&self.thinking, ThinkingConfig::Level { level } if level == "MINIMAL"))
         {
@@ -282,35 +178,6 @@ impl ExecutionConfig {
     }
     pub(crate) fn apply(&self, body: &mut Value) -> Result<()> {
         self.validate()?;
-        if self.provider == AiProvider::Openai {
-            let config = body.as_object_mut().ok_or(AiError::PreparationChanged)?;
-            config.insert("model".into(), self.model_id.clone().into());
-            match self.openai_audio_chunking_strategy {
-                Some(OpenAiAudioChunkingStrategy::Auto) => {
-                    config.insert("chunking_strategy".into(), "auto".into());
-                }
-                None => {
-                    config.remove("chunking_strategy");
-                }
-            }
-            match &self.openai_audio_prompt {
-                Some(prompt) => {
-                    config.insert("prompt".into(), prompt.clone().into());
-                }
-                None => {
-                    config.remove("prompt");
-                }
-            }
-            if self.response_mode != ResponseMode::AudioTranscriptions {
-                config.insert("max_output_tokens".into(), self.max_output_tokens.into());
-                config.insert("store".into(), false.into());
-                config.insert(
-                    "stream".into(),
-                    (self.response_mode == ResponseMode::StreamResponses).into(),
-                );
-            }
-            return Ok(());
-        }
         let config = body["generationConfig"]
             .as_object_mut()
             .ok_or_else(|| AiError::Invalid("Missing generation settings".into()))?;
@@ -330,21 +197,6 @@ impl ExecutionConfig {
     }
     pub(crate) fn endpoint(&self, project: &str) -> Result<String> {
         self.validate()?;
-        if self.provider == AiProvider::Openai {
-            if project != "openai" {
-                return Err(AiError::PreparationChanged);
-            }
-            return Ok(match self.response_mode {
-                ResponseMode::Responses | ResponseMode::StreamResponses => {
-                    "https://api.openai.com/v1/responses"
-                }
-                ResponseMode::AudioTranscriptions => {
-                    "https://api.openai.com/v1/audio/transcriptions"
-                }
-                _ => return Err(AiError::PreparationChanged),
-            }
-            .into());
-        }
         if !crate::models::valid_project_id(project) {
             return Err(AiError::PreparationChanged);
         }
@@ -356,7 +208,6 @@ impl ExecutionConfig {
         let method = match self.response_mode {
             ResponseMode::GenerateContent => "generateContent",
             ResponseMode::StreamGenerateContent => "streamGenerateContent?alt=sse",
-            _ => return Err(AiError::PreparationChanged),
         };
         Ok(format!(
             "https://{host}/v1/projects/{project}/locations/{}/publishers/google/models/{}:{method}",
@@ -375,13 +226,11 @@ pub(crate) fn fixture_execution(task: &RequestTask) -> ExecutionConfig {
 #[cfg(test)]
 mod tests;
 
-pub(crate) fn valid_provider_model_id(provider: AiProvider, id: &str) -> bool {
+pub(crate) fn valid_model_id(id: &str) -> bool {
     (1..=200).contains(&id.len())
         && id != "."
         && id != ".."
-        && id.bytes().all(|b| {
-            b.is_ascii_alphanumeric()
-                || b"-._@".contains(&b)
-                || provider == AiProvider::Openai && b == b':'
-        })
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-._@".contains(&b))
 }

@@ -21,28 +21,18 @@ pub struct Preferences {
     pub playback: PlaybackPreferences,
     pub tools: ToolSelections,
     pub credential_id: Option<String>,
-    #[serde(default)]
-    pub openai_credential_id: Option<String>,
-    #[serde(default, rename = "request_generations_v1")]
+    #[serde(default, rename = "request_generations_v2")]
     pub quote_generations: HashMap<String, u64>,
-    #[serde(default, rename = "prepared_requests_v1")]
+    #[serde(default, rename = "prepared_requests_v2")]
     pub quotes: HashMap<String, QuoteContext>,
     #[serde(default)]
     pub probes: HashMap<String, surtitle_tools::ProbeReport>,
     #[serde(default)]
     pub update_checks: HashMap<String, UpdateCheck>,
-    #[serde(default, rename = "ai_continuations_v1")]
+    #[serde(default, rename = "ai_continuations_v2")]
     pub ai_continuations: HashMap<String, super::continuations::AiContinuation>,
 }
 
-impl Preferences {
-    pub fn credential_for(&self, provider: surtitle_core::AiProvider) -> Option<&str> {
-        match provider {
-            surtitle_core::AiProvider::Vertex => self.credential_id.as_deref(),
-            surtitle_core::AiProvider::Openai => self.openai_credential_id.as_deref(),
-        }
-    }
-}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PlaybackPreferences {
     #[serde(
@@ -163,19 +153,18 @@ mod tests {
         let mut json = serde_json::to_value(Preferences::default()).unwrap();
         json["settings"]["locale"] = "en".into();
         json["credential_id"] = "previous-key-id".into();
-        json["openai_credential_id"] = "another-key-id".into();
-        json["quote_generations"] = serde_json::json!({"old-job":12});
-        json["quotes"] = serde_json::json!({"old-job":{"media_id":"old","kind":"translate","start_ms":0,"end_ms":1000}});
-        json["ai_continuations"] = serde_json::json!({"old":"old-format input"});
+        json["settings"]["vertexLocation"] = "us-central1".into();
+        json["settings"]["aiConfigurationGeneration"] = 12.into();
+        json["request_generations_v1"] = serde_json::json!({"old-job":12});
+        json["prepared_requests_v1"] = serde_json::json!({"old-job":{"media_id":"old","kind":"translate","start_ms":0,"end_ms":1000}});
+        json["ai_continuations_v1"] = serde_json::json!({"old":"old-format input"});
         std::fs::write(&path, serde_json::to_vec(&json).unwrap()).unwrap();
         let prefs = PreferencesStore::open(path).unwrap();
         let restored = prefs.read().unwrap();
         assert_eq!(restored.settings.locale, "en");
         assert_eq!(restored.credential_id.as_deref(), Some("previous-key-id"));
-        assert_eq!(
-            restored.openai_credential_id.as_deref(),
-            Some("another-key-id")
-        );
+        assert_eq!(restored.settings.vertex_location, "us-central1");
+        assert_eq!(restored.settings.ai_configuration_generation, 12);
         assert!(
             restored.quotes.is_empty()
                 && restored.quote_generations.is_empty()

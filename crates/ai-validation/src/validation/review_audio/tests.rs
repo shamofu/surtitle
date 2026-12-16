@@ -44,7 +44,7 @@ fn saved_transcribe_reparse_is_explicit_derived_output_without_ledger_or_input_c
     );
     assert_eq!(fs::read(&source).unwrap(), original);
     assert_eq!(fs::read(&audio).unwrap(), pcm);
-    assert!(!directory.path().join("ai-usage.sqlite").exists());
+    assert!(!directory.path().join("vertex-usage.sqlite").exists());
     request["attempts"][0]["evidence"]["evidenceTruncated"] = json!(true);
     fs::write(
         &source,
@@ -145,7 +145,7 @@ fn twenty_real_workflow_boundaries_use_shared_engine_without_mutating_input_or_u
     assert_eq!(fs::read(&manifest_path).unwrap(), before_manifest);
     assert_eq!(fs::read(&results_path).unwrap(), before_results);
     assert_eq!(fs::read(&audio).unwrap(), bytes);
-    assert!(!directory.path().join("ai-usage.sqlite").exists());
+    assert!(!directory.path().join("vertex-usage.sqlite").exists());
     assert!(!directory.path().join("instance.lock").exists());
     assert!(run(&manifest_path, &results_path, &output).is_err());
 }

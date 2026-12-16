@@ -238,7 +238,7 @@ function Assert-UiSendCount([int]$Approved, [int]$Sends) {
     # No jobs, approvals or cues are inserted by the driver.
     $probe = @'
 import pathlib, sqlite3, sys
-path = pathlib.Path(sys.argv[1], "data-v1", "ai-usage.sqlite").as_uri() + "?mode=ro"
+path = pathlib.Path(sys.argv[1], "data-v1", "vertex-usage.sqlite").as_uri() + "?mode=ro"
 with sqlite3.connect(path, uri=True) as db:
     approved = db.execute("SELECT COUNT(*) FROM ai_jobs WHERE approved_at_ms IS NOT NULL").fetchone()[0]
     sends = db.execute("SELECT COUNT(*) FROM ai_attempts WHERE dispatched_at_ms IS NOT NULL").fetchone()[0]

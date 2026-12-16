@@ -1,10 +1,7 @@
 //! Free, local audio preparation. This module never accesses Vertex or credentials.
 mod child;
 mod encoding;
-use encoding::{
-    encode_file_silence, encode_openai_file, encode_openai_file_silence, next_mature_chunk,
-    Encoders,
-};
+use encoding::{encode_file_silence, next_mature_chunk, Encoders};
 mod pause_evidence;
 #[cfg(test)]
 mod spoken_pause_test;
@@ -181,7 +178,6 @@ pub struct PreparationProgress {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AudioPreparationContext {
-    pub provider: crate::AiProvider,
     pub configuration_generation: u64,
 }
 
@@ -242,14 +238,10 @@ fn prepare_audio_inner(
     cancel: Arc<AtomicBool>,
     mut progress: impl FnMut(PreparationProgress),
 ) -> Result<AudioPreparationReceipt> {
-    let silence_file = options.chunks.profile() == Some(AudioChunkProfile::OpenAiFileSilence);
-    let openai_file =
-        silence_file || options.chunks.profile() == Some(AudioChunkProfile::OpenAiFile);
     let vertex_audio_policy = options
         .chunks
         .profile()
         .and_then(AudioChunkProfile::vertex_audio_policy);
-    let whole_file = openai_file || vertex_audio_policy.is_some();
     let audio_stream_index = options
         .audio_stream_index
         .ok_or_else(|| local_error("Select and verify an audio stream before preparation"))?;
@@ -257,9 +249,6 @@ fn prepare_audio_inner(
         || options.start_ms >= options.end_ms
         || options.end_ms > 7 * 24 * 60 * 60 * 1000
         || options.chunks.sample_rate != 16_000
-        || (openai_file
-            && options.end_ms.saturating_sub(options.start_ms)
-                > crate::AudioAttachment::MAX_OPENAI_DURATION_MS)
     {
         return Err(local_error("invalid audio selection or FFmpeg tool"));
     }
@@ -284,7 +273,11 @@ fn prepare_audio_inner(
     let required = total_ms
         // Whole-file encoding temporarily holds the spool, a PCM span copy,
         // and the encoded candidate; legacy staging only copies bounded spans.
-        .checked_mul(if whole_file { 100 } else { 80 })
+        .checked_mul(if vertex_audio_policy.is_some() {
+            100
+        } else {
+            80
+        })
         .and_then(|v| v.checked_add(64 * 1024 * 1024))
         .ok_or_else(|| local_error("audio size overflow"))?;
     if fs2::available_space(&output_root)? < required {
@@ -364,7 +357,7 @@ fn prepare_audio_inner(
                 end_sample: p.end_sample + start_sample,
             })
             .collect::<Vec<_>>();
-        if !whole_file {
+        if vertex_audio_policy.is_none() {
             loop {
                 let next = encoded_chunks
                     .last()
@@ -434,7 +427,7 @@ fn prepare_audio_inner(
         &pauses,
         options.chunks,
     )?;
-    let (chunks, audio) = if whole_file {
+    let (chunks, audio) = if let Some(policy) = vertex_audio_policy {
         drop(encoders);
         progress(PreparationProgress {
             phase: "extracting".into(),
@@ -456,37 +449,16 @@ fn prepare_audio_inner(
                 total_chunks: 0,
             });
         };
-        if let Some(policy) = vertex_audio_policy {
-            encode_file_silence(
-                &spool_path,
-                temporary.path(),
-                whole,
-                &vad_pause_evidence.pauses,
-                policy.limits(),
-                ffmpeg,
-                cancel.clone(),
-                report,
-            )?
-        } else {
-            let encode_file = if silence_file {
-                encode_openai_file_silence
-            } else {
-                encode_openai_file
-            };
-            encode_file(
-                &spool_path,
-                temporary.path(),
-                whole,
-                if silence_file {
-                    &vad_pause_evidence.pauses
-                } else {
-                    &pauses
-                },
-                ffmpeg,
-                cancel.clone(),
-                report,
-            )?
-        }
+        encode_file_silence(
+            &spool_path,
+            temporary.path(),
+            whole,
+            &vad_pause_evidence.pauses,
+            policy.limits(),
+            ffmpeg,
+            cancel.clone(),
+            report,
+        )?
     } else {
         let chunks = planned_chunks;
         let total_chunks = chunks.len() as u32;
@@ -553,11 +525,6 @@ fn prepare_audio_inner(
     let mut settings_fingerprint = serde_json::json!({"options":options,"chunks":chunks,"vadModel":assets.model_sha256,"ffmpeg":ffmpeg,"vadPauseEvidence":vad_pause_evidence});
     settings_fingerprint.sort_all_objects();
     let settings_sha256 = sha256_bytes(&serde_json::to_vec(&settings_fingerprint)?);
-    let validation_provider = if openai_file {
-        crate::AiProvider::Openai
-    } else {
-        crate::AiProvider::Vertex
-    };
     let prepared_job = PreparedJob::local_audio_draft_with_policy(
         options.title,
         PreparationBinding {
@@ -567,7 +534,6 @@ fn prepare_audio_inner(
             settings_sha256,
         },
         requests,
-        validation_provider,
         vertex_audio_policy,
     )?;
     // Local preparation is useful before credentials or billing are configured.
@@ -953,51 +919,6 @@ mod tests {
             provider: AudioTranscriptionProvider::TranscribePreview,
         };
         let mut observed_progress = Vec::new();
-        let whole_file = prepare_audio(
-            &source,
-            &temp.path().join("whole-file"),
-            &ffmpeg,
-            assets.clone(),
-            AudioPreparationOptions {
-                start_ms: 0,
-                end_ms: 360_000,
-                chunks: ChunkOptions::for_profile(
-                    serde_json::from_str("\"openai_file_silence\"").unwrap(),
-                ),
-                ..options.clone()
-            },
-            Arc::new(AtomicBool::new(false)),
-            |_| {},
-        )
-        .unwrap();
-        assert_eq!(whole_file.chunks.len(), 1);
-        assert_eq!(
-            whole_file.chunk_profile,
-            Some(AudioChunkProfile::OpenAiFileSilence)
-        );
-        assert!(!whole_file
-            .vad_pause_evidence
-            .as_ref()
-            .unwrap()
-            .pauses
-            .is_empty());
-        assert_eq!(whole_file.chunks[0].request_start_sample, 0);
-        assert_eq!(whole_file.chunks[0].request_end_sample, 360 * 16_000);
-        let audio = whole_file.prepared_job.requests[0]
-            .audio_attachment()
-            .unwrap();
-        assert_eq!(audio.duration_ms, 360_000);
-        assert!(audio.byte_len <= 25_000_000);
-        assert_eq!(
-            whole_file.prepared_job.provider(),
-            crate::AiProvider::Openai
-        );
-        let reopened: AudioPreparationReceipt = serde_json::from_slice(
-            &std::fs::read(whole_file.directory.join("receipt.json")).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(reopened.chunks, whole_file.chunks);
-        assert!(!whole_file.directory.join("decoded-selection.pcm").exists());
         let vertex_whole = prepare_audio(
             &source,
             &temp.path().join("vertex-whole-file"),
@@ -1014,6 +935,22 @@ mod tests {
         )
         .unwrap();
         assert_eq!(vertex_whole.chunks.len(), 1);
+        assert_eq!(
+            vertex_whole.chunk_profile,
+            Some(AudioChunkProfile::VertexTranscribeFileSilence)
+        );
+        assert!(!vertex_whole
+            .vad_pause_evidence
+            .as_ref()
+            .unwrap()
+            .pauses
+            .is_empty());
+        assert_eq!(vertex_whole.chunks[0].request_start_sample, 0);
+        assert_eq!(vertex_whole.chunks[0].request_end_sample, 360 * 16_000);
+        assert!(!vertex_whole
+            .directory
+            .join("decoded-selection.pcm")
+            .exists());
         assert_eq!(
             vertex_whole.prepared_job.execution.vertex_audio_policy,
             Some(crate::VertexAudioPolicy::TranscribeFileV1)

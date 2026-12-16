@@ -1,6 +1,6 @@
 //! Prepared audio identity and bounded integrity checks.
 use super::valid_sha;
-use crate::{sha256_bytes, AiError, AiProvider, AudioRequestLimits, Result};
+use crate::{sha256_bytes, AiError, AudioRequestLimits, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{fs::File, io::Read, path::PathBuf};
@@ -16,25 +16,12 @@ pub struct AudioAttachment {
 }
 
 impl AudioAttachment {
-    pub const MAX_OPENAI_FILE_BYTES: u64 = 25_000_000;
-    /// Matches the existing duration-usage accounting limit; not a chunk target.
-    pub const MAX_OPENAI_DURATION_MS: u64 = 86_400_000;
-
     pub fn from_file(path: PathBuf, source_start_ms: u64, duration_ms: u64) -> Result<Self> {
-        Self::from_file_for_provider(path, source_start_ms, duration_ms, AiProvider::Vertex)
-    }
-
-    pub fn from_file_for_provider(
-        path: PathBuf,
-        source_start_ms: u64,
-        duration_ms: u64,
-        provider: AiProvider,
-    ) -> Result<Self> {
         Self::from_file_with_limits(
             path,
             source_start_ms,
             duration_ms,
-            AudioRequestLimits::for_provider(provider),
+            AudioRequestLimits::legacy(),
         )
     }
 
@@ -71,10 +58,6 @@ impl AudioAttachment {
             source_start_ms,
             duration_ms,
         })
-    }
-
-    pub fn validate_for_provider(&self, provider: AiProvider) -> Result<()> {
-        self.validate_with_limits(AudioRequestLimits::for_provider(provider))
     }
 
     pub fn validate_with_limits(&self, limits: AudioRequestLimits) -> Result<()> {
@@ -118,20 +101,12 @@ impl AudioAttachment {
         self.verified_bytes().map(drop)
     }
 
-    pub fn verify_integrity_for_provider(&self, provider: AiProvider) -> Result<()> {
-        self.verified_bytes_for_provider(provider).map(drop)
-    }
-
     pub fn verify_integrity_with_limits(&self, limits: AudioRequestLimits) -> Result<()> {
         self.verified_bytes_with_limits(limits).map(drop)
     }
 
     pub(crate) fn verified_bytes(&self) -> Result<Vec<u8>> {
-        self.verified_bytes_for_provider(AiProvider::Vertex)
-    }
-
-    pub(crate) fn verified_bytes_for_provider(&self, provider: AiProvider) -> Result<Vec<u8>> {
-        self.verified_bytes_with_limits(AudioRequestLimits::for_provider(provider))
+        self.verified_bytes_with_limits(AudioRequestLimits::legacy())
     }
 
     pub(crate) fn verified_bytes_with_limits(&self, limits: AudioRequestLimits) -> Result<Vec<u8>> {

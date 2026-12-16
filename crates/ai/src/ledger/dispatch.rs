@@ -41,7 +41,7 @@ impl AiStore {
         if state != "approved" || plan.digest()? != digest {
             return Err(AiError::ApprovalRequired);
         }
-        if has_unknown_attempt(&tx, plan.execution.provider)? {
+        if has_unknown_attempt(&tx)? {
             return Err(AiError::UnknownOutcome);
         }
         if has_blocking_attempt(&tx)? {

@@ -282,10 +282,7 @@ fn deleting_completed_payload_keeps_service_usage_across_restart() {
     store.delete_job(&job.id).unwrap();
     let reopened = AiStore::open(directory.path().join("ai.db")).unwrap();
     assert!(reopened.list_jobs().unwrap().is_empty());
-    let totals = reopened
-        .summary_for(crate::AiProvider::Vertex)
-        .unwrap()
-        .totals;
+    let totals = reopened.summary().unwrap().totals;
     assert_eq!(
         (
             totals.started_sends,
@@ -295,12 +292,95 @@ fn deleting_completed_payload_keeps_service_usage_across_restart() {
         ),
         (1, 1, 61, 15)
     );
+}
+
+#[test]
+fn unknown_dispatch_blocks_an_already_approved_job_until_review() {
+    let (_directory, store) = store();
+    store.set_pacing_interval_ms(0).unwrap();
+    let first = store.prepare(plan()).unwrap();
+    store.approve(&first.id, &first.digest).unwrap();
+    let second = store.prepare(plan()).unwrap();
+    store.approve(&second.id, &second.digest).unwrap();
+    let request = store.reserve_next(&first.id).unwrap().unwrap();
+    store.validate_dispatch(&request).unwrap();
+    store.mark_unknown(&request.attempt_id).unwrap();
+    assert!(matches!(
+        store.reserve_next(&second.id),
+        Err(AiError::UnknownOutcome)
+    ));
+    store.acknowledge_unknown(&request.attempt_id).unwrap();
+    let next = store.reserve_next(&second.id).unwrap().unwrap();
+    assert_eq!(next.job_id, second.id);
+    store.release_unsent(&next.attempt_id, "fixture").unwrap();
+}
+
+#[test]
+fn unknown_dispatch_blocks_other_jobs_until_acknowledged_even_after_restart() {
+    let (directory, store) = store();
+    let first = store.prepare(plan()).unwrap();
+    store.approve(&first.id, &first.digest).unwrap();
+    let second = store.prepare(plan()).unwrap();
+    store.approve(&second.id, &second.digest).unwrap();
+    let third = store.prepare(plan()).unwrap();
+
+    let reservation = store.reserve_next(&first.id).unwrap().unwrap();
+    assert!(matches!(
+        store.reserve_next(&second.id),
+        Err(AiError::InFlight)
+    ));
+    store.validate_dispatch(&reservation).unwrap();
+    drop(store);
+
+    let reopened = AiStore::open(directory.path().join("ai.db")).unwrap();
+    reopened.recover_interrupted().unwrap();
+    let usage = reopened.summary().unwrap();
+    assert_eq!(usage.unknown_attempts.len(), 1);
+    assert_eq!(usage.unknown_attempts[0].job_id, first.id);
+    assert_eq!(usage.totals.started_sends, 1);
+    assert!(matches!(
+        reopened.approve(&third.id, &third.digest),
+        Err(AiError::UnknownOutcome)
+    ));
+    assert!(matches!(
+        reopened.reapprove(&second.id, &second.digest),
+        Err(AiError::UnknownOutcome)
+    ));
+    reopened
+        .acknowledge_unknown(&reservation.attempt_id)
+        .unwrap();
+    reopened.approve(&third.id, &third.digest).unwrap();
+    assert!(reopened.summary().unwrap().unknown_attempts.is_empty());
+    assert_eq!(reopened.summary().unwrap().totals.started_sends, 1);
+}
+
+#[test]
+fn cancelled_job_does_not_block_a_fresh_quote_for_the_same_plan() {
+    let (_directory, store) = store();
+    let plan = plan();
+    let first = store.prepare(plan.clone()).unwrap();
+    let reused = store.prepare(plan.clone()).unwrap();
+    assert_eq!(first.id, reused.id);
+    store.cancel(&first.id).unwrap();
+    let second = store.prepare(plan).unwrap();
+    assert_ne!(first.id, second.id);
+    assert_eq!(second.state, "prepared");
+}
+
+#[test]
+fn old_ledger_is_rejected_without_migration() {
+    let (directory, store) = store();
+    let conn = store.connect().unwrap();
+    conn.execute_batch("CREATE TABLE ai_validation_settings(id INTEGER); PRAGMA user_version=1;")
+        .unwrap();
+    drop(conn);
+    assert!(AiStore::open(directory.path().join("ai.db")).is_err());
     assert_eq!(
-        reopened
-            .summary_for(crate::AiProvider::Openai)
+        store
+            .connect()
             .unwrap()
-            .totals
-            .started_sends,
-        0
+            .query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))
+            .unwrap(),
+        1
     );
 }

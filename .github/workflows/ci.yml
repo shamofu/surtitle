@@ -38,7 +38,7 @@ jobs:
           curl --fail --silent --show-error --location --retry 3 \
             https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar --output "$jar"
           echo "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88  $jar" | sha256sum --check
-          for config in AiDispatchLedger{,_chart,_multi,_same_provider}.cfg; do
+          for config in AiDispatchLedger{,_chart,_multi}.cfg; do
             "$JAVA_HOME_21_X64/bin/java" -XX:+UseParallelGC -Xmx512m -jar "$jar" \
               -workers 1 -metadir "$RUNNER_TEMP/${config%.cfg}" -config "$config" AiDispatchLedger.tla
           done
@@ -180,7 +180,7 @@ jobs:
           test -x "$SURTITLE_TEST_FFMPEG" && test -x "$(dirname "$SURTITLE_TEST_FFMPEG")/ffprobe"
           cargo nextest run -p surtitle --lib --features e2e-test --locked --profile required --run-ignored only --ignore-default-filter --no-tests fail -E 'test(=application::media_tools::card_audio::tests::installed_ffmpeg_preserves_native_rate_wav_tail_without_padding) | test(=application::media_tools::card_audio::tests::installed_ffmpeg_preserves_source_clock_and_cleans_failed_outputs) | test(=ui::tests::notebook_flow::watch_capture_promote_review_and_return)'
           cargo nextest run -p surtitle-tools --lib --locked --profile required --run-ignored only --ignore-default-filter --no-tests fail -E 'test(=command::tests::multitrack_extraction_preserves_selected_stream)'
-          cargo nextest run -p surtitle-ai --lib --no-default-features --locked --profile required --run-ignored only --ignore-default-filter --no-tests fail -E 'test(=prepare::encoding::file_tests::openai_file_real_encoding_splits_only_oversized_files_and_preserves_pcm)'
+          cargo nextest run -p surtitle-ai --lib --no-default-features --locked --profile required --run-ignored only --ignore-default-filter --no-tests fail -E 'test(=prepare::encoding::file_tests::vertex_file_encoding_respects_byte_and_duration_limits_and_preserves_pcm)'
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         if: always()
         with:
@@ -268,7 +268,7 @@ jobs:
         run: |
           cargo nextest run -p surtitle --lib --features e2e-test --locked --profile required --run-ignored only --ignore-default-filter --no-tests fail -E 'test(=application::media_tools::card_audio::tests::installed_ffmpeg_preserves_native_rate_wav_tail_without_padding) | test(=application::media_tools::card_audio::tests::installed_ffmpeg_preserves_source_clock_and_cleans_failed_outputs) | test(=ui::tests::notebook_flow::watch_capture_promote_review_and_return) | test(=player::subtitle_tests::real_mpv_load_restores_position_and_maps_audio_stream) | test(/^player::native::composition_tests::/) | test(=application::transfer::restore_tests::real_mpv_restore_reconciles_resume_audio_subtitles_and_stale_ticks) | test(/^ui::tests::study_wheel::applied::/)'
           cargo nextest run -p surtitle-tools --lib --locked --profile required --run-ignored only --ignore-default-filter --no-tests fail -E 'test(=command::tests::multitrack_extraction_preserves_selected_stream)'
-          cargo nextest run -p surtitle-ai --lib --no-default-features --locked --profile required --run-ignored only --ignore-default-filter --no-tests fail -E 'test(=prepare::encoding::file_tests::openai_file_real_encoding_splits_only_oversized_files_and_preserves_pcm) | test(=prepare::tests::real_silero_and_ffmpeg_preserve_selection_time) | test(=prepare::tests::real_preparation_failures_remove_receipts_and_temporary_files)'
+          cargo nextest run -p surtitle-ai --lib --no-default-features --locked --profile required --run-ignored only --ignore-default-filter --no-tests fail -E 'test(=prepare::encoding::file_tests::vertex_file_encoding_respects_byte_and_duration_limits_and_preserves_pcm) | test(=prepare::tests::real_silero_and_ffmpeg_preserve_selection_time) | test(=prepare::tests::real_preparation_failures_remove_receipts_and_temporary_files)'
       - name: Measure video placement through the real Player and native host
         run: |
           cargo build -p surtitle --example native_host --features e2e-test --locked

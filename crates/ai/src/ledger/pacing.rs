@@ -27,8 +27,7 @@ pub(super) fn initialize(conn: &Connection) -> Result<()> {
             success_streak INTEGER NOT NULL DEFAULT 0 CHECK(success_streak BETWEEN 0 AND 2),
             last_dispatch_ms INTEGER, cooldown_until_ms INTEGER NOT NULL DEFAULT 0,
             policy_version INTEGER NOT NULL DEFAULT 2 CHECK(policy_version=2),
-            provider TEXT NOT NULL DEFAULT 'vertex' CHECK(provider IN ('vertex','openai')),
-            PRIMARY KEY(provider,project_id,model_id,location));";
+            PRIMARY KEY(project_id,model_id,location));";
     conn.execute_batch(SCHEMA)?;
     Ok(())
 }
@@ -62,12 +61,11 @@ fn lane(conn: &Connection, plan: &PreparedJob) -> Result<Lane> {
     Ok(conn
         .query_row(
             "SELECT interval_ms,last_dispatch_ms,cooldown_until_ms FROM ai_transcription_pacing
-         WHERE project_id=? AND model_id=? AND location=? AND provider=?",
+         WHERE project_id=? AND model_id=? AND location=?",
             params![
                 plan.project_id,
                 plan.execution.model_id,
-                plan.execution.location,
-                plan.execution.provider.as_str()
+                plan.execution.location
             ],
             |row| {
                 Ok(Lane {
@@ -191,10 +189,10 @@ impl AiStore {
         self.check_pacing(conn, plan, ordinal, at)?;
         if self.pacing_applies(plan, ordinal) {
             conn.execute(
-                "INSERT INTO ai_transcription_pacing(project_id,model_id,location,interval_ms,last_dispatch_ms,provider)
-                 VALUES (?,?,?,?,?,?) ON CONFLICT(provider,project_id,model_id,location)
+                "INSERT INTO ai_transcription_pacing(project_id,model_id,location,interval_ms,last_dispatch_ms)
+                 VALUES (?,?,?,?,?) ON CONFLICT(project_id,model_id,location)
                  DO UPDATE SET last_dispatch_ms=excluded.last_dispatch_ms",
-                params![plan.project_id,plan.execution.model_id,plan.execution.location,0,at,plan.execution.provider.as_str()],
+                params![plan.project_id,plan.execution.model_id,plan.execution.location,0,at],
             )?;
         }
         Ok(())
@@ -220,10 +218,10 @@ impl AiStore {
             .max(timing.at.saturating_add(interval + jitter))
             .max(timing.server_floor.unwrap_or(0));
         conn.execute(
-            "INSERT INTO ai_transcription_pacing(project_id,model_id,location,interval_ms,last_dispatch_ms,cooldown_until_ms,provider)
-             VALUES (?,?,?,?,?,?,?) ON CONFLICT(provider,project_id,model_id,location)
+            "INSERT INTO ai_transcription_pacing(project_id,model_id,location,interval_ms,last_dispatch_ms,cooldown_until_ms)
+             VALUES (?,?,?,?,?,?) ON CONFLICT(project_id,model_id,location)
              DO UPDATE SET interval_ms=excluded.interval_ms,success_streak=0,cooldown_until_ms=excluded.cooldown_until_ms",
-            params![plan.project_id,plan.execution.model_id,plan.execution.location,interval,lane.last_dispatch,next,plan.execution.provider.as_str()],
+            params![plan.project_id,plan.execution.model_id,plan.execution.location,interval,lane.last_dispatch,next],
         )?;
         Ok(Some(next))
     }
@@ -240,8 +238,8 @@ impl AiStore {
                 "UPDATE ai_transcription_pacing SET
                  interval_ms=CASE WHEN ? AND success_streak=2 THEN MAX(0,interval_ms-5000) ELSE interval_ms END,
                  success_streak=CASE WHEN ? THEN (success_streak+1)%3 ELSE 0 END
-                 WHERE project_id=? AND model_id=? AND location=? AND provider=?",
-                params![success,success,plan.project_id,plan.execution.model_id,plan.execution.location,plan.execution.provider.as_str()],
+                 WHERE project_id=? AND model_id=? AND location=?",
+                params![success,success,plan.project_id,plan.execution.model_id,plan.execution.location],
             )?;
         }
         Ok(())

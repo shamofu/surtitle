@@ -1,38 +1,6 @@
 //! Typed desktop facades; application services own all business logic.
 use crate::application::AppState;
 
-pub fn save_openai_api_key(state: &AppState, api_key: String) -> std::result::Result<(), String> {
-    let result = crate::application::models::save_openai_api_key(state.clone(), api_key);
-    if result.is_ok() {
-        state
-            .changes
-            .publish(crate::application::changes::ChangeDomain::Settings, None);
-        state
-            .changes
-            .publish(crate::application::changes::ChangeDomain::Jobs, None);
-    }
-    result
-}
-
-pub fn remove_openai_api_key(state: &AppState) -> std::result::Result<(), String> {
-    let result = crate::application::models::remove_openai_api_key(state.clone());
-    if result.is_ok() {
-        state
-            .changes
-            .publish(crate::application::changes::ChangeDomain::Settings, None);
-        state
-            .changes
-            .publish(crate::application::changes::ChangeDomain::Jobs, None);
-    }
-    result
-}
-
-pub async fn list_openai_models(
-    state: &AppState,
-) -> std::result::Result<Vec<surtitle_ai::DiscoveredModel>, String> {
-    crate::application::models::list_openai_models(state.clone()).await
-}
-
 pub async fn list_vertex_models(
     state: &AppState,
     location: Option<String>,

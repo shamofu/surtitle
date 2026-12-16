@@ -123,11 +123,7 @@ impl RequestDialog {
         let generation = store.generation();
         let lease = store.continuation_epoch(&value.id);
         if let Some(snapshot) = &session.read(cx).snapshot
-            && (value.provider, value.ai_configuration_generation)
-                != (
-                    snapshot.settings.active_provider,
-                    snapshot.settings.ai_configuration_generation,
-                )
+            && value.ai_configuration_generation != snapshot.settings.ai_configuration_generation
         {
             value.models.clear();
             for raw in value.model_inputs.values_mut() {
@@ -180,7 +176,7 @@ impl RequestDialog {
             }
             if matches!(event, UiEvent::Snapshot) {
                 let current = this.configuration(cx);
-                if current != (this.value.provider, this.value.ai_configuration_generation) {
+                if current != this.value.ai_configuration_generation {
                     this.quote = None;
                     this.value.models.clear();
                     this.value.preparation_id = None;
@@ -239,17 +235,12 @@ impl RequestDialog {
         }
         this
     }
-    fn configuration(&self, cx: &gpui_kit::App) -> (surtitle_core::AiProvider, u64) {
+    fn configuration(&self, cx: &gpui_kit::App) -> u64 {
         self.session
             .read(cx)
             .snapshot
             .as_ref()
-            .map(|s| {
-                (
-                    s.settings.active_provider,
-                    s.settings.ai_configuration_generation,
-                )
-            })
+            .map(|s| s.settings.ai_configuration_generation)
             .unwrap_or_default()
     }
     fn purpose(&self) -> &'static str {
@@ -358,12 +349,12 @@ impl RequestDialog {
             },
         );
     }
-    fn resolve_all_unknown(&mut self, provider: surtitle_core::AiProvider, cx: &mut Context<Self>) {
+    fn resolve_all_unknown(&mut self, cx: &mut Context<Self>) {
         let backend = self.session.read(cx).backend.clone();
         let state = backend.state.clone();
         self.perform(
             cx,
-            async move { commands::ai::resolve_all_unknown_attempts(&state, provider).map(|_| ()) },
+            async move { commands::ai::resolve_all_unknown_attempts(&state).map(|_| ()) },
             |this, _, cx| {
                 this.session.update(cx, |session, cx| session.refresh(cx));
                 if this.quote.is_some() {
@@ -379,8 +370,7 @@ impl RequestDialog {
         self.value.start = self.start.read(cx).value().to_string();
         self.value.end = self.end.read(cx).value().to_string();
         self.value.focus_term = self.focus.read(cx).value().to_string();
-        let (provider, generation) = self.configuration(cx);
-        self.value.provider = provider;
+        let generation = self.configuration(cx);
         self.value.ai_configuration_generation = generation;
         if let Err(error) = self.store.continuation(self.value.clone(), self.lease) {
             self.error = Some(error);
@@ -430,7 +420,6 @@ impl RequestDialog {
         preparation: &TranscriptionPreparation,
         cx: &gpui_kit::App,
     ) -> bool {
-        let (provider, _) = self.configuration(cx);
         let selected_track = self
             .session
             .read(cx)
@@ -439,7 +428,6 @@ impl RequestDialog {
             .and_then(|s| s.media.iter().find(|m| m.id == self.value.media_id))
             .and_then(|m| m.audio_stream_index);
         preparation.compatible
-            && preparation.provider == provider
             && preparation.media_id == self.value.media_id
             && preparation.repair_parent_job_id.is_none()
             && preparation.audio_stream_index == selected_track
@@ -447,7 +435,6 @@ impl RequestDialog {
             && self.value.whole_media == preparation.whole_media
             && self.model(cx).is_some_and(|model| {
                 let profile = crate::application::transcript::policy::profile(
-                    provider,
                     false,
                     &model.transcription_mode,
                 );
@@ -535,10 +522,7 @@ impl RequestDialog {
             .read(cx)
             .snapshot
             .as_ref()
-            .is_some_and(|snapshot| match snapshot.settings.active_provider {
-                surtitle_core::AiProvider::Vertex => snapshot.settings.credential_configured,
-                surtitle_core::AiProvider::Openai => snapshot.settings.openai.credential_configured,
-            })
+            .is_some_and(|snapshot| snapshot.settings.credential_configured)
     }
     fn estimate(&mut self, preparation: Option<String>, cx: &mut Context<Self>) {
         if !self.credential_configured(cx) {
@@ -616,7 +600,6 @@ impl RequestDialog {
                         &state,
                         preparation.clone(),
                         model,
-                        Some(value.provider),
                         Some(value.ai_configuration_generation),
                     )
                     .await?;
@@ -638,7 +621,6 @@ impl RequestDialog {
                         &state,
                         QuoteRequest {
                             source_cue_ids: value.source_cue_ids,
-                            provider: Some(value.provider),
                             ai_configuration_generation: Some(value.ai_configuration_generation),
                             media_id: value.media_id,
                             kind: value.kind,
@@ -675,13 +657,10 @@ impl RequestDialog {
         let Some(quote) = self.quote.clone() else {
             return;
         };
-        let (provider, generation) = self.configuration(cx);
-        if let Some(error) = policy::approval_error(
-            &quote,
-            provider,
-            generation,
-            surtitle_core::datetime::now_ms(),
-        ) {
+        let generation = self.configuration(cx);
+        if let Some(error) =
+            policy::approval_error(&quote, generation, surtitle_core::datetime::now_ms())
+        {
             self.error = Some(localized(cx, error));
             return;
         }
@@ -867,7 +846,7 @@ impl Render for RequestDialog {
             form.set_disabled(frozen, cx);
         });
         let model = self.session.read(cx);
-        let (provider, generation) = self.configuration(cx);
+        let generation = self.configuration(cx);
         let credential_configured = self.credential_configured(cx);
         let chosen = self.model(cx);
         let model_configured = chosen
@@ -1091,9 +1070,8 @@ impl Render for RequestDialog {
             options = options.child(div().text_color(theme.muted_foreground).child(
                 locale_format!(
                 cx,
-                "{} · モデル: {}",
-                "{} · model: {}",
-                super::provider_name(provider),
+                "Vertex AI · モデル: {}",
+                "Vertex AI · model: {}",
                 chosen
                     .as_ref()
                     .map(|m| m.model_id.as_str())
@@ -1113,7 +1091,7 @@ impl Render for RequestDialog {
                         })),
                 )
                 .when(self.options_open, |view| view.child(options));
-            let open_ai_settings = Button::new("ai-settings")
+            let show_ai_settings = Button::new("ai-settings")
                 .accessibility_id("ai-settings")
                 .self_start()
                 .label(localized(
@@ -1146,7 +1124,7 @@ impl Render for RequestDialog {
                     column()
                         .gap_2()
                         .child(Alert::warning("request-setup-warning", setup_message).small())
-                        .child(open_ai_settings),
+                        .child(show_ai_settings),
                 );
             }
             if self.preparing {
@@ -1331,9 +1309,9 @@ impl Render for RequestDialog {
         let unknown_attempts: Vec<super::UnknownAttemptRow> = model
             .snapshot
             .as_ref()
-            .and_then(|snapshot| snapshot.usage.get(&provider))
-            .map(|usage| {
-                usage
+            .map(|snapshot| {
+                snapshot
+                    .usage
                     .unknown_attempts
                     .iter()
                     .map(|attempt| {
@@ -1398,7 +1376,7 @@ impl Render for RequestDialog {
                     ack_view.update(cx, |this, cx| this.resolve_unknown(ack_id, cx));
                 },
                 Some(move |cx: &mut gpui_kit::App| {
-                    ack_all_view.update(cx, |this, cx| this.resolve_all_unknown(provider, cx));
+                    ack_all_view.update(cx, |this, cx| this.resolve_all_unknown(cx));
                 }),
                 cx,
             );
@@ -1406,12 +1384,8 @@ impl Render for RequestDialog {
         }
         let mut blocked_reason = None;
         if let Some(quote) = &self.quote {
-            blocked_reason = policy::approval_error(
-                quote,
-                provider,
-                generation,
-                surtitle_core::datetime::now_ms(),
-            );
+            blocked_reason =
+                policy::approval_error(quote, generation, surtitle_core::datetime::now_ms());
             content = column()
                 .gap_3()
                 .child(quote_content(quote, cx))

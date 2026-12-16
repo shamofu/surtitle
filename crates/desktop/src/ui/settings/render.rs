@@ -1053,8 +1053,6 @@ fn recovery_fields_summary(recovery: &EditFields, t: impl Fn(&str, &str) -> Stri
             "proficiency" => t("学習レベルの目安", "Learning level"),
             "vertexLocation" => t("Vertex AI ロケーション", "Vertex AI location"),
             "aiModels" => t("Vertex AI モデル設定", "Vertex AI models"),
-            "activeProvider" => t("AIサービス", "AI provider"),
-            "openaiModels" => t("OpenAI モデル設定", "OpenAI models"),
             "modelInputs" => t("モデル設定の入力値", "Model form inputs"),
             other => other.to_owned(),
         };

@@ -25,8 +25,6 @@ const SETTINGS_KEYS: &[&str] = &[
     "vertexLocation",
     "aiModels",
     "aiPacingIntervalMs",
-    "activeProvider",
-    "openaiModels",
 ];
 
 /// Run on the desktop's service executor, never while holding a GPUI update.
@@ -146,16 +144,8 @@ pub fn settings_fields(settings: &AppSettings) -> EditFields {
         "proficiency" => proficiency, "vertexLocation" => vertex_location,
         "aiPacingIntervalMs" => ai_pacing_interval_ms);
     fields.insert(
-        "activeProvider".into(),
-        settings.active_provider.as_str().into(),
-    );
-    fields.insert(
         "aiModels".into(),
         serde_json::to_string(&settings.ai_models).expect("model preferences serialize"),
-    );
-    fields.insert(
-        "openaiModels".into(),
-        serde_json::to_string(&settings.openai.ai_models).expect("model preferences serialize"),
     );
     fields.insert(
         "retentionInput".into(),
@@ -172,11 +162,7 @@ pub fn settings_from_fields(fields: &EditFields, base: &AppSettings) -> AppSetti
         let Some(value) = fields.get(*key).and_then(|raw| setting_value(key, raw)) else {
             continue;
         };
-        if *key == "openaiModels" {
-            next["openai"]["aiModels"] = value;
-        } else {
-            next[*key] = value;
-        }
+        next[*key] = value;
     }
     serde_json::from_value(next).expect("validated editable settings preserve the DTO")
 }
@@ -268,7 +254,7 @@ fn setting_value(key: &str, raw: &str) -> Option<Value> {
             let ms: u32 = raw.trim().parse().ok()?;
             (u64::from(ms) <= surtitle_ai::MAX_PACING_INTERVAL_MS).then(|| Value::from(ms))
         }
-        "aiModels" | "openaiModels" => {
+        "aiModels" => {
             let models: std::collections::BTreeMap<String, surtitle_core::AiModelPreference> =
                 serde_json::from_str(raw).ok()?;
             models
@@ -279,7 +265,6 @@ fn setting_value(key: &str, raw: &str) -> Option<Value> {
         "sentencePause" | "reviewAutoplayAudio" => Some(Value::Bool(raw == "true")),
         "theme" if !["dark", "light", "system"].contains(&raw) => None,
         "locale" if !["ja", "en"].contains(&raw) => None,
-        "activeProvider" if !["vertex", "openai"].contains(&raw) => None,
         "motionPreference" if !["system", "reduce"].contains(&raw) => None,
         "captionGapMode" if !["review", "preview"].contains(&raw) => None,
         "learningLanguage" | "explanationLanguage" | "vertexLocation" if raw.trim().is_empty() => {

@@ -73,7 +73,8 @@ impl Fixture {
     }
 
     fn charges(&self) -> rusqlite::Connection {
-        rusqlite::Connection::open(self.directory.path().join("data-v1/ai-usage.sqlite")).unwrap()
+        rusqlite::Connection::open(self.directory.path().join("data-v1/vertex-usage.sqlite"))
+            .unwrap()
     }
 
     fn rows(&self) -> Vec<surtitle_core::SubtitleSegment> {
@@ -253,7 +254,8 @@ fn restarting_a_partial_job_preserves_rows_ids_and_one_previous_version() {
     assert_eq!(
         before,
         ledger_snapshot(
-            &rusqlite::Connection::open(directory.path().join("data-v1/ai-usage.sqlite")).unwrap()
+            &rusqlite::Connection::open(directory.path().join("data-v1/vertex-usage.sqlite"))
+                .unwrap()
         )
     );
 }
@@ -304,7 +306,8 @@ fn restoring_subtitles_detaches_a_running_publication_and_restart_does_not_repub
     assert_eq!(
         before,
         ledger_snapshot(
-            &rusqlite::Connection::open(directory.path().join("data-v1/ai-usage.sqlite")).unwrap()
+            &rusqlite::Connection::open(directory.path().join("data-v1/vertex-usage.sqlite"))
+                .unwrap()
         )
     );
 }

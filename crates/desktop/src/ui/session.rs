@@ -133,7 +133,7 @@ pub(crate) enum UiEvent {
     Transfer,
     Recovery,
     DraftStudy(String),
-    OpenAiJob(String),
+    ShowAiJob(String),
     AiEstimateDiscarded(String),
     AiApproved {
         source: super::ai::AiPanel,

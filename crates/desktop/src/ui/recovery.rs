@@ -24,7 +24,7 @@ pub(crate) use data::{RecoveryItem, discard};
 #[derive(Clone, Debug)]
 pub(crate) enum RecoveryAction {
     OpenUi { draft: UiDraft, recover: bool },
-    OpenAi { id: String },
+    ResumeAiRequest { id: String },
     Discard(Box<RecoveryItem>),
 }
 
@@ -244,7 +244,9 @@ impl RecoveryView {
             RecoveryItem::Ai(value) => {
                 let entity = cx.entity();
                 crate::ui::modals::close_then(window, cx, move |cx| {
-                    entity.update(cx, |_, cx| cx.emit(RecoveryAction::OpenAi { id: value.id }));
+                    entity.update(cx, |_, cx| {
+                        cx.emit(RecoveryAction::ResumeAiRequest { id: value.id })
+                    });
                 });
             }
             _ => {}

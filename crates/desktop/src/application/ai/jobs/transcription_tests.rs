@@ -47,12 +47,10 @@ impl Fixture {
         // planner behavior, but their fresh quote uses the current audio policy.
         let settings = state.preferences.read().unwrap().settings.clone();
         receipt.chunk_profile = Some(crate::application::transcript::policy::profile(
-            settings.active_provider,
             false,
             "transcribe",
         ));
         receipt.preparation_context = Some(AudioPreparationContext {
-            provider: settings.active_provider,
             configuration_generation: settings.ai_configuration_generation,
         });
         receipt.prepared_job.execution.vertex_audio_policy =
@@ -85,7 +83,6 @@ impl Fixture {
         let quote = crate::application::transcript::preparation::create_transcription_quote(
             state.clone(),
             receipt.id.clone(),
-            None,
             None,
             None,
         )
@@ -273,7 +270,6 @@ async fn immutable_audio_preparation_uses_current_subtitles_at_quote_time_and_pr
             fixture.preparation_id.clone(),
             None,
             None,
-            None,
         )
         .await
         .unwrap();
@@ -329,7 +325,7 @@ async fn finished(worker: tokio::task::JoinHandle<Result<()>>) -> Result<()> {
 }
 
 fn attempts(root: &Path, job: &str) -> Vec<(String, u32, String, Option<i64>)> {
-    let connection = rusqlite::Connection::open(root.join("data-v1/ai-usage.sqlite")).unwrap();
+    let connection = rusqlite::Connection::open(root.join("data-v1/vertex-usage.sqlite")).unwrap();
     connection.prepare("SELECT id,ordinal,state,dispatched_at_ms FROM ai_attempts WHERE job_id=? ORDER BY ordinal,created_at_ms").unwrap()
         .query_map([job], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))).unwrap()
         .collect::<rusqlite::Result<Vec<_>>>().unwrap()
@@ -387,8 +383,9 @@ async fn observed_cooldown(fixture: &Fixture, mut checkpoint: Checkpoint) {
     // consume the wait before the test observes it. Advance it after assertions.
     let now = fixture.state.ai.now_ms();
     fixture.state.ai.set_test_time(now);
-    let conn = rusqlite::Connection::open(fixture.directory.path().join("data-v1/ai-usage.sqlite"))
-        .unwrap();
+    let conn =
+        rusqlite::Connection::open(fixture.directory.path().join("data-v1/vertex-usage.sqlite"))
+            .unwrap();
     conn.execute(
         "UPDATE ai_transcription_pacing SET cooldown_until_ms=?",
         [now + fixture.state.ai.pacing_interval_ms() as i64 + 2_000],
@@ -495,8 +492,9 @@ async fn observed_cooldown_waits_without_reserving_and_preserves_live_edits() {
     advance_to_pacing(&fixture.state, &fixture.quote.id, 1).await;
     finished(worker).await.unwrap();
     assert_eq!(service.sent_ordinals(), [0, 1]);
-    let conn = rusqlite::Connection::open(fixture.directory.path().join("data-v1/ai-usage.sqlite"))
-        .unwrap();
+    let conn =
+        rusqlite::Connection::open(fixture.directory.path().join("data-v1/vertex-usage.sqlite"))
+            .unwrap();
     let elapsed: i64 = conn
         .query_row(
             "SELECT MAX(dispatched_at_ms)-MIN(dispatched_at_ms) FROM ai_attempts WHERE job_id=?",
@@ -1282,7 +1280,7 @@ async fn restoring_subtitles_with_the_same_audio_stops_the_remaining_paid_dispat
         (1, "released", false)
     );
     let connection =
-        rusqlite::Connection::open(fixture.directory.path().join("data-v1/ai-usage.sqlite"))
+        rusqlite::Connection::open(fixture.directory.path().join("data-v1/vertex-usage.sqlite"))
             .unwrap();
     let dispatched: Option<i64> = connection
         .query_row(
@@ -1395,7 +1393,7 @@ async fn shorter_media_duration_stops_dispatch_beyond_the_current_source_scope()
         (1, "released", false)
     );
     let connection =
-        rusqlite::Connection::open(fixture.directory.path().join("data-v1/ai-usage.sqlite"))
+        rusqlite::Connection::open(fixture.directory.path().join("data-v1/vertex-usage.sqlite"))
             .unwrap();
     let dispatched: Option<i64> = connection
         .query_row(

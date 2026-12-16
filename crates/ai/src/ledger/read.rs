@@ -1,7 +1,7 @@
 //! Read-only job quotes, prepared plans, responses, and reported usage.
 use super::accounting::read_job;
 use super::{AiStore, AttemptSummary, JobQuote, ProviderUsage, RequestCounts, UsageTotals};
-use crate::{AiError, AiProvider, OutputFailureReason, ParsedOutput, PreparedJob, Result};
+use crate::{AiError, OutputFailureReason, ParsedOutput, PreparedJob, Result};
 use rusqlite::params;
 
 impl AiStore {
@@ -69,11 +69,24 @@ impl AiStore {
             [job_id],
             |r| r.get(0),
         )?;
-        Ok(JobQuote { id: job_id.into(), title: plan.title, digest, project_id: plan.project_id,
-            credential_id: plan.credential_id, binding: plan.binding, state, requests,
-            usage: usage_totals(&conn, "SELECT state,usage_json FROM ai_attempts WHERE job_id=? AND dispatched_at_ms IS NOT NULL", job_id)?,
-            remaining_ordinals,completed_requests,request_counts,created_at_ms,
-            audio_duration_ms, execution:plan.execution, total_output_tokens, quote_expires_at_ms: expiry,
+        Ok(JobQuote {
+            id: job_id.into(),
+            title: plan.title,
+            digest,
+            project_id: plan.project_id,
+            credential_id: plan.credential_id,
+            binding: plan.binding,
+            state,
+            requests,
+            usage: usage_totals(&conn, Some(job_id))?,
+            remaining_ordinals,
+            completed_requests,
+            request_counts,
+            created_at_ms,
+            audio_duration_ms,
+            execution: plan.execution,
+            total_output_tokens,
+            quote_expires_at_ms: expiry,
         })
     }
 
@@ -119,14 +132,10 @@ impl AiStore {
     }
 
     pub fn summary(&self) -> Result<ProviderUsage> {
-        self.summary_for(AiProvider::Vertex)
-    }
-
-    pub fn summary_for(&self, provider: AiProvider) -> Result<ProviderUsage> {
         let conn = self.connect()?;
-        let mut stmt = conn.prepare("SELECT a.id,a.job_id,a.ordinal,a.state,a.created_at_ms FROM ai_attempts a JOIN ai_jobs j ON j.id=a.job_id WHERE a.state='unknown' AND j.provider=? ORDER BY a.created_at_ms")?;
+        let mut stmt = conn.prepare("SELECT id,job_id,ordinal,state,created_at_ms FROM ai_attempts WHERE state='unknown' ORDER BY created_at_ms")?;
         let unknown_attempts = stmt
-            .query_map([provider.as_str()], |r| {
+            .query_map([], |r| {
                 Ok(AttemptSummary {
                     id: r.get(0)?,
                     job_id: r.get(1)?,
@@ -137,15 +146,19 @@ impl AiStore {
             })?
             .collect::<std::result::Result<_, _>>()?;
         Ok(ProviderUsage {
-            totals: usage_totals(&conn, "SELECT a.state,a.usage_json FROM ai_jobs j JOIN ai_attempts a ON j.id=a.job_id WHERE j.provider=? AND a.dispatched_at_ms IS NOT NULL", provider.as_str())?,
+            totals: usage_totals(&conn, None)?,
             unknown_attempts,
         })
     }
 }
 
-fn usage_totals(conn: &rusqlite::Connection, query: &str, scope: &str) -> Result<UsageTotals> {
-    let mut stmt = conn.prepare(query)?;
-    let mut rows = stmt.query([scope])?;
+fn usage_totals(conn: &rusqlite::Connection, job_id: Option<&str>) -> Result<UsageTotals> {
+    let mut stmt = conn.prepare(if job_id.is_some() {
+        "SELECT state,usage_json FROM ai_attempts WHERE job_id=? AND dispatched_at_ms IS NOT NULL"
+    } else {
+        "SELECT state,usage_json FROM ai_attempts WHERE dispatched_at_ms IS NOT NULL"
+    })?;
+    let mut rows = stmt.query(rusqlite::params_from_iter(job_id))?;
     let mut totals = UsageTotals::default();
     while let Some(row) = rows.next()? {
         totals.started_sends += 1;
@@ -157,19 +170,12 @@ fn usage_totals(conn: &rusqlite::Connection, query: &str, scope: &str) -> Result
             continue;
         };
         let values: serde_json::Value = serde_json::from_str(&json)?;
-        let duration = values["audioDurationMillis"].as_u64();
-        let tokens = crate::vertex::usage_counts(&values).ok();
-        if duration.is_none() && tokens.is_none() {
-            totals.unreported_sends += 1;
-        }
-        if let Some(duration) = duration {
-            totals.duration_reports += 1;
-            totals.audio_duration_ms = totals.audio_duration_ms.saturating_add(duration);
-        }
-        if let Some((input, output)) = tokens {
+        if let Ok((input, output)) = crate::vertex::usage_counts(&values) {
             totals.token_reports += 1;
             totals.input_tokens = totals.input_tokens.saturating_add(input);
             totals.output_tokens = totals.output_tokens.saturating_add(output);
+        } else {
+            totals.unreported_sends += 1;
         }
     }
     Ok(totals)

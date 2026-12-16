@@ -18,7 +18,6 @@ EXTENDS Naturals, FiniteSets, TLC
 
 CONSTANTS
     Jobs,               \* Finite set of prepared jobs
-    ProviderOf,         \* Function [Jobs -> {"vertex", "openai"}]
     MaxRetries,         \* Production bounded retry limit (2 in retries.rs; 1 in compact configs)
     MaxGen,             \* Maximum approval generations per job
     RetryChoices,       \* Subset of {0, MaxRetries}
@@ -26,14 +25,10 @@ CONSTANTS
 
 \* Configuration presets referenced by .cfg files
 SingleJob == {"job"}
-SingleProvider == ("job" :> "vertex")
-TwoProviderJobs == {"vertex_job", "openai_job"}
-TwoProviders == ("vertex_job" :> "vertex") @@ ("openai_job" :> "openai")
-SameProviderJobs == {"job_a", "job_b"}
-SameProvider == ("job_a" :> "vertex") @@ ("job_b" :> "vertex")
+TwoJobs == {"job_a", "job_b"}
 
 VARIABLES
-    \* Durable SQLite state (data-v1/ai-usage.sqlite)
+    \* Durable SQLite state (data-v1/vertex-usage.sqlite)
     jobState,           \* [Jobs -> {"prepared","approved","paused","needs_review","completed","cancelled"}]
     jobDeleted,         \* [Jobs -> BOOLEAN] (ai_jobs.deleted_at_ms IS NOT NULL)
     jobGen,             \* [Jobs -> 0..MaxGen] (approval_json.approval_id generation)
@@ -75,8 +70,8 @@ vars == <<
 HasAnyReserved ==
     \E k \in Jobs : reservedAttempt[k] # "none"
 
-HasUnknownOnProvider(p) ==
-    \E k \in Jobs : ProviderOf[k] = p /\ unknownCount[k] > 0
+HasUnknown ==
+    \E k \in Jobs : unknownCount[k] > 0
 
 TerminalState ==
     \A k \in Jobs :
@@ -119,7 +114,7 @@ ApproveJob(j, m) ==
     /\ ~jobDeleted[j]
     /\ jobGen[j] < MaxGen
     /\ jobState[j] \in {"prepared", "paused", "needs_review"}
-    /\ ~HasUnknownOnProvider(ProviderOf[j])
+    /\ ~HasUnknown
     /\ reservedAttempt[j] = "none"
     /\ reqState[j] # "completed"
     /\ jobGen' = [jobGen EXCEPT ![j] = @ + 1]
@@ -150,7 +145,7 @@ ReserveJob(j) ==
     /\ workerPc[j] = "idle"
     /\ jobState[j] = "approved"
     /\ jobGen[j] > 0
-    /\ ~HasUnknownOnProvider(ProviderOf[j])
+    /\ ~HasUnknown
     /\ ~HasAnyReserved
     /\ reqState[j] = "pending"
     /\ approvalStarted[j] <= jobMaxRetries[j]
@@ -660,7 +655,7 @@ TypeOK ==
     /\ workerGen \in [Jobs -> 0..MaxGen]
     /\ staleWorkerGen \in [Jobs -> 0..MaxGen]
 
-\* At most one attempt across all jobs and both providers holds the outbound reserved slot.
+\* At most one attempt across all jobs holds the outbound reserved slot.
 AtMostOneReserved ==
     Cardinality({j \in Jobs : reservedAttempt[j] # "none"}) <= 1
 
@@ -672,10 +667,10 @@ NoUnapprovedOrExcessSend ==
         /\ (jobGen[j] > 0 => genAttempts[j] <= jobMaxRetries[j] + 1)
         /\ (sendsInCurrentGen[j] > 0 => jobGen[j] > 0)
 
-\* An unresolved unknown outcome blocks any reserved attempt on the same provider.
-UnknownBlocksSameProvider ==
+\* An unresolved unknown outcome blocks any reserved attempt across all jobs.
+UnknownBlocksDispatch ==
     \A j \in Jobs :
-        (reservedAttempt[j] # "none") => ~HasUnknownOnProvider(ProviderOf[j])
+        (reservedAttempt[j] # "none") => ~HasUnknown
 
 \* Automatic retries within one approval require opted-in retry policy and follow an observed 429.
 RetryOnlyAfter429 ==

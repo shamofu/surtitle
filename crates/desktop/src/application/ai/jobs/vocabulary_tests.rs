@@ -74,7 +74,6 @@ impl Fixture {
             state.clone(),
             QuoteRequest {
                 source_cue_ids: vec![],
-                provider: None,
                 ai_configuration_generation: None,
                 media_id: "vocabulary".into(),
                 kind: "vocabulary".into(),
@@ -257,7 +256,6 @@ async fn translation_quote_ignores_focus_term_skips_unusable_and_unblocks_via_re
         fixture.state.clone(),
         QuoteRequest {
             source_cue_ids: vec![],
-            provider: None,
             ai_configuration_generation: None,
             media_id: "vocabulary".into(),
             kind: "translate".into(),
@@ -293,7 +291,7 @@ async fn translation_quote_ignores_focus_term_skips_unusable_and_unblocks_via_re
 
     let blocked = review_ai_job(fixture.state.clone(), translation_quote.id.clone()).unwrap();
     assert!(!blocked.can_approve);
-    let resolved = resolve_all_unknown_attempts(fixture.state.clone(), AiProvider::Vertex).unwrap();
+    let resolved = resolve_all_unknown_attempts(&fixture.state).unwrap();
     assert_eq!(resolved, 1);
     let unblocked = review_ai_job(fixture.state.clone(), translation_quote.id).unwrap();
     assert!(unblocked.can_approve, "{:?}", unblocked.blocked_reason);
@@ -316,7 +314,6 @@ async fn selecting_one_untimed_passage_targets_only_its_row() {
         fixture.state.clone(),
         QuoteRequest {
             source_cue_ids: vec!["cue-1".into()],
-            provider: None,
             ai_configuration_generation: None,
             media_id: "vocabulary".into(),
             kind: "vocabulary".into(),

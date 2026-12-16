@@ -17,7 +17,7 @@ impl AiStore {
             let mut header = [0u8; 100];
             std::fs::File::open(&path)?.read_exact(&mut header)?;
             if &header[..16] != b"SQLite format 3\0"
-                || u32::from_be_bytes(header[60..64].try_into().unwrap()) != 1
+                || u32::from_be_bytes(header[60..64].try_into().unwrap()) != 2
                 || &header[68..72] != b"SAIU"
             {
                 return Err(AiError::Invalid("Existing AI database has a different schema; preserve it and use a new data root".into()));
@@ -47,7 +47,6 @@ impl AiStore {
                 id TEXT PRIMARY KEY, digest TEXT NOT NULL, plan_json TEXT NOT NULL,
                 state TEXT NOT NULL DEFAULT 'prepared', created_at_ms INTEGER NOT NULL,
                 quote_expires_at_ms INTEGER NOT NULL, approved_at_ms INTEGER, approval_json TEXT,
-                provider TEXT NOT NULL CHECK(provider IN ('vertex','openai')),
                 deleted_at_ms INTEGER);
             CREATE UNIQUE INDEX IF NOT EXISTS ai_jobs_prepared_digest ON ai_jobs(digest) WHERE state='prepared';
             CREATE INDEX IF NOT EXISTS ai_jobs_digest ON ai_jobs(digest);
@@ -68,8 +67,7 @@ impl AiStore {
             CREATE TABLE IF NOT EXISTS ai_local_applications (job_id TEXT PRIMARY KEY REFERENCES ai_jobs(id), job_digest TEXT NOT NULL, applied_at_ms INTEGER NOT NULL);
         ")?;
         tx.execute_batch(
-            "CREATE INDEX IF NOT EXISTS ai_jobs_provider ON ai_jobs(provider);
-            CREATE TABLE IF NOT EXISTS ai_job_cleanup (
+            "CREATE TABLE IF NOT EXISTS ai_job_cleanup (
                 job_id TEXT PRIMARY KEY REFERENCES ai_jobs(id), media_id TEXT NOT NULL,
                 preparation_id TEXT, directory_name TEXT);
             CREATE TABLE IF NOT EXISTS ai_retired_preparations (
@@ -78,7 +76,7 @@ impl AiStore {
         transcript_evidence::initialize(&tx)?;
         super::retries::initialize(&tx)?;
         super::pacing::initialize(&tx)?;
-        tx.execute_batch("PRAGMA application_id=0x53414955; PRAGMA user_version=1;")?;
+        tx.execute_batch("PRAGMA application_id=0x53414955; PRAGMA user_version=2;")?;
         tx.commit()?;
         conn.execute_batch("PRAGMA journal_mode=WAL;")?;
         Ok(store)

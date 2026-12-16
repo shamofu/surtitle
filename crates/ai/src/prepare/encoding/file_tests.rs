@@ -3,7 +3,7 @@ use crate::{AudioChunkProfile, BoundaryKind};
 
 #[test]
 #[ignore = "required native validation; needs SURTITLE_TEST_FFMPEG; no API calls"]
-fn openai_file_real_encoding_splits_only_oversized_files_and_preserves_pcm() {
+fn vertex_file_encoding_respects_byte_and_duration_limits_and_preserves_pcm() {
     let path =
         PathBuf::from(std::env::var_os("SURTITLE_TEST_FFMPEG").expect("explicit FFmpeg path"));
     let ffmpeg = ToolSnapshot::capture(
@@ -31,10 +31,6 @@ fn openai_file_real_encoding_splits_only_oversized_files_and_preserves_pcm() {
     }
     source.sync_all().unwrap();
     drop(source);
-    let profile: AudioChunkProfile = serde_json::from_str("\"openai_file_silence\"").unwrap();
-    let whole = plan_chunks(0, 900 * 16_000, &[], ChunkOptions::for_profile(profile))
-        .unwrap()
-        .remove(0);
     let pauses = [
         Pause {
             start_sample: 700 * 16_000,
@@ -45,68 +41,10 @@ fn openai_file_real_encoding_splits_only_oversized_files_and_preserves_pcm() {
             end_sample: 900 * 16_000,
         },
     ];
-    let (chunks, audio) = encode_openai_file_silence(
-        &spool,
-        temp.path(),
-        whole.clone(),
-        &pauses,
-        &ffmpeg,
-        Arc::new(AtomicBool::new(false)),
-        |_, _| {},
-    )
-    .unwrap();
-    assert_eq!(chunks.len(), 2);
-    assert_eq!(chunks[0].boundary, BoundaryKind::StrongPause);
-    assert_eq!(chunks[0].core_end_sample, 702 * 16_000);
-    assert_eq!(
-        chunks[0]
-            .boundary_provenance
-            .as_ref()
-            .unwrap()
-            .supporting_pause,
-        Some(pauses[0])
-    );
-    assert_eq!(chunks[0].request_end_sample, chunks[1].request_start_sample);
-    assert_eq!(crate::total_request_samples(&chunks).unwrap(), 900 * 16_000);
-    assert!(audio.iter().all(|file| file.byte_len <= 25_000_000));
-    assert!(audio[0].duration_ms > 240_000);
-    assert_decoded_pcm(&spool, temp.path(), &ffmpeg, &audio);
-
-    // A missed VAD pause must still yield measured, contiguous files, with the
-    // explicit forced-cut warning rather than a false claim of non-speech.
-    let forced_directory = temp.path().join("forced");
-    std::fs::create_dir(&forced_directory).unwrap();
-    let (forced, forced_audio) = encode_openai_file_silence(
-        &spool,
-        &forced_directory,
-        whole,
-        &[],
-        &ffmpeg,
-        Arc::new(AtomicBool::new(false)),
-        |_, _| {},
-    )
-    .unwrap();
-    assert_eq!(forced.len(), 2);
-    assert_eq!(forced[0].boundary, BoundaryKind::Forced);
-    assert!(forced[0]
-        .boundary_provenance
-        .as_ref()
-        .unwrap()
-        .supporting_pause
-        .is_none());
-    assert_eq!(forced[0].request_end_sample, forced[1].request_start_sample);
-    assert_eq!(crate::total_request_samples(&forced).unwrap(), 900 * 16_000);
-    assert!(forced_audio.iter().all(|file| file.byte_len <= 25_000_000));
-    assert_decoded_pcm(&spool, &forced_directory, &ffmpeg, &forced_audio);
-
-    // Vertex's base64 envelope has a smaller file budget. Reuse the same
-    // irregular compression input to verify the limit is measured per service.
-    let vertex_directory = temp.path().join("vertex-bytes");
-    std::fs::create_dir(&vertex_directory).unwrap();
     let limits = crate::VertexAudioPolicy::TranscribeFileV1.limits();
     let (vertex_chunks, vertex_audio) = encode_file_silence(
         &spool,
-        &vertex_directory,
+        temp.path(),
         plan_chunks(
             0,
             900 * 16_000,
@@ -124,11 +62,18 @@ fn openai_file_real_encoding_splits_only_oversized_files_and_preserves_pcm() {
     .unwrap();
     assert!(vertex_chunks.len() > 1);
     assert_eq!(vertex_chunks[0].boundary, BoundaryKind::Forced);
+    assert_eq!(
+        crate::total_request_samples(&vertex_chunks).unwrap(),
+        900 * 16_000
+    );
+    assert!(vertex_chunks
+        .windows(2)
+        .all(|pair| pair[0].request_end_sample == pair[1].request_start_sample));
     assert!(vertex_audio
         .iter()
         .all(|audio| audio.byte_len <= limits.maximum_bytes
             && audio.duration_ms <= limits.maximum_duration_ms));
-    assert_decoded_pcm(&spool, &vertex_directory, &ffmpeg, &vertex_audio);
+    assert_decoded_pcm(&spool, temp.path(), &ffmpeg, &vertex_audio);
     assert_vertex_duration_limits(temp.path(), &ffmpeg);
 }
 
@@ -184,7 +129,14 @@ fn assert_vertex_duration_limits(root: &Path, ffmpeg: &ToolSnapshot) {
             0,
             seconds * 16_000,
             &[],
-            ChunkOptions::for_profile(AudioChunkProfile::VertexTranscribeFileSilence),
+            ChunkOptions::for_profile(match policy {
+                crate::VertexAudioPolicy::TranscribeFileV1 => {
+                    AudioChunkProfile::VertexTranscribeFileSilence
+                }
+                crate::VertexAudioPolicy::AudioUnderstandingFileV1 => {
+                    AudioChunkProfile::VertexAudioFileSilence
+                }
+            }),
         )
         .unwrap()
         .remove(0);

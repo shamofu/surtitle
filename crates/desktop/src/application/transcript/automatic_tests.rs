@@ -45,7 +45,8 @@ impl Fixture {
         // Authored saved provider results only: no transport or credentials.
         // Equal, untimed text in overlapping source blocks must remain intact.
         let charges =
-            rusqlite::Connection::open(directory.path().join("data-v1/ai-usage.sqlite")).unwrap();
+            rusqlite::Connection::open(directory.path().join("data-v1/vertex-usage.sqlite"))
+                .unwrap();
         for ordinal in 0..2 {
             let output = ParsedOutput::Transcript {
                 cues: if empty {
@@ -93,7 +94,8 @@ impl Fixture {
     }
 
     fn charges(&self) -> rusqlite::Connection {
-        rusqlite::Connection::open(self.directory.path().join("data-v1/ai-usage.sqlite")).unwrap()
+        rusqlite::Connection::open(self.directory.path().join("data-v1/vertex-usage.sqlite"))
+            .unwrap()
     }
 
     fn ledger_snapshot(&self) -> Vec<String> {

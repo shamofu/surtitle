@@ -23,17 +23,10 @@ pub(super) fn quote_for_ui_with_policy(
         .context("quote context is missing")?
         .clone();
     let japanese = p.settings.locale == "ja";
-    let provider = quote.execution.provider;
     let ai_configuration_generation = p.quote_generations.get(&quote.id).copied().unwrap_or(0);
-    let credential_configured = p.credential_for(provider).is_some()
-        && match provider {
-            surtitle_core::AiProvider::Vertex => p.settings.credential_configured,
-            surtitle_core::AiProvider::Openai => p.settings.openai.credential_configured,
-        };
+    let credential_configured = p.credential_id.is_some() && p.settings.credential_configured;
     let selection_changed = quote.state == "prepared"
-        && (p.settings.active_provider != provider
-            || p.quote_generations.get(&quote.id).copied().unwrap_or(0)
-                != p.settings.ai_configuration_generation);
+        && ai_configuration_generation != p.settings.ai_configuration_generation;
     drop(p);
     let tr = |ja: &str, en: &str| {
         if japanese {
@@ -42,7 +35,7 @@ pub(super) fn quote_for_ui_with_policy(
             en.to_owned()
         }
     };
-    let summary = state.ai.summary_for(provider)?;
+    let summary = state.ai.summary()?;
     let now = surtitle_core::datetime::now_ms();
     let retry_not_before = state.ai.retry_not_before(&quote.id)?;
     let retry_policy = if include_retry {
@@ -183,7 +176,6 @@ pub(super) fn quote_for_ui_with_policy(
         approved_scope,
         translation_target,
         ai_configuration_generation,
-        provider,
         id: quote.id,
         digest: quote.digest,
         media_id: context.media_id,
@@ -226,11 +218,20 @@ pub async fn create_quote(
 ) -> std::result::Result<AiQuote, String> {
     async {
         let _transition = state.preferences.settings_transition()?;
-        ensure!(request.end_ms>request.start_ms,"select a nonempty time range");
-        ensure!(request.kind != "transcribe", "Prepare local audio before creating a transcription quote");
+        ensure!(
+            request.end_ms > request.start_ms,
+            "select a nonempty time range"
+        );
+        ensure!(
+            request.kind != "transcribe",
+            "Prepare local audio before creating a transcription quote"
+        );
         let (media, all) = {
             let db = lock(&state.db)?;
-            (db.media(&request.media_id)?, db.list_segments(&request.media_id)?)
+            (
+                db.media(&request.media_id)?,
+                db.list_segments(&request.media_id)?,
+            )
         };
         let to_source = |s: &surtitle_core::SubtitleSegment| SourceCue {
             id: s.id.clone(),
@@ -241,15 +242,24 @@ pub async fn create_quote(
         let is_usable = |s: &surtitle_core::SubtitleSegment| {
             surtitle_core::is_usable_subtitle_status(&s.status) && !s.text.trim().is_empty()
         };
-        let all_usable: Vec<SourceCue> = all.iter().filter(|s| is_usable(s)).map(to_source).collect();
-        let selected_ids = request.source_cue_ids.iter().collect::<std::collections::HashSet<_>>();
+        let all_usable: Vec<SourceCue> =
+            all.iter().filter(|s| is_usable(s)).map(to_source).collect();
+        let selected_ids = request
+            .source_cue_ids
+            .iter()
+            .collect::<std::collections::HashSet<_>>();
         let in_range: Vec<_> = all
             .iter()
-            .filter(|s| s.start_ms < request.end_ms && s.end_ms > request.start_ms
-                && (selected_ids.is_empty() || selected_ids.contains(&s.id)))
+            .filter(|s| {
+                s.start_ms < request.end_ms
+                    && s.end_ms > request.start_ms
+                    && (selected_ids.is_empty() || selected_ids.contains(&s.id))
+            })
             .collect();
-        ensure!(selected_ids.is_empty() || in_range.len() == selected_ids.len(),
-            "選択した字幕が変更されました。 / The selected subtitles have changed.");
+        ensure!(
+            selected_ids.is_empty() || in_range.len() == selected_ids.len(),
+            "選択した字幕が変更されました。 / The selected subtitles have changed."
+        );
         let cues: Vec<SourceCue> = in_range
             .iter()
             .copied()
@@ -264,17 +274,18 @@ pub async fn create_quote(
         let p = state.preferences.read()?.clone();
         crate::application::models::verify_ai_selection(
             &p.settings,
-            request.provider,
             request.ai_configuration_generation,
         )?;
-        let provider = p.settings.active_provider;
         let generation = p.settings.ai_configuration_generation;
-        let credential = p
-            .credential_for(provider)
-            .context("設定でこのサービスの認証情報を登録してください / Configure this service in Settings")?
-            .to_owned();
+        let credential = p.credential_id.clone().context(
+            "設定でこのサービスの認証情報を登録してください / Configure this service in Settings",
+        )?;
         let focus_term = if request.kind == "vocabulary" {
-            request.focus_term.as_deref().map(str::trim).filter(|s| !s.is_empty())
+            request
+                .focus_term
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
         } else {
             None
         };
@@ -296,7 +307,10 @@ pub async fn create_quote(
                 _ => bail!("invalid AI task"),
             };
             let blocks = surtitle_ai::plan_text_blocks(&all_usable, &cues, policy);
-            ensure!(!blocks.is_empty() && blocks.len() <= 5000, "select a bounded subtitle interval");
+            ensure!(
+                !blocks.is_empty() && blocks.len() <= 5000,
+                "select a bounded subtitle interval"
+            );
             for block in blocks {
                 requests.push(match request.kind.as_str() {
                     "translate" => RequestTask::Translation {
@@ -316,30 +330,76 @@ pub async fn create_quote(
                 });
             }
         }
-        let purpose = if focus_term.is_some() { "explanation" } else if request.kind == "translate" { "translation" } else { "vocabulary" };
-        let execution = crate::application::models::execution_for(&p.settings, purpose, request.model)?;
-        let settings_hash=settings_fingerprint(&p.settings)?;
+        let purpose = if focus_term.is_some() {
+            "explanation"
+        } else if request.kind == "translate" {
+            "translation"
+        } else {
+            "vocabulary"
+        };
+        let execution =
+            crate::application::models::execution_for(&p.settings, purpose, request.model)?;
+        let settings_hash = settings_fingerprint(&p.settings)?;
         // Text jobs bind to the exact selected textual input, not an expensive video hash.
-        let source_hash=sha256_bytes(&serde_json::to_vec(&cues)?);
-        let plan=PreparedJob::new(format!("{} · {}",media.title,request.kind),p.settings.project_for(provider).to_owned(),credential,PreparationBinding{media_id:media.id.clone(),transcript_revision:transcript_fingerprint(&all)?,source_sha256:source_hash,settings_sha256:settings_hash},requests,execution)?;
-        let plan=if matches!(request.kind.as_str(), "vocabulary" | "translate") {plan.with_text_failure_policy(TextFailurePolicy::SkipRejected)?} else {plan};
-        let quote=state.ai.prepare(plan)?;
-        let context=QuoteContext{media_id:media.id.clone(),kind:request.kind.clone(),start_ms:request.start_ms,end_ms:request.end_ms};
-        {state.preferences.update(|p| {p.quotes.insert(quote.id.clone(),context);p.quote_generations.insert(quote.id.clone(),generation);Ok(()) }) ?;}
-        let quote=if quote.state=="prepared"&&quote.quote_expires_at_ms<=surtitle_core::datetime::now_ms(){state.ai.refresh_quote(&quote.id)?}else{quote};
-        let is_retry=quote.state!="prepared"||quote.usage.started_sends>0;
-        let mut view = quote_for_ui(&state,quote,is_retry)?;
+        let source_hash = sha256_bytes(&serde_json::to_vec(&cues)?);
+        let plan = PreparedJob::new(
+            format!("{} · {}", media.title, request.kind),
+            p.settings.vertex_project.to_owned(),
+            credential,
+            PreparationBinding {
+                media_id: media.id.clone(),
+                transcript_revision: transcript_fingerprint(&all)?,
+                source_sha256: source_hash,
+                settings_sha256: settings_hash,
+            },
+            requests,
+            execution,
+        )?;
+        let plan = if matches!(request.kind.as_str(), "vocabulary" | "translate") {
+            plan.with_text_failure_policy(TextFailurePolicy::SkipRejected)?
+        } else {
+            plan
+        };
+        let quote = state.ai.prepare(plan)?;
+        let context = QuoteContext {
+            media_id: media.id.clone(),
+            kind: request.kind.clone(),
+            start_ms: request.start_ms,
+            end_ms: request.end_ms,
+        };
+        {
+            state.preferences.update(|p| {
+                p.quotes.insert(quote.id.clone(), context);
+                p.quote_generations.insert(quote.id.clone(), generation);
+                Ok(())
+            })?;
+        }
+        let quote = if quote.state == "prepared"
+            && quote.quote_expires_at_ms <= surtitle_core::datetime::now_ms()
+        {
+            state.ai.refresh_quote(&quote.id)?
+        } else {
+            quote
+        };
+        let is_retry = quote.state != "prepared" || quote.usage.started_sends > 0;
+        let mut view = quote_for_ui(&state, quote, is_retry)?;
         view.skipped_unusable_cues = skipped_unusable;
         if skipped_unusable > 0 {
             let japanese = p.settings.locale == "ja";
             view.warnings.push(if japanese {
-                format!("選択範囲内の未確定・空の字幕 {skipped_unusable} 件は処理対象から除外されます。")
+                format!(
+                    "選択範囲内の未確定・空の字幕 {skipped_unusable} 件は処理対象から除外されます。"
+                )
             } else {
-                format!("{skipped_unusable} unusable or blank subtitles in the range will be skipped.")
+                format!(
+                    "{skipped_unusable} unusable or blank subtitles in the range will be skipped."
+                )
             });
         }
         Ok(view)
-    }.await.map_err(err)
+    }
+    .await
+    .map_err(err)
 }
 
 pub fn create_retry_quote(state: AppState, job_id: String) -> std::result::Result<AiQuote, String> {

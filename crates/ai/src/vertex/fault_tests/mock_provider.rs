@@ -1,24 +1,8 @@
 use super::*;
-use crate::{AiProvider, MockProvider, MockScenario};
+use crate::{MockProvider, MockScenario};
 
 fn fixture(tasks: Vec<RequestTask>, mode: ResponseMode) -> Harness {
-    let mut h = Harness::with_approval(tasks, vec![], false);
-    let mut plan = h.store.prepared_job(&h.quote.id).unwrap();
-    let mut execution = plan.execution.clone();
-    execution.response_mode = mode;
-    if matches!(
-        mode,
-        ResponseMode::Responses | ResponseMode::StreamResponses | ResponseMode::AudioTranscriptions
-    ) {
-        execution.provider = AiProvider::Openai;
-        plan.project_id = "openai".into();
-        execution.model_id = "gpt-offline-fixture".into();
-    }
-    h.quote = h
-        .store
-        .prepare(plan.with_execution(execution).unwrap())
-        .unwrap();
-    h
+    Harness::with_response_mode(tasks, vec![], false, mode)
 }
 
 async fn run(
@@ -49,7 +33,7 @@ async fn mock_all_purposes_follow_selected_wire_mode_and_record_provider_usage()
         unreachable!()
     };
     let mut cases = vec![
-        (ResponseMode::AudioTranscriptions, audio.clone()),
+        (ResponseMode::GenerateContent, audio.clone()),
         (ResponseMode::StreamGenerateContent, audio),
         (
             ResponseMode::GenerateContent,
@@ -60,13 +44,12 @@ async fn mock_all_purposes_follow_selected_wire_mode_and_record_provider_usage()
         ),
     ];
     for mode in [
+        ResponseMode::GenerateContent,
         ResponseMode::StreamGenerateContent,
-        ResponseMode::Responses,
-        ResponseMode::StreamResponses,
     ] {
         cases.push((mode, task()));
         cases.extend(
-            openai_text_purpose_cases()
+            text_purpose_cases()
                 .into_iter()
                 .map(|(task, _)| (mode, task)),
         );
@@ -86,29 +69,21 @@ async fn mock_all_purposes_follow_selected_wire_mode_and_record_provider_usage()
             #[cfg(feature = "development-validation")]
             ParsedOutput::UntimedTranscript { .. } => unreachable!(),
         }
-        let usage = h
-            .store
-            .summary_for(h.quote.execution.provider)
-            .unwrap()
-            .totals;
+        let usage = h.store.summary().unwrap().totals;
         assert_eq!(usage.started_sends, 1);
-        if mode == ResponseMode::AudioTranscriptions {
-            assert_eq!(usage.audio_duration_ms, 1000);
-        } else {
-            assert_eq!(usage.token_reports, 1);
-        }
+        assert_eq!(usage.token_reports, 1);
     }
 }
 
 #[tokio::test]
 async fn mock_only_dispatches_approved_work_and_distinguishes_missing_usage_from_unknown() {
     for scenario in [MockScenario::MissingUsage, MockScenario::UnknownOutcome] {
-        let h = fixture(vec![task()], ResponseMode::StreamResponses);
+        let h = fixture(vec![task()], ResponseMode::StreamGenerateContent);
         assert!(run(&h, scenario, "unapproved").await.is_err());
         assert_eq!(h.store.quote(&h.quote.id).unwrap().usage.started_sends, 0);
         let approval = approve(&h);
         let outcome = run(&h, scenario, &approval).await;
-        let summary = h.store.summary_for(AiProvider::Openai).unwrap();
+        let summary = h.store.summary().unwrap();
         assert_eq!(summary.totals.started_sends, 1);
         if scenario == MockScenario::MissingUsage {
             assert!(outcome.unwrap().is_some());
@@ -152,7 +127,7 @@ async fn mock_rate_limit_waits_for_the_approved_retry_before_succeeding() {
     let media = tempfile::tempdir().unwrap();
     let h = fixture(
         vec![transcript_task(media.path())],
-        ResponseMode::AudioTranscriptions,
+        ResponseMode::GenerateContent,
     );
     let policy = h
         .store
@@ -205,7 +180,7 @@ async fn mock_in_flight_interruption_recovers_an_unknown_send_without_replaying_
     assert!(worker.await.unwrap_err().is_cancelled());
     let store = AiStore::open(&h.transport.db_path).unwrap();
     store.recover_interrupted().unwrap();
-    let summary = store.summary_for(AiProvider::Vertex).unwrap();
+    let summary = store.summary().unwrap();
     assert_eq!(summary.unknown_attempts.len(), 1);
     assert_eq!(summary.totals.started_sends, 1);
     assert!(store.approve(&h.quote.id, &h.quote.digest).is_err());

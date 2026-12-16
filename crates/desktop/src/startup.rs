@@ -116,7 +116,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(root, isolated);
-        for (filename, expected_version) in [("learning", 2), ("workspace", 1), ("ai-usage", 1)] {
+        for (filename, expected_version) in [("learning", 2), ("workspace", 1), ("vertex-usage", 2)]
+        {
             let db =
                 rusqlite::Connection::open(isolated.join(format!("data-v1/{filename}.sqlite")))
                     .unwrap();

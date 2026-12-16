@@ -42,28 +42,38 @@ pub fn get_app_snapshot(state: AppState) -> std::result::Result<AppSnapshot, Str
 struct AiActivity {
     jobs: Vec<JobSummary>,
     prepared_requests: Vec<PreparedRequest>,
-    usage: std::collections::BTreeMap<surtitle_core::AiProvider, ProviderUsageSummary>,
+    usage: ProviderUsageSummary,
 }
 
 fn ai_snapshot(state: &AppState) -> Result<AiActivity> {
     let p = state.preferences.read()?.clone();
-    let summaries = [
-        surtitle_core::AiProvider::Vertex,
-        surtitle_core::AiProvider::Openai,
-    ]
-    .into_iter()
-    .map(|provider| Ok((provider, state.ai.summary_for(provider)?)))
-    .collect::<Result<Vec<_>>>()?;
-    let unknown_jobs: std::collections::HashSet<_> = summaries
+    let summary = state.ai.summary()?;
+    let unknown_jobs: std::collections::HashSet<_> = summary
+        .unknown_attempts
         .iter()
-        .flat_map(|(_, summary)| summary.unknown_attempts.iter())
         .map(|a| a.job_id.as_str())
         .collect();
-    let (prepared, jobs): (Vec<_>, _) = state
-        .ai
-        .list_jobs()?
-        .into_iter()
-        .partition(|q| q.state == "prepared");
+    let quotes = state.ai.list_jobs()?;
+    let job_meta: std::collections::HashMap<_, _> = quotes
+        .iter()
+        .filter(|q| unknown_jobs.contains(q.id.as_str()))
+        .map(|q| {
+            let kind = p
+                .quotes
+                .get(&q.id)
+                .map(|context| &context.kind)
+                .unwrap_or(&q.title);
+            (
+                q.id.clone(),
+                (
+                    q.title.clone(),
+                    Some(q.binding.media_id.clone()),
+                    kind.clone(),
+                ),
+            )
+        })
+        .collect();
+    let (prepared, jobs): (Vec<_>, _) = quotes.into_iter().partition(|q| q.state == "prepared");
     let prepared_requests = prepared
         .into_iter()
         .map(|q| PreparedRequest {
@@ -128,7 +138,6 @@ fn ai_snapshot(state: &AppState) -> Result<AiActivity> {
                 let execution_outcome = execution_outcome(&q, status, skip_rejected, issue.as_ref());
                 let (ja, en) = match issue.as_ref().map(|issue| issue.code.as_str()) {
                     Some("credentials") => ("認証設定を確認してください。", "Check your credentials."),
-                    Some("credit_exhausted") => ("このサービスの利用枠に達しました。設定と送信履歴を確認してください。", "The service quota was reached. Check the service settings and send history."),
                     Some("provider") if status == "paused" && issue.as_ref().is_some_and(|issue| issue.http_status == Some(429)) => ("一時停止しました（利用制限 HTTP 429）。残りの処理を確認できます。", "Paused after a rate limit (HTTP 429). Review the remaining work."),
                     Some("provider") if status == "cancelled" && issue.as_ref().is_some_and(|issue| issue.http_status == Some(429)) => ("キャンセルしました（利用制限 HTTP 429）。", "Cancelled after a rate limit (HTTP 429)."),
                     Some("provider") if status == "unknown" && issue.as_ref().is_some_and(|issue| issue.http_status == Some(429)) => ("利用制限（HTTP 429）で停止しました。結果不明の送信を確認してください。", "Stopped after a rate limit (HTTP 429). Review the unknown attempt."),
@@ -178,9 +187,8 @@ fn ai_snapshot(state: &AppState) -> Result<AiActivity> {
                 let message = if p.settings.locale == "ja" { ja } else { en }.to_owned();
                 let processed = if skip_rejected { q.request_counts.succeeded + q.request_counts.rejected } else { q.completed_requests };
                 Ok(JobSummary {
-                    provider: q.execution.provider,
                     usage: q.usage,
-                id: q.id,
+                    id: q.id,
                     media_id: Some(q.binding.media_id),
                     kind: context.map(|c| c.kind.clone()).unwrap_or(q.title),
                     status: status.into(),
@@ -202,47 +210,29 @@ fn ai_snapshot(state: &AppState) -> Result<AiActivity> {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
-    let job_meta: std::collections::HashMap<String, (String, Option<String>, String)> = state
-        .ai
-        .list_jobs()?
+    let unknown_attempts = summary
+        .unknown_attempts
         .into_iter()
-        .map(|q| {
-            let context = p.quotes.get(&q.id);
-            let kind = context
-                .map(|c| c.kind.clone())
-                .unwrap_or_else(|| q.title.clone());
-            (q.id, (q.title, Some(q.binding.media_id), kind))
+        .map(|a| {
+            let (job_title, media_id, kind) = job_meta
+                .get(&a.job_id)
+                .cloned()
+                .unwrap_or_else(|| (String::new(), None, String::new()));
+            UnknownAttemptSummary {
+                id: a.id,
+                job_id: a.job_id,
+                ordinal: a.ordinal,
+                created_at: utc_time(a.created_at_ms),
+                job_title,
+                media_id,
+                kind,
+            }
         })
         .collect();
-    let usage = summaries
-        .into_iter()
-        .map(|(provider, summary)| {
-            let unknown_attempts = summary
-                .unknown_attempts
-                .into_iter()
-                .map(|a| {
-                    let (job_title, media_id, kind) = job_meta
-                        .get(&a.job_id)
-                        .cloned()
-                        .unwrap_or_else(|| (String::new(), None, String::new()));
-                    UnknownAttemptSummary {
-                        id: a.id,
-                        job_id: a.job_id,
-                        ordinal: a.ordinal,
-                        created_at: utc_time(a.created_at_ms),
-                        job_title,
-                        media_id,
-                        kind,
-                    }
-                })
-                .collect();
-            let usage = ProviderUsageSummary {
-                totals: summary.totals,
-                unknown_attempts,
-            };
-            (provider, usage)
-        })
-        .collect();
+    let usage = ProviderUsageSummary {
+        totals: summary.totals,
+        unknown_attempts,
+    };
     Ok(AiActivity {
         jobs,
         prepared_requests,

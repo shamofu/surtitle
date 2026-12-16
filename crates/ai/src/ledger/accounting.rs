@@ -1,5 +1,5 @@
 //! Shared transaction queries and approval and dispatch invariants.
-use crate::{AiError, AiProvider, PreparedJob, Result};
+use crate::{AiError, PreparedJob, Result};
 use rusqlite::Connection;
 
 pub(super) fn validate_scope(
@@ -48,10 +48,10 @@ pub(super) fn has_blocking_attempt(conn: &Connection) -> Result<bool> {
         |r| r.get(0),
     )?)
 }
-pub(super) fn has_unknown_attempt(conn: &Connection, provider: AiProvider) -> Result<bool> {
+pub(super) fn has_unknown_attempt(conn: &Connection) -> Result<bool> {
     Ok(conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM ai_attempts a JOIN ai_jobs j ON j.id=a.job_id WHERE a.state='unknown' AND j.provider=?)",
-        [provider.as_str()],
+        "SELECT EXISTS(SELECT 1 FROM ai_attempts WHERE state='unknown')",
+        [],
         |row| row.get(0),
     )?)
 }

@@ -6387,7 +6387,6 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "futures-core",
- "futures-util",
  "http",
  "http-body",
  "http-body-util",
@@ -6396,7 +6395,6 @@ dependencies = [
  "hyper-util",
  "js-sys",
  "log",
- "mime_guess",
  "percent-encoding",
  "pin-project-lite",
  "quinn",
@@ -7365,7 +7363,6 @@ dependencies = [
  "uuid",
  "windows 0.62.2",
  "windows-sys 0.61.2",
- "zeroize",
  "zip",
 ]
 
@@ -7376,7 +7373,6 @@ dependencies = [
  "base64 0.22.1",
  "fs2",
  "gcp_auth",
- "http-body-util",
  "ndarray 0.16.1",
  "ort",
  "reqwest",

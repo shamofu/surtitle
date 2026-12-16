@@ -8,29 +8,15 @@ pub(crate) use mock::{configure_mock_from_environment, mock_models};
 #[cfg(feature = "e2e-test")]
 mod mock {
     use super::*;
-    use surtitle_core::AiProvider;
 
-    fn model_id(provider: AiProvider, transcription: bool) -> &'static str {
-        match (provider, transcription) {
-            (AiProvider::Vertex, _) => "gemini-offline-fixture",
-            (AiProvider::Openai, true) => "gpt-offline-fixture-transcribe",
-            (AiProvider::Openai, false) => "gpt-offline-fixture",
-        }
-    }
-
-    pub(crate) fn mock_models(provider: AiProvider) -> Vec<DiscoveredModel> {
-        let mut ids = vec![model_id(provider, false)];
-        if provider == AiProvider::Openai {
-            ids.push(model_id(provider, true));
-        }
-        ids.into_iter()
-            .map(|id| DiscoveredModel {
-                id: id.into(),
-                display_name: format!("{id} (offline mock)"),
-                launch_stage: None,
-                version: None,
-            })
-            .collect()
+    pub(crate) fn mock_models() -> Vec<DiscoveredModel> {
+        let id = crate::application::models::fixture_execution().model_id;
+        vec![DiscoveredModel {
+            display_name: format!("{id} (offline mock)"),
+            id,
+            launch_stage: None,
+            version: None,
+        }]
     }
 
     pub(crate) fn configure_mock(state: &AppState, scenario: MockScenario) -> Result<()> {
@@ -39,29 +25,20 @@ mod mock {
                 return Ok(false);
             }
             ensure!(
-                prefs.credential_id.is_none() && prefs.openai_credential_id.is_none(),
+                prefs.credential_id.is_none(),
                 "Start mock AI with a new isolated fixture profile"
             );
             prefs.mock_profile = true;
             prefs.settings.locale = "en".into();
             prefs.credential_id = Some("mock-vertex".into());
-            prefs.openai_credential_id = Some("mock-openai".into());
             prefs.settings.credential_configured = true;
-            prefs.settings.openai.credential_configured = true;
             prefs.settings.vertex_project = "mock-project".into();
-            for (provider, models) in [
-                (AiProvider::Vertex, &mut prefs.settings.ai_models),
-                (AiProvider::Openai, &mut prefs.settings.openai.ai_models),
-            ] {
-                for purpose in ["transcription", "translation", "vocabulary", "explanation"] {
-                    let transcription = purpose == "transcription";
-                    let mut model = crate::application::models::preference_for(
-                        &crate::application::models::fixture_execution(),
-                        transcription,
-                    );
-                    model.model_id = model_id(provider, transcription).into();
-                    models.insert(purpose.into(), model);
-                }
+            for purpose in ["transcription", "translation", "vocabulary", "explanation"] {
+                let model = crate::application::models::preference_for(
+                    &crate::application::models::fixture_execution(),
+                    purpose == "transcription",
+                );
+                prefs.settings.ai_models.insert(purpose.into(), model);
             }
             Ok(true)
         })?;

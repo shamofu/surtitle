@@ -147,7 +147,7 @@ fn optional_local_draft_study_does_not_require_canonical_changes() {
         .list_segments(&original.media_id)
         .unwrap();
     let charges =
-        rusqlite::Connection::open(directory.path().join("data-v1/ai-usage.sqlite")).unwrap();
+        rusqlite::Connection::open(directory.path().join("data-v1/vertex-usage.sqlite")).unwrap();
     let before = charge_snapshot(&charges);
     let prepared = prepare_cue(&state, &job, "Hello.");
     assert!(!prepared.stale);
@@ -180,7 +180,7 @@ fn invalid_held_source_block_keeps_raw_text_and_allows_a_separately_authored_man
     let (directory, state) = fixture();
     let job = job(&state, PENDING);
     let charges =
-        rusqlite::Connection::open(directory.path().join("data-v1/ai-usage.sqlite")).unwrap();
+        rusqlite::Connection::open(directory.path().join("data-v1/vertex-usage.sqlite")).unwrap();
     let attempt = insert_invalid_unknown(&state, &charges, &job);
     let before = charge_snapshot(&charges);
     let prepared = prepare_selection(
@@ -239,7 +239,7 @@ fn manually_recovered_source_block_bookmark_keeps_selected_text_and_separate_raw
     let (directory, state) = fixture();
     let job = job(&state, PENDING);
     let charges =
-        rusqlite::Connection::open(directory.path().join("data-v1/ai-usage.sqlite")).unwrap();
+        rusqlite::Connection::open(directory.path().join("data-v1/vertex-usage.sqlite")).unwrap();
     insert_invalid_unknown(&state, &charges, &job);
     let before = charge_snapshot(&charges);
     let original = view(&state, &job).unwrap();
@@ -403,7 +403,7 @@ fn selected_bookmark_survives_restart_without_restoring_any_paid_authority() {
         &update_selection(&state, update(&prepared, "Hello.", 500, 1000, true)).unwrap(),
     );
     let charges =
-        rusqlite::Connection::open(directory.path().join("data-v1/ai-usage.sqlite")).unwrap();
+        rusqlite::Connection::open(directory.path().join("data-v1/vertex-usage.sqlite")).unwrap();
     let before = charge_snapshot(&charges);
     drop(state);
     let reopened = Services::open(directory.path().to_path_buf()).unwrap();
@@ -424,7 +424,7 @@ fn unrelated_later_result_does_not_stale_a_local_range_but_new_relevant_raw_evid
     let job = job(&state, PENDING);
     let selected = stored(&state, &prepare_cue(&state, &job, "Hello."));
     let charges =
-        rusqlite::Connection::open(directory.path().join("data-v1/ai-usage.sqlite")).unwrap();
+        rusqlite::Connection::open(directory.path().join("data-v1/vertex-usage.sqlite")).unwrap();
     let output = serde_json::to_string(&ParsedOutput::Transcript {
         cues: vec![GeneratedCue {
             reading: None,
@@ -465,7 +465,8 @@ fn unrelated_later_result_does_not_stale_a_local_range_but_new_relevant_raw_evid
         .unwrap(),
     );
     let other_charges =
-        rusqlite::Connection::open(other_directory.path().join("data-v1/ai-usage.sqlite")).unwrap();
+        rusqlite::Connection::open(other_directory.path().join("data-v1/vertex-usage.sqlite"))
+            .unwrap();
     insert_invalid_unknown(&other, &other_charges, &other_job);
     let after_response = charge_snapshot(&other_charges);
     assert!(validate_source(&other, &block, true).is_err());

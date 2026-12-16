@@ -66,7 +66,6 @@ async fn seed_device_state(state: &AppState) -> Result<Vec<(&'static str, String
             start_ms: 0,
             end_ms: 1000,
             source_cue_ids: vec![],
-            provider: None,
             ai_configuration_generation: None,
             focus_term: None,
             model: None,

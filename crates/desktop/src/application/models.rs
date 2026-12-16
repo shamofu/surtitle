@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use surtitle_ai::{
     CredentialMetadata, CredentialVault, ExecutionConfig, ThinkingConfig, VertexDiscovery,
 };
-use surtitle_core::{AiModelPreference, AiProvider, AppSettings};
+use surtitle_core::{AiModelPreference, AppSettings};
 
 pub(crate) fn execution_for(
     settings: &AppSettings,
@@ -13,39 +13,39 @@ pub(crate) fn execution_for(
     selected: Option<AiModelPreference>,
 ) -> Result<ExecutionConfig> {
     let model = selected
-        .or_else(|| {
-            settings
-                .models_for(settings.active_provider)
-                .get(purpose)
-                .cloned()
-        })
+        .as_ref()
+        .or_else(|| settings.ai_models.get(purpose))
         .context("Select a model in the AI settings or this job")?;
-    validate_model_for(
-        &model,
-        &settings.vertex_location,
-        false,
-        settings.active_provider,
-        purpose,
-    )?;
-    Ok(to_execution_for(
-        &model,
-        &settings.vertex_location,
-        settings.active_provider,
-        purpose,
-    ))
+    let execution = to_execution(model, &settings.vertex_location, purpose)?;
+    execution.validate()?;
+    Ok(execution)
 }
 
-pub(crate) fn to_execution(model: &AiModelPreference, location: &str) -> ExecutionConfig {
-    ExecutionConfig {
-        provider: AiProvider::Vertex,
+fn to_execution(
+    model: &AiModelPreference,
+    location: &str,
+    purpose: &str,
+) -> Result<ExecutionConfig> {
+    ensure!(
+        ["transcribe", "subtitles"].contains(&model.transcription_mode.as_str()),
+        "Choose a transcription API mode"
+    );
+    ensure!(
+        model.thinking_level.is_none() || model.thinking_budget.is_none(),
+        "Choose either thinking level or thinking budget"
+    );
+    let response_mode = response_mode(purpose, &model.transcription_mode);
+    let max_output_tokens = if model.recommended_output_tokens {
+        surtitle_ai::recommended_output_tokens(&model.model_id, response_mode)
+    } else {
+        model.max_output_tokens
+    };
+    Ok(ExecutionConfig {
         vertex_audio_policy: None,
-        openai_audio_chunking_strategy: None,
-        openai_audio_language_hint_format: None,
-        openai_audio_prompt: None,
         model_id: model.model_id.trim().to_owned(),
-        response_mode: surtitle_ai::ResponseMode::StreamGenerateContent,
+        response_mode,
         location: location.to_owned(),
-        max_output_tokens: model.max_output_tokens,
+        max_output_tokens,
         thinking: match (&model.thinking_level, model.thinking_budget) {
             (Some(level), _) => ThinkingConfig::Level {
                 level: level.clone(),
@@ -53,53 +53,19 @@ pub(crate) fn to_execution(model: &AiModelPreference, location: &str) -> Executi
             (_, Some(tokens)) => ThinkingConfig::Budget { tokens },
             _ => ThinkingConfig::Omit,
         },
-    }
+    })
 }
 
-fn to_execution_for(
-    model: &AiModelPreference,
-    location: &str,
-    provider: AiProvider,
-    purpose: &str,
-) -> ExecutionConfig {
-    let mut execution = to_execution(model, location);
-    execution.provider = provider;
-    execution.response_mode = response_mode(provider, purpose, &model.transcription_mode);
-    if model.recommended_output_tokens {
-        execution.max_output_tokens = surtitle_ai::recommended_output_tokens(
-            provider,
-            &model.model_id,
-            execution.response_mode,
-        );
-    }
-    if provider == AiProvider::Openai {
-        execution.location = "global".into();
-        execution.thinking = ThinkingConfig::Omit;
-    }
-    execution
-}
-
-fn response_mode(provider: AiProvider, purpose: &str, mode: &str) -> surtitle_ai::ResponseMode {
+fn response_mode(purpose: &str, mode: &str) -> surtitle_ai::ResponseMode {
     use surtitle_ai::ResponseMode::*;
-    match (provider, purpose, mode) {
-        (AiProvider::Openai, "transcription", _) => AudioTranscriptions,
-        (AiProvider::Openai, _, _) => StreamResponses,
-        (AiProvider::Vertex, "transcription", "transcribe") => GenerateContent,
-        (AiProvider::Vertex, _, _) => StreamGenerateContent,
+    match (purpose, mode) {
+        ("transcription", "transcribe") => GenerateContent,
+        _ => StreamGenerateContent,
     }
 }
 
-pub(crate) fn recommended_tokens(
-    provider: AiProvider,
-    purpose: &str,
-    model_id: &str,
-    mode: &str,
-) -> u32 {
-    surtitle_ai::recommended_output_tokens(
-        provider,
-        model_id,
-        response_mode(provider, purpose, mode),
-    )
+pub(crate) fn recommended_tokens(purpose: &str, model_id: &str, mode: &str) -> u32 {
+    surtitle_ai::recommended_output_tokens(model_id, response_mode(purpose, mode))
 }
 
 pub(crate) fn preference_for(execution: &ExecutionConfig, transcribe: bool) -> AiModelPreference {
@@ -122,44 +88,6 @@ pub(crate) fn preference_for(execution: &ExecutionConfig, transcribe: bool) -> A
             _ => None,
         },
     }
-}
-
-fn validate_model(model: &AiModelPreference, location: &str, allow_empty: bool) -> Result<()> {
-    validate_model_for(
-        model,
-        location,
-        allow_empty,
-        AiProvider::Vertex,
-        "vocabulary",
-    )
-}
-
-fn validate_model_for(
-    model: &AiModelPreference,
-    location: &str,
-    allow_empty: bool,
-    provider: AiProvider,
-    purpose: &str,
-) -> Result<()> {
-    ensure!(
-        ["transcribe", "subtitles"].contains(&model.transcription_mode.as_str()),
-        "Choose a transcription API mode"
-    );
-    ensure!(
-        model.thinking_level.is_none() || model.thinking_budget.is_none(),
-        "Choose either thinking level or thinking budget"
-    );
-    if allow_empty && model.model_id.trim().is_empty() {
-        return Ok(());
-    }
-    if provider == AiProvider::Openai {
-        ensure!(
-            model.thinking_level.is_none() && model.thinking_budget.is_none(),
-            "Vertex thinking settings cannot be used with OpenAI"
-        );
-    }
-    to_execution_for(model, location, provider, purpose).validate()?;
-    Ok(())
 }
 
 pub(crate) fn validate_settings(settings: &AppSettings) -> Result<()> {
@@ -187,19 +115,10 @@ pub(crate) fn validate_settings(settings: &AppSettings) -> Result<()> {
                 .contains(&purpose.as_str()),
             "Invalid AI purpose"
         );
-        validate_model(model, &settings.vertex_location, true)?;
-    }
-    ensure!(
-        settings.openai.ai_models.len() <= 4,
-        "Invalid OpenAI preferences"
-    );
-    for (purpose, model) in &settings.openai.ai_models {
-        ensure!(
-            ["transcription", "vocabulary", "explanation", "translation"]
-                .contains(&purpose.as_str()),
-            "Invalid AI purpose"
-        );
-        validate_model_for(model, "global", true, AiProvider::Openai, purpose)?;
+        let execution = to_execution(model, &settings.vertex_location, purpose)?;
+        if !execution.model_id.is_empty() {
+            execution.validate()?;
+        }
     }
     Ok(())
 }
@@ -208,10 +127,6 @@ pub(crate) fn validate_settings(settings: &AppSettings) -> Result<()> {
 pub(crate) fn fixture_execution() -> ExecutionConfig {
     ExecutionConfig {
         vertex_audio_policy: None,
-        openai_audio_chunking_strategy: None,
-        openai_audio_language_hint_format: None,
-        openai_audio_prompt: None,
-        provider: AiProvider::Vertex,
         model_id: "gemini-offline-fixture".into(),
         response_mode: surtitle_ai::ResponseMode::GenerateContent,
         location: "global".into(),
@@ -226,7 +141,7 @@ pub async fn list_vertex_models(
 ) -> std::result::Result<Vec<surtitle_ai::DiscoveredModel>, String> {
     #[cfg(feature = "e2e-test")]
     if state.mock_scenario().is_some() {
-        return Ok(super::ai::fixtures::mock_models(AiProvider::Vertex));
+        return Ok(super::ai::fixtures::mock_models());
     }
     async {
         let (credential, location) = {
@@ -322,13 +237,9 @@ fn save_application_settings(state: &AppState, mut settings: AppSettings) -> Res
         // Credential identity is owned by JSON import, never by a stale form.
         settings.vertex_project = preferences.settings.vertex_project.clone();
         settings.credential_configured = preferences.credential_id.is_some();
-        settings.openai.credential_configured = preferences.openai_credential_id.is_some();
         let old = &preferences.settings;
-        let changed = settings.active_provider != old.active_provider
-            || settings.vertex_location != old.vertex_location
-            || serde_json::to_value(&settings.ai_models)? != serde_json::to_value(&old.ai_models)?
-            || serde_json::to_value(&settings.openai.ai_models)?
-                != serde_json::to_value(&old.openai.ai_models)?;
+        let changed =
+            settings.vertex_location != old.vertex_location || settings.ai_models != old.ai_models;
         settings.ai_configuration_generation = old
             .ai_configuration_generation
             .checked_add(u64::from(changed))
@@ -387,8 +298,6 @@ pub fn get_settings_state(state: AppState) -> IpcResult<SettingsState> {
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct SettingsPatch {
-    pub(crate) active_provider: Option<AiProvider>,
-    pub(crate) openai_models: Option<std::collections::BTreeMap<String, AiModelPreference>>,
     pub(crate) theme: Option<String>,
     pub(crate) motion_preference: Option<String>,
     pub(crate) caption_gap_mode: Option<String>,
@@ -407,9 +316,7 @@ pub struct SettingsPatch {
 
 impl SettingsPatch {
     fn has_preferences(&self) -> bool {
-        self.active_provider.is_some()
-            || self.openai_models.is_some()
-            || self.theme.is_some()
+        self.theme.is_some()
             || self.motion_preference.is_some()
             || self.caption_gap_mode.is_some()
             || self.locale.is_some()
@@ -429,7 +336,6 @@ impl SettingsPatch {
             ($($name:ident),+ $(,)?) => { $(if let Some(value) = self.$name { settings.$name = value; })+ };
         }
         assign!(
-            active_provider,
             theme,
             motion_preference,
             caption_gap_mode,
@@ -446,9 +352,6 @@ impl SettingsPatch {
         );
         if let Some(models) = self.ai_models {
             settings.ai_models.extend(models);
-        }
-        if let Some(models) = self.openai_models {
-            settings.openai.ai_models.extend(models);
         }
     }
 }
@@ -516,87 +419,12 @@ fn import_credential_file(state: &AppState, file: Option<&std::path::Path>) -> R
     Ok(true)
 }
 
-pub(crate) fn verify_ai_selection(
-    settings: &AppSettings,
-    provider: Option<AiProvider>,
-    generation: Option<u64>,
-) -> Result<()> {
+pub(crate) fn verify_ai_selection(settings: &AppSettings, generation: Option<u64>) -> Result<()> {
     ensure!(
-        provider.is_none_or(|provider| provider == settings.active_provider)
-            && generation
-                .is_none_or(|generation| generation == settings.ai_configuration_generation),
+        generation.is_none_or(|generation| generation == settings.ai_configuration_generation),
         "AI settings changed. Review a new estimate."
     );
     Ok(())
-}
-
-pub fn save_openai_api_key(state: AppState, api_key: String) -> IpcResult<()> {
-    let key = zeroize::Zeroizing::new(api_key);
-    #[cfg(feature = "e2e-test")]
-    if state.mock_scenario().is_some() {
-        return Err("Mock AI uses a local fixture credential.".into());
-    }
-    (|| -> Result<()> {
-        let _transition = state.preferences.settings_transition()?;
-        let vault = CredentialVault::new(state.root.join("credentials"))?;
-        let metadata = vault.save_openai_key(&key)?;
-        state.preferences.update(|preferences| {
-            preferences.openai_credential_id = Some(metadata.id);
-            preferences.settings.openai.credential_configured = true;
-            preferences.settings.ai_configuration_generation = preferences
-                .settings
-                .ai_configuration_generation
-                .checked_add(1)
-                .context("AI configuration generation exhausted")?;
-            Ok(())
-        })
-    })()
-    .map_err(err)
-}
-
-pub fn remove_openai_api_key(state: AppState) -> IpcResult<()> {
-    #[cfg(feature = "e2e-test")]
-    if state.mock_scenario().is_some() {
-        return Err("Mock AI uses a local fixture credential.".into());
-    }
-    (|| -> Result<()> {
-        let _transition = state.preferences.settings_transition()?;
-        let id = state.preferences.read()?.openai_credential_id.clone();
-        state.preferences.update(|preferences| {
-            preferences.openai_credential_id = None;
-            preferences.settings.openai.credential_configured = false;
-            preferences.settings.ai_configuration_generation = preferences
-                .settings
-                .ai_configuration_generation
-                .checked_add(1)
-                .context("AI configuration generation exhausted")?;
-            Ok(())
-        })?;
-        if let Some(id) = id {
-            CredentialVault::new(state.root.join("credentials"))?.remove_openai_key(&id)?;
-        }
-        Ok(())
-    })()
-    .map_err(err)
-}
-
-pub async fn list_openai_models(state: AppState) -> IpcResult<Vec<surtitle_ai::DiscoveredModel>> {
-    #[cfg(feature = "e2e-test")]
-    if state.mock_scenario().is_some() {
-        return Ok(super::ai::fixtures::mock_models(AiProvider::Openai));
-    }
-    async {
-        let id = state
-            .preferences
-            .read()?
-            .openai_credential_id
-            .clone()
-            .context("Save an OpenAI API key in Settings")?;
-        let vault = CredentialVault::new(state.root.join("credentials"))?;
-        Ok(surtitle_ai::list_openai_models(&vault, &id).await?)
-    }
-    .await
-    .map_err(err)
 }
 
 #[cfg(test)]
@@ -759,33 +587,29 @@ mod settings_tests {
     }
 
     #[test]
-    fn provider_profiles_survive_switches_and_restart() {
+    fn model_preferences_survive_location_changes_and_restart() {
         let root = tempfile::tempdir().unwrap();
         let state = Services::open(root.path().to_path_buf()).unwrap();
         let initial = get_settings_state(state.clone()).unwrap();
-        assert_eq!(initial.settings.active_provider, AiProvider::Vertex);
-        assert!(initial.settings.openai.ai_models.is_empty());
-        let mut openai_model = preference_for(&fixture_execution(), false);
-        openai_model.model_id = "openai-text-fixture".into();
         let selected = update_settings_patch(
             state.clone(),
             initial.revision,
             patch(serde_json::json!({
-                "activeProvider":"openai", "openaiModels":{"translation":openai_model}
+                "aiModels": {"translation": preference_for(&fixture_execution(), false)}
             })),
         )
         .unwrap();
         assert_eq!(selected.settings.ai_configuration_generation, 1);
-        let switched = update_settings_patch(
+        let updated = update_settings_patch(
             state.clone(),
             selected.revision,
-            patch(serde_json::json!({"activeProvider":"vertex"})),
+            patch(serde_json::json!({"vertexLocation":"us-central1"})),
         )
         .unwrap();
-        assert_eq!(switched.settings.ai_configuration_generation, 2);
+        assert_eq!(updated.settings.ai_configuration_generation, 2);
         assert_eq!(
-            switched.settings.openai.ai_models["translation"].model_id,
-            "openai-text-fixture"
+            updated.settings.ai_models["translation"].model_id,
+            fixture_execution().model_id
         );
         let disk: serde_json::Value = serde_json::from_reader(
             std::fs::File::open(root.path().join("preferences.json")).unwrap(),
@@ -793,54 +617,16 @@ mod settings_tests {
         .unwrap();
         for field in ["dailyBudgetUsd", "monthlyBudgetUsd", "perJobBudgetUsd"] {
             assert!(disk["settings"].get(field).is_none());
-            assert!(disk["settings"]["openai"].get(field).is_none());
         }
         drop(state);
         let reopened = Services::open(root.path().to_path_buf()).unwrap();
+        let settings = reopened.settings().unwrap();
         assert_eq!(
-            reopened.settings().unwrap().openai.ai_models["translation"].model_id,
-            "openai-text-fixture"
+            settings.ai_models["translation"].model_id,
+            fixture_execution().model_id
         );
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn openai_key_is_write_only_and_replacement_invalidates_only_its_identity() {
-        let root = tempfile::tempdir().unwrap();
-        let state = Services::open(root.path().to_path_buf()).unwrap();
-        state
-            .preferences
-            .update(|p| {
-                p.credential_id = Some("vertex-fixture".into());
-                Ok(())
-            })
-            .unwrap();
-        save_openai_api_key(state.clone(), "sk-test-fixture-first-key".into()).unwrap();
-        let first = state
-            .preferences
-            .read()
-            .unwrap()
-            .openai_credential_id
-            .clone()
-            .unwrap();
-        assert!(state.settings().unwrap().openai.credential_configured);
-        save_openai_api_key(state.clone(), "sk-test-fixture-replacement-key".into()).unwrap();
-        let saved = state.preferences.read().unwrap().clone();
-        assert_ne!(saved.openai_credential_id.as_deref(), Some(first.as_str()));
-        assert_eq!(saved.credential_id.as_deref(), Some("vertex-fixture"));
-        let disk = std::fs::read_to_string(root.path().join("preferences.json")).unwrap();
-        assert!(!disk.contains("sk-test-fixture"));
-        assert!(
-            !serde_json::to_string(&state.settings().unwrap())
-                .unwrap()
-                .contains("sk-test-fixture")
-        );
-        remove_openai_api_key(state.clone()).unwrap();
-        assert!(!state.settings().unwrap().openai.credential_configured);
-        assert_eq!(
-            state.preferences.read().unwrap().credential_id.as_deref(),
-            Some("vertex-fixture")
-        );
+        assert_eq!(settings.vertex_location, "us-central1");
+        assert_eq!(settings.ai_configuration_generation, 2);
     }
 
     #[test]

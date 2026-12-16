@@ -130,7 +130,7 @@ if learning.is_file():
             }
     result["cardsWithClip"] = len({cid for cid, p in audio if p and pathlib.Path(p) in clips})
 
-ai_db = profile / "data-v1" / "ai-usage.sqlite"
+ai_db = profile / "data-v1" / "vertex-usage.sqlite"
 if ai_db.is_file():
     result["aiUsageDbExists"] = True
     uri = ai_db.as_uri() + "?mode=ro"
@@ -154,7 +154,6 @@ if prefs.is_file():
         "locale": settings.get("locale"),
         "theme": settings.get("theme"),
         "motionPreference": settings.get("motionPreference"),
-        "activeProvider": settings.get("activeProvider"),
         "mockProfile": data.get("mock_profile"),
     }
 

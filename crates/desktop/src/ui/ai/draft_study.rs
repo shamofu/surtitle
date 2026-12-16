@@ -945,19 +945,13 @@ impl SelectionEditor {
         let card_search = cx.new(|cx| InputState::new(window, cx));
         let mut subscriptions =
             vec![cx.subscribe(&card_search, |_, _, _: &InputEditsEvent, cx| cx.notify())];
-        let (provider, configuration) = session
+        let configuration = session
             .read(cx)
             .snapshot
             .as_ref()
-            .map(|s| {
-                (
-                    s.settings.active_provider,
-                    s.settings.ai_configuration_generation,
-                )
-            })
+            .map(|s| s.settings.ai_configuration_generation)
             .unwrap_or_default();
         let model_continuation = crate::application::continuations::AiContinuation {
-            provider,
             ai_configuration_generation: configuration,
             id: format!(
                 "draft-models-{}-{}",
@@ -1030,11 +1024,8 @@ impl SelectionEditor {
                     Ok(Some(mut value)) => {
                         this.model_lease = this.store.continuation_epoch(&value.id);
                         this.model_continuation.id = value.id.clone();
-                        if (value.provider, value.ai_configuration_generation)
-                            != (
-                                this.model_continuation.provider,
-                                this.model_continuation.ai_configuration_generation,
-                            )
+                        if value.ai_configuration_generation
+                            != this.model_continuation.ai_configuration_generation
                         {
                             value.models.clear();
                             for raw in value.model_inputs.values_mut() {
@@ -1225,7 +1216,6 @@ impl SelectionEditor {
             return;
         }
         if let Some(snapshot) = &self.session.read(cx).snapshot {
-            self.model_continuation.provider = snapshot.settings.active_provider;
             self.model_continuation.ai_configuration_generation =
                 snapshot.settings.ai_configuration_generation;
         }
@@ -1504,7 +1494,6 @@ impl SelectionEditor {
         let Some(snapshot) = &self.session.read(cx).snapshot else {
             return;
         };
-        let provider = snapshot.settings.active_provider;
         let generation = snapshot.settings.ai_configuration_generation;
         let purpose = if term.trim().is_empty() {
             "vocabulary"
@@ -1523,7 +1512,6 @@ impl SelectionEditor {
             .insert(purpose.into(), model.clone());
         self.persist_models(cx);
         let request = SelectionQuote {
-            provider: Some(provider),
             ai_configuration_generation: Some(generation),
             selection_id: self.bookmark.data.id.clone(),
             version: self.bookmark.data.version,
@@ -1556,7 +1544,6 @@ impl SelectionEditor {
         };
         if let Some(error) = policy::approval_error(
             &quote,
-            snapshot.settings.active_provider,
             snapshot.settings.ai_configuration_generation,
             surtitle_core::datetime::now_ms(),
         ) {
@@ -1979,7 +1966,6 @@ impl Render for SelectionEditor {
             let block = settings.and_then(|s| {
                 policy::approval_error(
                     quote,
-                    s.active_provider,
                     s.ai_configuration_generation,
                     surtitle_core::datetime::now_ms(),
                 )

@@ -429,7 +429,6 @@ fn transcription_progress_keeps_history_actions_in_place(cx: &mut TestAppContext
                 .into_iter()
                 .map(|id| crate::application::ai::JobSummary {
                     usage: Default::default(),
-                    provider: surtitle_core::AiProvider::Vertex,
                     id: id.into(),
                     media_id: Some("ui-media".into()),
                     kind: "transcribe".into(),

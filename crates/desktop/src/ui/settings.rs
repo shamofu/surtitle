@@ -120,7 +120,6 @@ impl SettingsView {
     pub fn new(
         session: Entity<Session>,
         editors: Entity<EditorRegistry>,
-        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let key = editors
@@ -191,7 +190,6 @@ impl SettingsView {
             generation,
             subscriptions: vec![observed, snapshots, pacing_events],
         };
-        this.ensure_input("apiKey", "", true, window, cx);
         this.scan_tools(false, cx);
         this.load_operations(cx);
         this
@@ -273,7 +271,6 @@ impl SettingsView {
         &mut self,
         name: &str,
         value: &str,
-        secret: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Entity<InputState> {
@@ -290,7 +287,7 @@ impl SettingsView {
             return binding.state.clone();
         }
         let state = cx.new(|cx| {
-            let mut input = InputState::new(window, cx).masked(secret);
+            let mut input = InputState::new(window, cx);
             input.set_value(value.to_owned(), window, cx);
             input
         });
@@ -323,7 +320,7 @@ impl SettingsView {
         state
     }
     fn input_changed(&mut self, name: &str, raw: &str, cx: &mut Context<Self>) {
-        if name == "apiKey" || name.starts_with("toolPath:") {
+        if name.starts_with("toolPath:") {
             cx.notify();
             return;
         }
@@ -343,11 +340,10 @@ impl SettingsView {
                 }
             }
         } else if let Some(rest) = name.strip_prefix("model:") {
-            let parts: Vec<_> = rest.split(':').collect();
-            if parts.len() != 3 {
+            let Some((purpose, key)) = rest.split_once(':') else {
                 return;
-            }
-            match forms::model_patch(&fields, parts[0], parts[1], parts[2], raw) {
+            };
+            match forms::model_patch(&fields, purpose, key, raw) {
                 Ok(patch) => patch,
                 Err(error) => {
                     self.error = Some(error);
@@ -397,7 +393,7 @@ impl SettingsView {
             disabled,
             trailing,
         } = field;
-        let state = self.ensure_input(name, &value, name == "apiKey", window, cx);
+        let state = self.ensure_input(name, &value, window, cx);
         let is_language = matches!(name, "learningLanguage" | "explanationLanguage");
         let field_input = Input::new(&state)
             .id(gpui_kit::SharedString::from(format!("settings-{name}")))
@@ -522,27 +518,13 @@ impl SettingsView {
             })
             .into_any_element()
     }
-    fn select_choice(
-        &mut self,
-        key: &str,
-        value: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn select_choice(&mut self, key: &str, value: &str, cx: &mut Context<Self>) {
         if self
             .fields(cx)
             .get(key)
             .is_some_and(|current| current == value)
         {
             return;
-        }
-        if key == "activeProvider"
-            && let Some(binding) = self.inputs.get_mut("apiKey")
-        {
-            binding
-                .state
-                .update(cx, |input, cx| input.set_value("", window, cx));
-            binding.delivered.clear();
         }
         if key == "retentionInput" && value == "custom" {
             self.retention_details = Some(true);
@@ -562,9 +544,7 @@ impl SettingsView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let current = self.fields(cx).get(name).cloned().unwrap_or_default();
-        let disabled = self.frozen(cx)
-            || (name == "activeProvider"
-                && (self.pending.contains("credential") || self.editing(cx).saving));
+        let disabled = self.frozen(cx);
         let selected_index = choices.iter().position(|(value, _)| *value == current);
         let values: Vec<&'static str> = choices.iter().map(|(value, _)| *value).collect();
         let options: Vec<SegmentedOption> = choices
@@ -579,10 +559,10 @@ impl SettingsView {
             .disabled(disabled)
             .self_start()
             .accessibility_label(aria_label)
-            .on_select(move |ix, window, cx| {
+            .on_select(move |ix, _, cx| {
                 if let Some(&value) = values.get(ix) {
                     let _ = owner.update(cx, |this, cx| {
-                        this.select_choice(&key, value, window, cx);
+                        this.select_choice(&key, value, cx);
                     });
                 }
             })
@@ -596,9 +576,7 @@ impl SettingsView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let current = self.fields(cx).get(name).cloned().unwrap_or_default();
-        let disabled = self.frozen(cx)
-            || (name == "activeProvider"
-                && (self.pending.contains("credential") || self.editing(cx).saving));
+        let disabled = self.frozen(cx);
         let selected = choices
             .iter()
             .find(|(value, _)| *value == current)
@@ -620,9 +598,9 @@ impl SettingsView {
                     menu = menu.item(
                         PopupMenuItem::new(label.clone())
                             .checked(value == current)
-                            .on_click(move |_, window, cx| {
+                            .on_click(move |_, _, cx| {
                                 let _ = owner.update(cx, |this, cx| {
-                                    this.select_choice(&key, value, window, cx);
+                                    this.select_choice(&key, value, cx);
                                 });
                             }),
                     );

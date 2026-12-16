@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Form projections preserve incomplete input separately from typed preferences.
+use crate::application::models::recommended_tokens;
 use crate::controller::editing::EditFields;
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
@@ -23,46 +24,22 @@ pub fn retention_patch(raw: &str) -> EditFields {
         ),
     ])
 }
-pub fn recommended_tokens(provider: &str, purpose: &str, model_id: &str, mode: &str) -> u32 {
-    let provider = if provider == "openai" {
-        surtitle_core::AiProvider::Openai
-    } else {
-        surtitle_core::AiProvider::Vertex
-    };
-    crate::application::models::recommended_tokens(provider, purpose, model_id, mode)
-}
-
 fn empty_model() -> AiModelPreference {
     AiModelPreference {
         model_id: String::new(),
         transcription_mode: "transcribe".into(),
         recommended_output_tokens: true,
-        max_output_tokens: recommended_tokens("vertex", "", "", "transcribe"),
+        max_output_tokens: recommended_tokens("", "", "transcribe"),
         thinking_level: None,
         thinking_budget: None,
     }
 }
-pub fn model_field(provider: &str) -> &'static str {
-    if provider == "openai" {
-        "openaiModels"
-    } else {
-        "aiModels"
-    }
+fn models(fields: &EditFields) -> Result<BTreeMap<String, AiModelPreference>, String> {
+    serde_json::from_str(fields.get("aiModels").map(String::as_str).unwrap_or("{}"))
+        .map_err(|error| format!("Invalid model input: {error}"))
 }
-fn models(
-    fields: &EditFields,
-    provider: &str,
-) -> Result<BTreeMap<String, AiModelPreference>, String> {
-    serde_json::from_str(
-        fields
-            .get(model_field(provider))
-            .map(String::as_str)
-            .unwrap_or("{}"),
-    )
-    .map_err(|error| format!("Invalid model input: {error}"))
-}
-pub fn model(fields: &EditFields, provider: &str, purpose: &str) -> AiModelPreference {
-    models(fields, provider)
+pub fn model(fields: &EditFields, purpose: &str) -> AiModelPreference {
+    models(fields)
         .ok()
         .and_then(|mut values| values.remove(purpose))
         .unwrap_or_else(empty_model)
@@ -76,22 +53,15 @@ fn inputs(fields: &EditFields) -> Result<Map<String, Value>, String> {
     )
     .map_err(|error| format!("Invalid model form input: {error}"))
 }
-fn input_draft(all: &Map<String, Value>, provider: &str, purpose: &str) -> Map<String, Value> {
-    all.get(&format!("{provider}:{purpose}"))
-        .or_else(|| {
-            if provider == "vertex" {
-                all.get(purpose)
-            } else {
-                None
-            }
-        })
+fn input_draft(all: &Map<String, Value>, purpose: &str) -> Map<String, Value> {
+    all.get(purpose)
         .and_then(Value::as_object)
         .cloned()
         .unwrap_or_default()
 }
-pub fn model_values(fields: &EditFields, provider: &str, purpose: &str) -> EditFields {
-    let value = model(fields, provider, purpose);
-    let raw = input_draft(&inputs(fields).unwrap_or_default(), provider, purpose);
+pub fn model_values(fields: &EditFields, purpose: &str) -> EditFields {
+    let value = model(fields, purpose);
+    let raw = input_draft(&inputs(fields).unwrap_or_default(), purpose);
     let mut result = EditFields::from([
         ("modelId".into(), value.model_id),
         (
@@ -120,29 +90,27 @@ pub fn valid_tokens(raw: &str, min: u32, max: u32) -> Option<u32> {
 }
 pub fn model_patch(
     fields: &EditFields,
-    provider: &str,
     purpose: &str,
     key: &str,
     raw: &str,
 ) -> Result<EditFields, String> {
-    let mut values = models(fields, provider)?;
+    let mut values = models(fields)?;
     let configured = values.contains_key(purpose);
     let mut value = values.remove(purpose).unwrap_or_else(empty_model);
-    let before = serde_json::to_value(&value).map_err(|error| error.to_string())?;
     let mut all = inputs(fields)?;
-    let mut input = input_draft(&all, provider, purpose);
+    let mut input = input_draft(&all, purpose);
     match key {
         "modelId" => {
             value.model_id = raw.into();
             let lower = raw.trim().to_ascii_lowercase();
-            if provider == "vertex" && purpose == "transcription" {
+            if purpose == "transcription" {
                 if lower.contains("transcribe") {
                     value.transcription_mode = "transcribe".into();
                 } else if lower.starts_with("gemini-") {
                     value.transcription_mode = "subtitles".into();
                 }
             }
-            if provider == "vertex" && lower.starts_with("gemini-4-") {
+            if lower.starts_with("gemini-4-") {
                 value.thinking_budget = None;
                 input.remove("thinkingBudget");
                 if value.thinking_level.as_deref() == Some("MINIMAL") {
@@ -182,22 +150,16 @@ pub fn model_patch(
         _ => return Err(format!("Unknown model form field: {key}")),
     }
     if value.recommended_output_tokens {
-        value.max_output_tokens = recommended_tokens(
-            provider,
-            purpose,
-            &value.model_id,
-            &value.transcription_mode,
-        );
+        value.max_output_tokens =
+            recommended_tokens(purpose, &value.model_id, &value.transcription_mode);
     }
-    // Editing an incomplete token/rate only creates raw form input. A default
-    // placeholder must not become a saved model configuration as a side effect.
-    if configured || serde_json::to_value(&value).map_err(|error| error.to_string())? != before {
+    if configured || value != empty_model() {
         values.insert(purpose.into(), value);
     }
-    all.insert(format!("{provider}:{purpose}"), Value::Object(input));
+    all.insert(purpose.into(), Value::Object(input));
     Ok(EditFields::from([
         (
-            model_field(provider).into(),
+            "aiModels".into(),
             serde_json::to_string(&values).map_err(|error| error.to_string())?,
         ),
         (
@@ -238,7 +200,7 @@ pub fn location_patch(fields: &EditFields, raw: &str) -> Result<EditFields, Stri
 }
 
 pub fn recommended_vertex_models_patch(fields: &EditFields) -> Result<EditFields, String> {
-    let mut values = models(fields, "vertex")?;
+    let mut values = models(fields)?;
     let mut all = inputs(fields)?;
     for (purpose, model_id, transcription_mode, thinking_level) in [
         ("transcription", "gemini-3.5-transcribe", "transcribe", None),
@@ -250,11 +212,10 @@ pub fn recommended_vertex_models_patch(fields: &EditFields) -> Result<EditFields
             model_id: model_id.into(),
             transcription_mode: transcription_mode.into(),
             recommended_output_tokens: true,
-            max_output_tokens: recommended_tokens("vertex", purpose, model_id, transcription_mode),
+            max_output_tokens: recommended_tokens(purpose, model_id, transcription_mode),
             thinking_level: thinking_level.map(Into::into),
             thinking_budget: None,
         };
-        all.remove(&format!("vertex:{purpose}"));
         all.remove(purpose);
         values.insert(purpose.into(), preference);
     }
@@ -290,8 +251,8 @@ mod tests {
     fn model_switches_refresh_only_recommended_limits() {
         let mut fields = EditFields::new();
         let mut change = |key: &str, raw: &str| {
-            fields.extend(model_patch(&fields, "vertex", "transcription", key, raw).unwrap());
-            model(&fields, "vertex", "transcription")
+            fields.extend(model_patch(&fields, "transcription", key, raw).unwrap());
+            model(&fields, "transcription")
         };
         assert_eq!(
             change("modelId", "gemini-3.5-transcribe").max_output_tokens,
@@ -310,84 +271,47 @@ mod tests {
     #[test]
     fn model_token_draft_survives_partial_edit_without_mutating_the_last_valid_limit() {
         let mut fields = EditFields::new();
-        fields.extend(
-            model_patch(&fields, "vertex", "translation", "maxOutputTokens", "1234").unwrap(),
-        );
-        fields
-            .extend(model_patch(&fields, "vertex", "translation", "maxOutputTokens", "-").unwrap());
-        assert_eq!(
-            model(&fields, "vertex", "translation").max_output_tokens,
-            1234
-        );
+        fields.extend(model_patch(&fields, "translation", "maxOutputTokens", "1234").unwrap());
+        fields.extend(model_patch(&fields, "translation", "maxOutputTokens", "-").unwrap());
+        assert_eq!(model(&fields, "translation").max_output_tokens, 1234);
         let input: serde_json::Value = serde_json::from_str(&fields["modelInputs"]).unwrap();
-        assert_eq!(input["vertex:translation"]["maxOutputTokens"], "-");
+        assert_eq!(input["translation"]["maxOutputTokens"], "-");
     }
 
     #[test]
     fn invalid_input_for_an_unconfigured_model_does_not_create_a_configuration() {
-        let fields = model_patch(
-            &EditFields::new(),
-            "vertex",
-            "translation",
-            "maxOutputTokens",
-            "-",
-        )
-        .unwrap();
+        let fields =
+            model_patch(&EditFields::new(), "translation", "maxOutputTokens", "-").unwrap();
         let models: serde_json::Value = serde_json::from_str(&fields["aiModels"]).unwrap();
         assert!(models.as_object().unwrap().is_empty());
         let inputs: serde_json::Value = serde_json::from_str(&fields["modelInputs"]).unwrap();
-        assert_eq!(inputs["vertex:translation"]["maxOutputTokens"], "-");
+        assert_eq!(inputs["translation"]["maxOutputTokens"], "-");
     }
 
     #[test]
     fn gemini_4_model_selection_updates_transcription_mode_and_clears_unsupported_thinking() {
         let mut fields = EditFields::new();
-        fields.extend(
-            model_patch(
-                &fields,
-                "vertex",
-                "transcription",
-                "modelId",
-                "gemini-4-hydrogen",
-            )
-            .unwrap(),
-        );
+        fields
+            .extend(model_patch(&fields, "transcription", "modelId", "gemini-4-hydrogen").unwrap());
         assert_eq!(
-            model(&fields, "vertex", "transcription").transcription_mode,
+            model(&fields, "transcription").transcription_mode,
             "subtitles"
         );
-        fields.extend(
-            model_patch(&fields, "vertex", "explanation", "thinkingMode", "budget").unwrap(),
-        );
-        fields.extend(
-            model_patch(
-                &fields,
-                "vertex",
-                "explanation",
-                "modelId",
-                "gemini-4-argon",
-            )
-            .unwrap(),
-        );
-        assert_eq!(
-            model(&fields, "vertex", "explanation").thinking_budget,
-            None
-        );
+        fields.extend(model_patch(&fields, "explanation", "thinkingMode", "budget").unwrap());
+        fields.extend(model_patch(&fields, "explanation", "modelId", "gemini-4-argon").unwrap());
+        assert_eq!(model(&fields, "explanation").thinking_budget, None);
         let recommended = recommended_vertex_models_patch(&fields).unwrap();
         assert_eq!(
-            model(&recommended, "vertex", "transcription").model_id,
+            model(&recommended, "transcription").model_id,
             "gemini-3.5-transcribe"
         );
         assert_eq!(
-            model(&recommended, "vertex", "translation").model_id,
+            model(&recommended, "translation").model_id,
             "gemini-4-hydrogen"
         );
+        assert_eq!(model(&recommended, "vocabulary").model_id, "gemini-4-neon");
         assert_eq!(
-            model(&recommended, "vertex", "vocabulary").model_id,
-            "gemini-4-neon"
-        );
-        assert_eq!(
-            model(&recommended, "vertex", "explanation").model_id,
+            model(&recommended, "explanation").model_id,
             "gemini-4-argon"
         );
     }

@@ -17,17 +17,15 @@ const COMPLETE: &str = "11111111-1111-4111-8111-111111111111";
 const PENDING: &str = "22222222-2222-4222-8222-222222222222";
 const REPAIR: &str = "33333333-3333-4333-8333-333333333333";
 
-fn whole_openai_receipt(state: &AppState) -> AudioPreparationReceipt {
+fn whole_vertex_receipt(state: &AppState, mode: &str, duration_ms: u64) -> AudioPreparationReceipt {
     let mut receipt = load_receipt(state, COMPLETE).unwrap();
     let mut media = lock(&state.db)
         .unwrap()
         .media(&receipt.prepared_job.binding.media_id)
         .unwrap();
-    media.id = "whole-openai-file".into();
-    media.duration_ms = 450_000;
-    let source = state.root.join("media/whole-openai-file.wav");
-    // Source metadata uses real PCM; encoded bytes are opaque identity fixtures,
-    // as in the offline transport tests. Codec encoding is tested in surtitle-ai.
+    media.id = "whole-vertex-file".into();
+    media.duration_ms = duration_ms;
+    let source = state.root.join("media/whole-vertex-file.wav");
     let bytes = fixture_wav(450);
     fs::write(&source, &bytes).unwrap();
     media.path = source.to_string_lossy().into_owned();
@@ -35,92 +33,6 @@ fn whole_openai_receipt(state: &AppState) -> AudioPreparationReceipt {
     state
         .preferences
         .update(|p| {
-            p.settings.active_provider = surtitle_core::AiProvider::Openai;
-            p.settings.ai_configuration_generation += 1;
-            p.openai_credential_id = Some("unused-whole-file-fixture".into());
-            p.settings.openai.credential_configured = true;
-            let mut model = crate::application::models::preference_for(
-                &crate::application::models::fixture_execution(),
-                true,
-            );
-            model.model_id = "gpt-transcribe".into();
-            p.settings
-                .openai
-                .ai_models
-                .insert("transcription".into(), model);
-            Ok(())
-        })
-        .unwrap();
-    receipt.id = uuid::Uuid::new_v4().to_string();
-    receipt.directory = state.root.join("data-v1/prepared").join(&receipt.id);
-    fs::create_dir(&receipt.directory).unwrap();
-    receipt.directory = receipt.directory.canonicalize().unwrap();
-    let path = receipt.directory.join("whole.flac");
-    let mut encoded_fixture = bytes;
-    encoded_fixture[..4].copy_from_slice(b"fLaC");
-    fs::write(&path, encoded_fixture).unwrap();
-    let audio = AudioAttachment::from_file_for_provider(
-        path,
-        0,
-        media.duration_ms,
-        surtitle_core::AiProvider::Openai,
-    )
-    .unwrap();
-    assert!(audio.byte_len > 12 * 1024 * 1024 && audio.byte_len <= 25_000_000);
-    receipt.source_path = source.canonicalize().unwrap();
-    receipt.source_sha256 = hash_file(&receipt.source_path).unwrap();
-    receipt.chunk_profile = Some(policy::OPENAI_AUDIO_PROFILE);
-    receipt.preparation_context = Some(AudioPreparationContext {
-        provider: surtitle_core::AiProvider::Openai,
-        configuration_generation: state
-            .preferences
-            .read()
-            .unwrap()
-            .settings
-            .ai_configuration_generation,
-    });
-    receipt.chunks = vec![AudioChunk {
-        index: 0,
-        sample_rate: 16_000,
-        core_start_sample: 0,
-        core_end_sample: media.duration_ms * 16,
-        request_start_sample: 0,
-        request_end_sample: media.duration_ms * 16,
-        boundary: BoundaryKind::EndOfSelection,
-        boundary_provenance: None,
-    }];
-    receipt.prepared_job = PreparedJob::local_audio_draft_for_provider(
-        "Whole OpenAI file".into(),
-        PreparationBinding {
-            media_id: media.id.clone(),
-            transcript_revision: surtitle_core::store::subtitle_revision(
-                &lock(&state.db).unwrap().list_segments(&media.id).unwrap(),
-            )
-            .unwrap(),
-            source_sha256: receipt.source_sha256.clone(),
-            settings_sha256: crate::application::ai::bindings::settings_fingerprint(
-                &state.preferences.read().unwrap().settings,
-            )
-            .unwrap(),
-        },
-        vec![RequestTask::TranscribePreview {
-            language: "en".into(),
-            audio,
-        }],
-        surtitle_core::AiProvider::Openai,
-    )
-    .unwrap();
-    surtitle_core::store::write_json_atomic(&receipt.directory.join("receipt.json"), &receipt)
-        .unwrap();
-    receipt
-}
-
-fn whole_vertex_receipt(state: &AppState, mode: &str, duration_ms: u64) -> AudioPreparationReceipt {
-    let mut receipt = whole_openai_receipt(state);
-    state
-        .preferences
-        .update(|p| {
-            p.settings.active_provider = surtitle_core::AiProvider::Vertex;
             p.settings.ai_configuration_generation += 1;
             p.settings.vertex_project = "fixture-project".into();
             p.credential_id = Some("unused-vertex-fixture".into());
@@ -132,48 +44,65 @@ fn whole_vertex_receipt(state: &AppState, mode: &str, duration_ms: u64) -> Audio
             Ok(())
         })
         .unwrap();
-    let mut media = lock(&state.db)
-        .unwrap()
-        .media(&receipt.prepared_job.binding.media_id)
-        .unwrap();
-    media.duration_ms = duration_ms;
-    lock(&state.db).unwrap().put_media(&media).unwrap();
+
+    receipt.id = uuid::Uuid::new_v4().to_string();
+    receipt.directory = state.root.join("data-v1/prepared").join(&receipt.id);
+    fs::create_dir(&receipt.directory).unwrap();
+    receipt.directory = receipt.directory.canonicalize().unwrap();
+    let path = receipt.directory.join("whole.flac");
+    let mut encoded_fixture = bytes;
+    encoded_fixture[..4].copy_from_slice(b"fLaC");
+    fs::write(&path, encoded_fixture).unwrap();
     let selected_policy = policy::vertex_policy(mode, false);
-    let mut requests = receipt.prepared_job.requests.clone();
-    let audio = match &mut requests[0] {
-        RequestTask::TranscribePreview { audio, .. } => {
-            audio.duration_ms = duration_ms;
-            audio.clone()
-        }
-        _ => unreachable!(),
-    };
-    if mode != "transcribe" {
-        requests[0] = RequestTask::AudioTranscription {
+    let audio = AudioAttachment::from_file_with_limits(
+        path,
+        0,
+        duration_ms,
+        selected_policy.unwrap().limits(),
+    )
+    .unwrap();
+    assert!(audio.byte_len > AudioRequestLimits::legacy().maximum_bytes);
+    let task = if mode == "transcribe" {
+        RequestTask::TranscribePreview {
             language: "en".into(),
             audio,
-        };
-    }
-    receipt.chunk_profile = Some(policy::profile(
-        surtitle_core::AiProvider::Vertex,
-        false,
-        mode,
-    ));
+        }
+    } else {
+        RequestTask::AudioTranscription {
+            language: "en".into(),
+            audio,
+        }
+    };
+    receipt.source_path = source.canonicalize().unwrap();
+    receipt.source_sha256 = hash_file(&receipt.source_path).unwrap();
+    receipt.chunk_profile = Some(policy::profile(false, mode));
+    let settings = state.preferences.read().unwrap().settings.clone();
     receipt.preparation_context = Some(AudioPreparationContext {
-        provider: surtitle_core::AiProvider::Vertex,
-        configuration_generation: state
-            .preferences
-            .read()
-            .unwrap()
-            .settings
-            .ai_configuration_generation,
+        configuration_generation: settings.ai_configuration_generation,
     });
-    receipt.chunks[0].core_end_sample = duration_ms * 16;
-    receipt.chunks[0].request_end_sample = duration_ms * 16;
+    receipt.chunks = vec![AudioChunk {
+        index: 0,
+        sample_rate: 16_000,
+        core_start_sample: 0,
+        core_end_sample: duration_ms * 16,
+        request_start_sample: 0,
+        request_end_sample: duration_ms * 16,
+        boundary: BoundaryKind::EndOfSelection,
+        boundary_provenance: None,
+    }];
     receipt.prepared_job = PreparedJob::local_audio_draft_with_policy(
         "Whole Vertex file".into(),
-        receipt.prepared_job.binding.clone(),
-        requests,
-        surtitle_core::AiProvider::Vertex,
+        PreparationBinding {
+            media_id: media.id.clone(),
+            transcript_revision: surtitle_core::store::subtitle_revision(
+                &lock(&state.db).unwrap().list_segments(&media.id).unwrap(),
+            )
+            .unwrap(),
+            source_sha256: receipt.source_sha256.clone(),
+            settings_sha256: crate::application::ai::bindings::settings_fingerprint(&settings)
+                .unwrap(),
+        },
+        vec![task],
         selected_policy,
     )
     .unwrap();
@@ -235,13 +164,7 @@ async fn compatible_audio_can_be_requoted_only_under_the_current_generation() {
         })
         .unwrap();
     let requote = |generation| {
-        create_transcription_quote(
-            state.clone(),
-            receipt.id.clone(),
-            None,
-            Some(surtitle_core::AiProvider::Vertex),
-            Some(generation),
-        )
+        create_transcription_quote(state.clone(), receipt.id.clone(), None, Some(generation))
     };
     assert!(requote(first.ai_configuration_generation).await.is_err());
     let fresh = requote(first.ai_configuration_generation + 1)
@@ -342,81 +265,10 @@ fn legacy_vertex_preparation_remains_readable_but_cannot_create_a_new_quote() {
 }
 
 #[test]
-fn whole_openai_old_split_policy_requires_new_preparation_without_rewriting_receipt() {
-    let (_directory, state) = fixture();
-    let mut receipt = whole_openai_receipt(&state);
-    receipt.chunk_profile = Some(AudioChunkProfile::OpenAiFile);
-    let path = receipt.directory.join("receipt.json");
-    surtitle_core::store::write_json_atomic(&path, &receipt).unwrap();
-    let before = fs::read(&path).unwrap();
-    let listed = list_transcription_preparations(
-        state.clone(),
-        receipt.prepared_job.binding.media_id.clone(),
-    )
-    .unwrap();
-    let old = serde_json::to_value(listed.iter().find(|p| p.id == receipt.id).unwrap()).unwrap();
-    assert_eq!(old["provider"], "openai");
-    assert_eq!(old["compatible"], false);
-    let Err(error) = create_audio_quote(&state, &receipt.id) else {
-        panic!("old midpoint policy must require fresh preparation")
-    };
-    assert!(error.to_string().contains("Prepare audio again"), "{error}");
-    assert_eq!(fs::read(path).unwrap(), before);
-    assert!(load_receipt(&state, &receipt.id).is_ok());
-}
-
-#[test]
-fn whole_openai_preparation_lists_quotes_and_keeps_original_provider_after_switch() {
-    let (_directory, state) = fixture();
-    let receipt = whole_openai_receipt(&state);
-    let media_id = &receipt.prepared_job.binding.media_id;
-    let listed = list_transcription_preparations(state.clone(), media_id.clone()).unwrap();
-    let summary =
-        serde_json::to_value(listed.iter().find(|p| p.id == receipt.id).unwrap()).unwrap();
-    assert_eq!(summary["provider"], "openai");
-    assert_eq!(summary["compatible"], true);
-    let quote = serde_json::to_value(create_audio_quote(&state, &receipt.id).unwrap()).unwrap();
-    assert_eq!(quote["provider"], "openai");
-    assert!(quote.get("maximumUsd").is_none());
-    assert_eq!(quote["requestCount"], 1);
-    assert_eq!(quote["sendDurationMs"], 450_000);
-    let job_id = quote["id"].as_str().unwrap();
-    let plan = state.ai.prepared_job(job_id).unwrap();
-    assert_eq!(
-        plan.execution.response_mode,
-        ResponseMode::AudioTranscriptions
-    );
-    assert_eq!(plan.requests.len(), 1);
-    let frozen = serde_json::to_value(&plan).unwrap();
-    state
-        .preferences
-        .update(|p| {
-            p.settings.active_provider = surtitle_core::AiProvider::Vertex;
-            p.settings.ai_configuration_generation += 1;
-            Ok(())
-        })
-        .unwrap();
-    let listed = list_transcription_preparations(state.clone(), media_id.clone()).unwrap();
-    let summary =
-        serde_json::to_value(listed.iter().find(|p| p.id == receipt.id).unwrap()).unwrap();
-    assert_eq!(summary["provider"], "openai");
-    assert_eq!(summary["compatible"], false);
-    let Err(error) = create_audio_quote(&state, &receipt.id) else {
-        panic!("provider switch must require fresh preparation")
-    };
-    assert!(error.to_string().contains("Prepare audio again"), "{error}");
-    assert_eq!(
-        serde_json::to_value(state.ai.prepared_job(job_id).unwrap()).unwrap(),
-        frozen
-    );
-    assert!(load_draft(&state, &load_binding(&state, job_id).unwrap()).is_ok());
-}
-
-#[test]
-fn whole_openai_preparation_still_checks_media_bounds_and_both_file_identities() {
+fn whole_vertex_preparation_checks_media_bounds_and_both_file_identities() {
     use std::io::{Seek, SeekFrom, Write};
     let (_directory, state) = fixture();
-    let receipt = whole_openai_receipt(&state);
+    let receipt = whole_vertex_receipt(&state, "transcribe", 450_000);
     let media_id = &receipt.prepared_job.binding.media_id;
     let mut media = lock(&state.db).unwrap().media(media_id).unwrap();
     media.duration_ms -= 1;
@@ -440,8 +292,13 @@ fn whole_openai_preparation_still_checks_media_bounds_and_both_file_identities()
     }
     assert!(create_audio_quote(&state, &receipt.id).is_ok());
     let mut oversized = receipt.clone();
+    let max_bytes = oversized
+        .prepared_job
+        .execution
+        .audio_limits()
+        .maximum_bytes;
     if let RequestTask::TranscribePreview { audio, .. } = &mut oversized.prepared_job.requests[0] {
-        audio.byte_len = 25_000_001;
+        audio.byte_len = max_bytes + 1;
     }
     surtitle_core::store::write_json_atomic(&receipt.directory.join("receipt.json"), &oversized)
         .unwrap();
@@ -490,44 +347,6 @@ fn boundary_repair_quote_inherits_original_model_after_the_default_is_removed() 
     assert_eq!(plan.execution.model_id, original.execution.model_id);
     assert_eq!(plan.execution.vertex_audio_policy, None);
     assert!(audio_attachment(&plan.requests[0]).unwrap().duration_ms <= 30_000);
-}
-
-#[test]
-fn new_quotes_do_not_reuse_vertex_audio_preparations_for_openai() {
-    let (_directory, state) = fixture();
-    let media_id = load_receipt(&state, COMPLETE)
-        .unwrap()
-        .prepared_job
-        .binding
-        .media_id;
-    let old = list_transcription_preparations(state.clone(), media_id.clone()).unwrap();
-    let vertex = serde_json::to_value(old.iter().find(|p| p.id == COMPLETE).unwrap()).unwrap();
-    assert_eq!(vertex["provider"], "vertex");
-    assert_eq!(vertex["compatible"], false);
-    state
-        .preferences
-        .update(|p| {
-            p.settings.active_provider = surtitle_core::AiProvider::Openai;
-            p.settings.ai_configuration_generation += 1;
-            Ok(())
-        })
-        .unwrap();
-    let changed = list_transcription_preparations(state.clone(), media_id).unwrap();
-    let old = serde_json::to_value(changed.iter().find(|p| p.id == COMPLETE).unwrap()).unwrap();
-    assert_eq!(old["provider"], "vertex");
-    assert_eq!(old["compatible"], false);
-    let Err(error) = create_audio_quote(&state, COMPLETE) else {
-        panic!("old preparation must require fresh audio");
-    };
-    assert!(error.to_string().contains("Prepare audio again"), "{error}");
-    // History remains readable using its original frozen plan.
-    assert!(
-        load_draft(
-            &state,
-            &load_binding(&state, &job(&state, COMPLETE)).unwrap()
-        )
-        .is_ok()
-    );
 }
 
 #[test]
@@ -585,7 +404,7 @@ fn transcript_bindings_keep_ledger_jobs_and_report_ledger_query_failures() {
     assert_eq!(fs::read(path).unwrap(), original);
 
     let charges =
-        rusqlite::Connection::open(directory.path().join("data-v1/ai-usage.sqlite")).unwrap();
+        rusqlite::Connection::open(directory.path().join("data-v1/vertex-usage.sqlite")).unwrap();
     charges
         .execute("ALTER TABLE ai_jobs RENAME TO unavailable_jobs", [])
         .unwrap();
@@ -674,7 +493,7 @@ fn completed_auto_transcript_recovers_once_with_portable_conflicts_and_preserves
     let (directory, state) = fixture();
     let quote = automatic_job(&state);
     let connection =
-        rusqlite::Connection::open(directory.path().join("data-v1/ai-usage.sqlite")).unwrap();
+        rusqlite::Connection::open(directory.path().join("data-v1/vertex-usage.sqlite")).unwrap();
     let before = charge_snapshot(&connection);
     drop(state);
     let state = Services::open(directory.path().to_path_buf()).unwrap();
@@ -807,7 +626,7 @@ fn complete_silence_is_applied_without_fabricating_subtitles_or_review_gates() {
     let (directory, state) = fixture();
     let quote = automatic_job(&state);
     let connection =
-        rusqlite::Connection::open(directory.path().join("data-v1/ai-usage.sqlite")).unwrap();
+        rusqlite::Connection::open(directory.path().join("data-v1/vertex-usage.sqlite")).unwrap();
     connection
         .execute(
             "UPDATE ai_requests SET response_json=? WHERE job_id=?",
@@ -908,7 +727,7 @@ fn manual_missing_range_is_versioned_reversible_persistent_and_locally_adoptable
     assert_eq!(initial.range_edits.len(), 2);
     assert_eq!(initial.range_edits[1].version, 0);
     let charges =
-        rusqlite::Connection::open(directory.path().join("data-v1/ai-usage.sqlite")).unwrap();
+        rusqlite::Connection::open(directory.path().join("data-v1/vertex-usage.sqlite")).unwrap();
     let snapshot = charge_snapshot(&charges);
     let saved = save_manual_range(
         &state,
@@ -1011,7 +830,7 @@ fn invalid_unknown_range_can_be_edited_and_adopted_without_settling_or_refunding
     let (directory, state) = fixture();
     let pending = job(&state, PENDING);
     let charges =
-        rusqlite::Connection::open(directory.path().join("data-v1/ai-usage.sqlite")).unwrap();
+        rusqlite::Connection::open(directory.path().join("data-v1/vertex-usage.sqlite")).unwrap();
     let attempt = uuid::Uuid::new_v4().to_string();
     charges.execute("INSERT INTO ai_attempts(id,job_id,ordinal,state,created_at_ms,dispatched_at_ms) VALUES(?,?,1,'unknown',1,2)", rusqlite::params![attempt,pending]).unwrap();
     charges.execute("UPDATE ai_requests SET state='unknown',error_code='invalid_response' WHERE job_id=? AND ordinal=1", [&pending]).unwrap();
@@ -1091,7 +910,7 @@ fn manual_edits_require_pause_and_inflight_completion_but_survive_later_results(
     let (directory, state) = fixture();
     let pending = job(&state, PENDING);
     let charges =
-        rusqlite::Connection::open(directory.path().join("data-v1/ai-usage.sqlite")).unwrap();
+        rusqlite::Connection::open(directory.path().join("data-v1/vertex-usage.sqlite")).unwrap();
     charges
         .execute("UPDATE ai_jobs SET state='approved' WHERE id=?", [&pending])
         .unwrap();
@@ -1178,28 +997,16 @@ fn manual_edits_require_pause_and_inflight_completion_but_survive_later_results(
 }
 
 #[test]
-fn openai_manual_editing_waits_for_its_inflight_request_after_pause() {
+fn manual_editing_waits_for_its_inflight_request_after_pause() {
     let (_directory, state) = fixture();
     let original = state.ai.prepared_job(&job(&state, PENDING)).unwrap();
-    let mut execution = original.execution.clone();
-    execution.provider = surtitle_core::AiProvider::Openai;
-    execution.response_mode = ResponseMode::AudioTranscriptions;
-    let mut requests = original.requests;
-    for task in &mut requests {
-        if let RequestTask::TranscribePreview { audio, .. }
-        | RequestTask::AudioTranscription { audio, .. } = task
-        {
-            // This test stops at reservation; it never decodes or uploads fixture bytes.
-            audio.mime_type = "audio/flac".into();
-        }
-    }
     let plan = PreparedJob::new(
-        "OpenAI range editing".into(),
-        "openai".into(),
-        "offline-key".into(),
+        "Range editing".into(),
+        original.project_id,
+        original.credential_id,
         original.binding,
-        requests,
-        execution,
+        original.requests,
+        original.execution,
     )
     .unwrap();
     let quote = state.ai.prepare(plan).unwrap();
@@ -1227,7 +1034,7 @@ fn valid_empty_provider_results_are_locally_usable_without_extra_confirmation() 
     let (directory, state) = fixture();
     let pending = job(&state, PENDING);
     let charges =
-        rusqlite::Connection::open(directory.path().join("data-v1/ai-usage.sqlite")).unwrap();
+        rusqlite::Connection::open(directory.path().join("data-v1/vertex-usage.sqlite")).unwrap();
     let output = serde_json::to_string(&ParsedOutput::Transcript { cues: vec![] }).unwrap();
     charges
         .execute(

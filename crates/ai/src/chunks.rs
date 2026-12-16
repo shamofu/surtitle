@@ -3,7 +3,6 @@
 mod planning;
 mod reconcile;
 mod word_reconcile;
-pub(crate) use planning::split_file_chunk;
 
 pub use planning::{
     plan_chunks, total_request_samples, AudioChunk, AudioChunkProfile, BoundaryKind,

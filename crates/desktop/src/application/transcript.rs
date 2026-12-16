@@ -35,7 +35,6 @@ struct TranscriptJob {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TranscriptionPreparation {
-    pub(crate) provider: surtitle_core::AiProvider,
     pub(crate) ai_configuration_generation: u64,
     pub(crate) compatible: bool,
     #[serde(skip_serializing_if = "Option::is_none")]

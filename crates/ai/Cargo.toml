@@ -23,7 +23,7 @@ sha2 = "0.10"
 thiserror = "2"
 time.workspace = true
 uuid = { version = "1", features = ["v4", "serde"] }
-reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "multipart"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json"] }
 gcp_auth = "0.13"
 tokio = { version = "1", features = ["sync", "time", "rt"] }
 base64 = "0.22"
@@ -40,7 +40,6 @@ tempfile = "3"
 windows-sys = { version = "0.61", features = ["Win32_Security_Cryptography", "Win32_Foundation", "Win32_System_LibraryLoader"] }
 
 [dev-dependencies]
-http-body-util = "0.1"
 tempfile = "3"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 

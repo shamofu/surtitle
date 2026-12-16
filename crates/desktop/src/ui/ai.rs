@@ -93,12 +93,6 @@ fn localized_label(japanese: bool, value: &str) -> String {
         en.into()
     }
 }
-pub(super) fn provider_name(provider: surtitle_core::AiProvider) -> &'static str {
-    match provider {
-        surtitle_core::AiProvider::Vertex => "Vertex AI",
-        surtitle_core::AiProvider::Openai => "OpenAI",
-    }
-}
 pub(super) fn job_kind_label(kind: &str, cx: &gpui_kit::App) -> String {
     match kind {
         "transcribe" => ui_text(cx, "文字起こし", "Transcription").to_owned(),
@@ -840,7 +834,6 @@ impl AiView {
         };
         let settings = &self.session.read(cx).snapshot.as_ref().unwrap().settings;
         let value = AiContinuation {
-            provider: settings.active_provider,
             ai_configuration_generation: settings.ai_configuration_generation,
             id: uuid::Uuid::new_v4().to_string(),
             media_id: media.id.clone(),
@@ -1226,7 +1219,7 @@ impl AiView {
             },
         );
     }
-    fn resolve_all_unknown(&mut self, provider: surtitle_core::AiProvider, cx: &mut Context<Self>) {
+    fn resolve_all_unknown(&mut self, cx: &mut Context<Self>) {
         let Ok(guard) = self.store.operation() else {
             return;
         };
@@ -1237,7 +1230,7 @@ impl AiView {
             cx,
             async move {
                 let _guard = guard;
-                commands::ai::resolve_all_unknown_attempts(&state, provider).map(|_| ())
+                commands::ai::resolve_all_unknown_attempts(&state).map(|_| ())
             },
             |this, result, cx| {
                 this.error = result.err();
@@ -1713,14 +1706,8 @@ struct ActivityProjection {
 }
 
 enum ActivityRowEntry {
-    Operation {
-        index: usize,
-        children: Vec<usize>,
-    },
-    UnknownAttempt {
-        provider: surtitle_core::AiProvider,
-        index: usize,
-    },
+    Operation { index: usize, children: Vec<usize> },
+    UnknownAttempt(usize),
     Job(usize),
     UnboundEstimate(usize),
     Continuation(usize),
@@ -1768,15 +1755,11 @@ fn render_activity_row(
             }
             card.test_support().into_any_element()
         }
-        ActivityRowEntry::UnknownAttempt { provider, index } => {
+        ActivityRowEntry::UnknownAttempt(index) => {
             let Some(snapshot) = model.snapshot.as_ref() else {
                 return div().into_any_element();
             };
-            let Some(attempt) = snapshot
-                .usage
-                .get(provider)
-                .and_then(|usage| usage.unknown_attempts.get(*index))
-            else {
+            let Some(attempt) = snapshot.usage.unknown_attempts.get(*index) else {
                 return div().into_any_element();
             };
             let attempt_job = snapshot.jobs.iter().find(|job| job.id == attempt.job_id);
@@ -1906,7 +1889,7 @@ fn render_activity_row(
                         .child(
                             div()
                                 .text_color(theme.muted_foreground)
-                                .child(provider_name(job.provider)),
+                                .child("Vertex AI"),
                         ),
                 )
                 .when(requests.total > 0 && job.progress > 0., |card| {
@@ -2349,7 +2332,7 @@ impl AiView {
                 || s.jobs
                     .iter()
                     .any(|j| ActivityGroup::job(j) == ActivityGroup::Attention)
-                || s.usage.values().any(|u| !u.unknown_attempts.is_empty())
+                || !s.usage.unknown_attempts.is_empty()
         }) || !self.continuations.is_empty()
             || model
                 .operations
@@ -2402,16 +2385,11 @@ impl AiView {
         }
         if let Some(snapshot) = &model.snapshot {
             if group == ActivityGroup::Attention {
-                for (provider, usage) in &snapshot.usage {
-                    for (index, attempt) in usage.unknown_attempts.iter().enumerate() {
-                        rows.push((
-                            format!("unknown:{}", attempt.id),
-                            ActivityRowEntry::UnknownAttempt {
-                                provider: *provider,
-                                index,
-                            },
-                        ));
-                    }
+                for (index, attempt) in snapshot.usage.unknown_attempts.iter().enumerate() {
+                    rows.push((
+                        format!("unknown:{}", attempt.id),
+                        ActivityRowEntry::UnknownAttempt(index),
+                    ));
                 }
             }
             for (index, job) in snapshot.jobs.iter().enumerate() {
@@ -2532,58 +2510,41 @@ impl Render for AiView {
             notices = notices.child(notice);
         }
         if let Some(snapshot) = &model.snapshot {
-            for (provider, usage) in &snapshot.usage {
-                if group == ActivityGroup::History {
-                    has_notices = true;
-                    let text = format!(
-                        "{} · {}",
-                        provider_name(*provider),
-                        usage_summary(&usage.totals, cx)
-                    );
-                    notices = notices.child(
-                        div()
-                            .id(format!("ai-usage-{}", provider.as_str()))
-                            .test_support()
-                            .aria_label(text.clone())
-                            .font_features(tabular_numbers())
-                            .child(text),
-                    );
-                }
-                if group != ActivityGroup::Attention {
-                    continue;
-                }
-                if usage.unknown_attempts.len() > 1 {
-                    has_notices = true;
-                    let provider_id = *provider;
-                    let view = cx.entity();
-                    let label = if japanese(cx) {
-                        format!(
-                            "{} の結果不明 {} 件の利用明細を確認した",
-                            provider_name(*provider),
-                            usage.unknown_attempts.len()
-                        )
-                    } else {
-                        format!(
-                            "Acknowledge all {} unknown outcomes for {}",
-                            usage.unknown_attempts.len(),
-                            provider_name(*provider)
-                        )
-                    };
-                    notices = notices.child(
-                        unknown_ack_all_button(
-                            format!("unknown-ack-all-{}", provider.as_str()),
-                            label,
-                            frozen,
-                            false,
-                            move |_, cx| {
-                                view.update(cx, |this, cx| {
-                                    this.resolve_all_unknown(provider_id, cx)
-                                });
-                            },
-                        )
-                        .self_start(),
-                    );
-                }
+            let usage = &snapshot.usage;
+            if group == ActivityGroup::History {
+                has_notices = true;
+                let text = format!("Vertex AI · {}", usage_summary(&usage.totals, cx));
+                notices = notices.child(
+                    div()
+                        .id("ai-usage-vertex")
+                        .test_support()
+                        .aria_label(text.clone())
+                        .font_features(tabular_numbers())
+                        .child(text),
+                );
+            }
+            let unknown_count = usage.unknown_attempts.len();
+            if group == ActivityGroup::Attention && unknown_count > 1 {
+                has_notices = true;
+                let view = cx.entity();
+                let label = locale_format!(
+                    cx,
+                    "Vertex AI の結果不明 {} 件の利用明細を確認した",
+                    "Acknowledge all {} unknown outcomes for Vertex AI",
+                    unknown_count
+                );
+                notices = notices.child(
+                    unknown_ack_all_button(
+                        "unknown-ack-all-vertex",
+                        label,
+                        frozen,
+                        false,
+                        move |_, cx| {
+                            view.update(cx, |this, cx| this.resolve_all_unknown(cx));
+                        },
+                    )
+                    .self_start(),
+                );
             }
         }
         let empty_text = model.text(
@@ -2880,14 +2841,6 @@ fn usage_summary(usage: &surtitle_ai::UsageTotals, cx: &gpui_kit::App) -> String
             usage.output_tokens
         ));
     }
-    if usage.duration_reports > 0 {
-        parts.push(locale_format!(
-            cx,
-            "報告済み音声 {}",
-            "Reported audio {}",
-            policy::progress_time(usage.audio_duration_ms)
-        ));
-    }
     if usage.unreported_sends > 0 {
         parts.push(locale_format!(
             cx,
@@ -2972,12 +2925,7 @@ pub(super) fn approved_quote_content(
         .fact(
             "ai-approved-destination",
             label("サービス・モデル・地域", "Provider, model and location"),
-            format!(
-                "{} · {} · {}",
-                provider_name(quote.provider),
-                quote.model,
-                quote.location
-            ),
+            format!("Vertex AI · {} · {}", quote.model, quote.location),
         )
         .fact(
             "ai-approved-range",
@@ -3023,9 +2971,7 @@ pub(super) fn approved_quote_content(
             ),
         );
     }
-    if quote.total_output_tokens > 0
-        && !(quote.provider == surtitle_core::AiProvider::Openai && quote.kind == "transcribe")
-    {
+    if quote.total_output_tokens > 0 {
         details = details.fact(
             "ai-approved-output",
             label("出力トークン上限", "Output token limit"),
@@ -3083,12 +3029,7 @@ pub(super) fn quote_content(quote: &AiQuote, cx: &gpui_kit::App) -> gpui_kit::Di
         .fact(
             "ai-request-destination",
             text("送信先・モデル", "Destination and model"),
-            format!(
-                "{} · {} · {}",
-                provider_name(quote.provider),
-                quote.model,
-                quote.location
-            ),
+            format!("Vertex AI · {} · {}", quote.model, quote.location),
         )
         .fact(
             "ai-request-material",
@@ -3167,9 +3108,7 @@ pub(super) fn quote_content(quote: &AiQuote, cx: &gpui_kit::App) -> gpui_kit::Di
             ),
         ));
     }
-    if quote.total_output_tokens > 0
-        && !(quote.provider == surtitle_core::AiProvider::Openai && quote.kind == "transcribe")
-    {
+    if quote.total_output_tokens > 0 {
         content = content.child(readable_text(
             "ai-request-output",
             locale_format!(

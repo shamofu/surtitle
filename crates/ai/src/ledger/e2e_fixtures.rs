@@ -346,7 +346,7 @@ mod tests {
     #[test]
     fn transcript_presets_retain_raw_disagreement_and_pending_output_without_approval() {
         let directory = tempfile::tempdir().unwrap();
-        let store = AiStore::open(directory.path().join("ai-usage.sqlite")).unwrap();
+        let store = AiStore::open(directory.path().join("vertex-usage.sqlite")).unwrap();
         for pending in [false, true] {
             let plan = transcript_plan(directory.path(), pending);
             let quote = store
@@ -391,7 +391,7 @@ mod tests {
     #[test]
     fn transcript_preset_rejects_arbitrary_audio_or_task_before_creating_jobs() {
         let directory = tempfile::tempdir().unwrap();
-        let store = AiStore::open(directory.path().join("ai-usage.sqlite")).unwrap();
+        let store = AiStore::open(directory.path().join("vertex-usage.sqlite")).unwrap();
         let mut changed = transcript_plan(directory.path(), false);
         if let RequestTask::TranscribePreview { language, .. } = &mut changed.requests[0] {
             *language = "ja".into();
@@ -420,7 +420,7 @@ mod tests {
     #[test]
     fn preset_is_idempotent_offline() {
         let dir = tempfile::tempdir().unwrap();
-        let store = AiStore::open(dir.path().join("ai-usage.sqlite")).unwrap();
+        let store = AiStore::open(dir.path().join("vertex-usage.sqlite")).unwrap();
         let q = store.seed_translation_recovery_fixture(plan()).unwrap();
         assert_eq!(
             store.seed_translation_recovery_fixture(plan()).unwrap().id,
@@ -437,7 +437,7 @@ mod tests {
     #[test]
     fn seeding_a_fixture_preserves_an_existing_unapproved_quote_with_the_same_plan() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("ai-usage.sqlite");
+        let path = dir.path().join("vertex-usage.sqlite");
         for pending in [None, Some(false), Some(true)] {
             let plan = pending.map_or_else(plan, |p| transcript_plan(dir.path(), p));
             let seed = |store: &AiStore| match pending {
@@ -478,7 +478,7 @@ mod tests {
     #[test]
     fn arbitrary_fixture_input_is_rejected_before_preparation() {
         let dir = tempfile::tempdir().unwrap();
-        let store = AiStore::open(dir.path().join("ai-usage.sqlite")).unwrap();
+        let store = AiStore::open(dir.path().join("vertex-usage.sqlite")).unwrap();
         let mut changed = plan();
         if let RequestTask::Translation { cues, .. } = &mut changed.requests[0] {
             cues[0].text = "Arbitrary data".into();

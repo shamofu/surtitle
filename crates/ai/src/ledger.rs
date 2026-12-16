@@ -72,8 +72,7 @@ pub struct ProviderUsage {
     pub unknown_attempts: Vec<AttemptSummary>,
 }
 
-/// Sums cover only provider-reported usage. Duration-only and missing reports
-/// do not contribute synthetic token observations.
+/// Token totals include only usage reported by Vertex.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UsageTotals {
     pub started_sends: u64,
@@ -82,8 +81,6 @@ pub struct UsageTotals {
     pub token_reports: u64,
     pub input_tokens: u64,
     pub output_tokens: u64,
-    pub duration_reports: u64,
-    pub audio_duration_ms: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -155,8 +152,6 @@ fn audit(conn: &Connection, at: i64, event: &str, job: Option<&str>, detail: &st
     Ok(())
 }
 
-#[cfg(test)]
-mod provider_tests;
 #[cfg(test)]
 mod tests;
 

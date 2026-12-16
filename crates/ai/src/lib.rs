@@ -6,7 +6,6 @@ mod discovery;
 mod execution;
 mod ledger;
 mod models;
-mod openai;
 mod prepare;
 mod text_blocks;
 mod transcribe;
@@ -15,9 +14,7 @@ mod vad;
 mod vertex;
 
 pub use chunks::*;
-pub use credentials::{CredentialMetadata, CredentialVault, OpenAiCredentialMetadata};
-pub use surtitle_core::AiProvider;
-pub type ProviderService = VertexService;
+pub use credentials::{CredentialMetadata, CredentialVault};
 pub use discovery::*;
 pub use execution::*;
 pub use ledger::*;
@@ -70,10 +67,6 @@ pub enum AiError {
     Credentials,
     #[error("The request outcome is unknown; automatic retry is disabled")]
     UnknownOutcome,
-    #[error(
-        "OpenAI credit or quota is exhausted; check the account and review the unresolved request"
-    )]
-    CreditExhausted,
     #[error(
         "The provider rejected the request (HTTP {0}); inspect project, model availability, and permissions"
     )]

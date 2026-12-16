@@ -541,12 +541,12 @@ impl ReviewDialog {
             |this, _, cx| this.after_acknowledgment(cx),
         );
     }
-    fn resolve_all_unknown(&mut self, provider: surtitle_core::AiProvider, cx: &mut Context<Self>) {
+    fn resolve_all_unknown(&mut self, cx: &mut Context<Self>) {
         let backend = self.session.read(cx).backend.clone();
         let state = backend.state.clone();
         self.perform(
             cx,
-            async move { commands::ai::resolve_all_unknown_attempts(&state, provider).map(|_| ()) },
+            async move { commands::ai::resolve_all_unknown_attempts(&state).map(|_| ()) },
             |this, _, cx| this.after_acknowledgment(cx),
         );
     }
@@ -581,7 +581,6 @@ impl ReviewDialog {
         };
         if let Some(error) = policy::approval_error(
             &quote,
-            snapshot.settings.active_provider,
             snapshot.settings.ai_configuration_generation,
             surtitle_core::datetime::now_ms(),
         ) {
@@ -1503,8 +1502,7 @@ impl Render for ReviewDialog {
                 let counts = &job.request_counts;
                 header
                     .child(super::readable_text("ai-review-job-state",format!(
-                        "{} · {} · {} · {}",
-                        super::provider_name(job.provider),
+                        "Vertex AI · {} · {} · {}",
                         super::job_kind_label(&job.kind, cx),
                         super::job_status_label(&job.status, cx),
                         super::result_state_label(job.result_state, cx)
@@ -1656,13 +1654,14 @@ impl Render for ReviewDialog {
             }
         }
         let mut quote_blocked = None;
-        if let Some(quote) = approval.as_ref().or(self.quote.as_ref()) {
+        if approval.is_some() || self.quote.is_some() {
             let unknown_attempts: Vec<super::UnknownAttemptRow> = session
                 .snapshot
                 .as_ref()
-                .and_then(|s| s.usage.get(&quote.provider))
-                .map(|b| {
-                    b.unknown_attempts
+                .map(|snapshot| {
+                    snapshot
+                        .usage
+                        .unknown_attempts
                         .iter()
                         .filter(|a| approval.is_some() || a.job_id == self.job)
                         .map(|a| super::UnknownAttemptRow {
@@ -1679,7 +1678,6 @@ impl Render for ReviewDialog {
                 })
                 .unwrap_or_default();
             if !unknown_attempts.is_empty() {
-                let provider = quote.provider;
                 let ack_view = cx.entity();
                 let ack_all_view = cx.entity();
                 let panel = super::render_unknown_attempts_panel(
@@ -1701,7 +1699,7 @@ impl Render for ReviewDialog {
                         ack_view.update(cx, |this, cx| this.resolve_unknown(ack_id, cx));
                     },
                     Some(move |cx: &mut gpui_kit::App| {
-                        ack_all_view.update(cx, |this, cx| this.resolve_all_unknown(provider, cx));
+                        ack_all_view.update(cx, |this, cx| this.resolve_all_unknown(cx));
                     }),
                     cx,
                 );
@@ -1717,7 +1715,6 @@ impl Render for ReviewDialog {
                 .and_then(|s| {
                     policy::approval_error(
                         &quote,
-                        s.active_provider,
                         s.ai_configuration_generation,
                         surtitle_core::datetime::now_ms(),
                     )

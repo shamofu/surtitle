@@ -46,7 +46,7 @@ impl Context {
             .canonicalize()
             .map_err(|_| "Validation root is unavailable")?;
         for name in [
-            "ai-usage.sqlite",
+            "vertex-usage.sqlite",
             "credentials",
             "manifests",
             "inputs",
@@ -63,7 +63,7 @@ impl Context {
             .map_err(|_| "Cannot open validation instance lock")?;
         lock.try_lock()
             .map_err(|_| "Another validation command is using this data root")?;
-        let store = AiStore::open(root.join("ai-usage.sqlite")).map_err(ai_error)?;
+        let store = AiStore::open(root.join("vertex-usage.sqlite")).map_err(ai_error)?;
         store.validation_totals().map_err(ai_error)?;
         store.recover_interrupted().map_err(ai_error)?;
         let vault = CredentialVault::new(root.join("credentials")).map_err(ai_error)?;
@@ -106,7 +106,7 @@ pub(super) fn initialize(root: &Path) -> Result<()> {
     for directory in ["credentials", "manifests", "inputs"] {
         fs::create_dir(root.join(directory)).map_err(|_| "Cannot create validation directory")?;
     }
-    let store = AiStore::open(root.join("ai-usage.sqlite")).map_err(ai_error)?;
+    let store = AiStore::open(root.join("vertex-usage.sqlite")).map_err(ai_error)?;
     store.initialize_validation_scope().map_err(ai_error)?;
     write_json_new(
         &root.join("validation-root.json"),

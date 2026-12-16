@@ -77,13 +77,8 @@ pub async fn prepare_transcription_with_operation(
         .as_ref()
         .context("preparation context missing")
         .map_err(err)?;
-    let compatible = crate::application::transcript::policy::compatible(
-        &receipt,
-        &state.preferences.read().map_err(err)?.settings,
-        false,
-    );
+    let compatible = crate::application::transcript::policy::compatible(&receipt, false);
     Ok(PreparationSummary {
-        provider: context.provider,
         ai_configuration_generation: context.configuration_generation,
         compatible,
         chunk_profile: receipt.chunk_profile,
@@ -164,7 +159,6 @@ async fn prepare_transcription_receipt_with_operation(
     // Freeze selection before tool installation or extraction can yield to settings changes.
     let p = state.preferences.read()?.clone();
     let context = surtitle_ai::AudioPreparationContext {
-        provider: p.settings.active_provider,
         configuration_generation: p.settings.ai_configuration_generation,
     };
     // Boundary repairs inherit their model when quoted and retain their short, legacy scope.
@@ -174,11 +168,8 @@ async fn prepare_transcription_receipt_with_operation(
         crate::application::transcript::policy::selected_model(&p.settings, selection.model)?
             .transcription_mode
     };
-    let chunk_profile = crate::application::transcript::policy::profile(
-        context.provider,
-        selection.boundary_repair,
-        &mode,
-    );
+    let chunk_profile =
+        crate::application::transcript::policy::profile(selection.boundary_repair, &mode);
     let transcription_provider = if mode == "transcribe" {
         AudioTranscriptionProvider::TranscribePreview
     } else {

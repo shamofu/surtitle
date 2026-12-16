@@ -143,8 +143,6 @@ fn validate_fields(kind: &str, fields: &BTreeMap<String, String>) -> Result<()> 
             "replayContextMs",
             "proficiency",
             "vertexLocation",
-            "activeProvider",
-            "openaiModels",
             "aiModels",
             "aiPacingIntervalMs",
             "modelInputs",
@@ -201,7 +199,7 @@ fn validate_fields(kind: &str, fields: &BTreeMap<String, String>) -> Result<()> 
     }
     // These fields contain structured, non-secret model form values. Reject
     // credential-shaped properties rather than accepting arbitrary nested JSON.
-    for name in ["aiModels", "openaiModels", "modelInputs"] {
+    for name in ["aiModels", "modelInputs"] {
         if let Some(value) = fields.get(name) {
             let json: serde_json::Value =
                 serde_json::from_str(value).context("Invalid model draft data")?;
@@ -211,19 +209,22 @@ fn validate_fields(kind: &str, fields: &BTreeMap<String, String>) -> Result<()> 
     Ok(())
 }
 
+fn read_draft_fields(kind: &str, json: &str) -> Result<BTreeMap<String, String>> {
+    let mut fields = serde_json::from_str(json)?;
+    if kind == "settings" && validate_fields(kind, &fields).is_err() {
+        // Keep the revision for the next write without resuming incompatible input.
+        fields.clear();
+    }
+    Ok(fields)
+}
+
 fn validate_model_fields(value: &serde_json::Value, purposes: bool) -> Result<()> {
     let object = value.as_object().context("Invalid model draft object")?;
     for (key, value) in object {
         if purposes {
             ensure!(
                 ["transcription", "translation", "vocabulary", "explanation"]
-                    .contains(&key.as_str())
-                    || key
-                        .split_once(':')
-                        .is_some_and(|(provider, purpose)| ["vertex", "openai"]
-                            .contains(&provider)
-                            && ["transcription", "translation", "vocabulary", "explanation"]
-                                .contains(&purpose)),
+                    .contains(&key.as_str()),
                 "Unknown model draft purpose"
             );
             if !value.is_null() {
@@ -323,7 +324,7 @@ impl WorkspaceStore {
                 kind: kind.into(),
                 entity_id: entity_id.into(),
                 revision: revision as u64,
-                fields: serde_json::from_str(&fields)?,
+                fields: read_draft_fields(kind, &fields)?,
                 updated_at,
                 stale: ["card", "draft_card", "transcript_review"].contains(&kind)
                     && bound.as_deref() != Some(generation),
@@ -363,10 +364,10 @@ impl WorkspaceStore {
             .collect::<rusqlite::Result<Vec<_>>>()?;
         for (id, kind, entity_id, revision, fields, updated_at) in records {
             drafts.push(UiDraft {
+                fields: read_draft_fields(&kind, &fields)?,
                 kind,
                 entity_id,
                 revision: revision as u64,
-                fields: serde_json::from_str(&fields)?,
                 updated_at,
                 stale: true,
                 archive_id: Some(id),
@@ -588,6 +589,33 @@ mod tests {
             assert!(store.save(&request("settings", key, value), "a").is_err());
         }
         assert!(store.get("settings", "default", "a").unwrap().is_none());
+    }
+    #[test]
+    fn incompatible_model_draft_does_not_block_the_next_settings_edit() {
+        let mut store = WorkspaceStore::open(":memory:").unwrap();
+        let theme = request("settings", "theme", "dark");
+        let saved = store.save(&theme, "a").unwrap();
+        let incompatible = request("settings", "modelInputs", r#"{"unknown":{"modelId":"x"}}"#);
+        store
+            .conn
+            .execute(
+                "UPDATE ui_drafts SET fields=? WHERE kind='settings'",
+                [serde_json::to_string(&incompatible.fields).unwrap()],
+            )
+            .unwrap();
+
+        let draft = store.get("settings", "default", "a").unwrap().unwrap();
+        assert!(draft.fields.is_empty());
+        assert_eq!(draft.revision, saved.revision);
+        assert!(store.save(&theme, "a").is_err());
+        let mut next = request("settings", "theme", "light");
+        next.expected_revision = draft.revision;
+        let updated = store.save(&next, "a").unwrap();
+        assert_eq!(updated.fields, next.fields);
+        assert_eq!(
+            store.get("settings", "default", "a").unwrap(),
+            Some(updated)
+        );
     }
     #[test]
     fn rejected_storage_write_keeps_previous_raw_fields_and_revision() {

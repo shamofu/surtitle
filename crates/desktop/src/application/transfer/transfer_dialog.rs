@@ -97,10 +97,7 @@ fn fixture_path(
     {
         let preferences = state.preferences.read()?;
         ensure!(
-            preferences.credential_id.is_none()
-                && preferences.openai_credential_id.is_none()
-                && !preferences.settings.credential_configured
-                && !preferences.settings.openai.credential_configured,
+            preferences.credential_id.is_none() && !preferences.settings.credential_configured,
             "Transfer fixture requires an isolated profile without credentials"
         );
     }

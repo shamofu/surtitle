@@ -78,23 +78,6 @@ fn pause_prefixes(
 /// Estimates only choose probes. Every returned prefix has itself been encoded
 /// and measured. Candidate backtracking halves its search range, never scanning
 /// every VAD pause or assuming a constant FLAC bitrate.
-#[cfg(test)]
-fn fitting_prefix(
-    whole: &AudioChunk,
-    pauses: &[Pause],
-    bytes: u64,
-    measure: impl FnMut(&AudioChunk) -> Result<u64>,
-) -> Result<AudioChunk> {
-    fitting_prefix_with_limits(whole, pauses, bytes, openai_limits(), measure)
-}
-
-fn openai_limits() -> AudioRequestLimits {
-    AudioRequestLimits {
-        maximum_bytes: AudioAttachment::MAX_OPENAI_FILE_BYTES,
-        maximum_duration_ms: AudioAttachment::MAX_OPENAI_DURATION_MS,
-    }
-}
-
 fn fitting_prefix_with_limits(
     whole: &AudioChunk,
     pauses: &[Pause],
@@ -158,27 +141,6 @@ fn fitting_prefix_with_limits(
         }
         cut = whole.core_start_sample + ((cut - whole.core_start_sample) / 2).max(1);
     }
-}
-
-pub(in crate::prepare) fn encode_openai_file_silence(
-    spool: &Path,
-    directory: &Path,
-    remaining: AudioChunk,
-    pauses: &[Pause],
-    tool: &ToolSnapshot,
-    cancel: Arc<AtomicBool>,
-    progress: impl FnMut(u32, u64),
-) -> Result<(Vec<AudioChunk>, Vec<AudioAttachment>)> {
-    encode_file_silence(
-        spool,
-        directory,
-        remaining,
-        pauses,
-        openai_limits(),
-        tool,
-        cancel,
-        progress,
-    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -316,12 +278,27 @@ mod tests {
         );
         assert_eq!(selected.boundary, BoundaryKind::StrongPause);
     }
+    fn fitting_prefix(
+        whole: &AudioChunk,
+        pauses: &[Pause],
+        bytes: u64,
+        measure: impl FnMut(&AudioChunk) -> Result<u64>,
+    ) -> Result<AudioChunk> {
+        fitting_prefix_with_limits(
+            whole,
+            pauses,
+            bytes,
+            crate::VertexAudioPolicy::AudioUnderstandingFileV1.limits(),
+            measure,
+        )
+    }
+
     fn whole() -> AudioChunk {
         plan_chunks(
             123,
             123 + 1000 * 16_000 + 7,
             &[],
-            ChunkOptions::for_profile(crate::AudioChunkProfile::OpenAiFileSilence),
+            ChunkOptions::for_profile(crate::AudioChunkProfile::VertexAudioFileSilence),
         )
         .unwrap()
         .remove(0)
@@ -337,9 +314,9 @@ mod tests {
         let whole = whole();
         let pauses = [pause(100, 3), pause(450, 1), pause(800, 4), pause(950, 3)];
         let mut probes = Vec::new();
-        let selected = fitting_prefix(&whole, &pauses, 30_000_000, |chunk| {
+        let selected = fitting_prefix(&whole, &pauses, 18_000_000, |chunk| {
             probes.push(chunk.core_end_sample);
-            Ok((chunk.core_end_sample - 123) * 30_000_000 / (whole.core_end_sample - 123))
+            Ok((chunk.core_end_sample - 123) * 18_000_000 / (whole.core_end_sample - 123))
         })
         .unwrap();
         assert_eq!(selected.core_end_sample, 123 + 802 * 16_000);
@@ -355,12 +332,12 @@ mod tests {
         let whole = whole();
         let pauses = [pause(100, 4), pause(400, 4), pause(800, 4)];
         let mut probes = Vec::new();
-        let selected = fitting_prefix(&whole, &pauses, 30_000_000, |chunk| {
+        let selected = fitting_prefix(&whole, &pauses, 18_000_000, |chunk| {
             probes.push(chunk.core_end_sample);
             Ok(if chunk.core_end_sample > 123 + 700 * 16_000 {
-                26_000_000
+                16_000_000
             } else {
-                25_000_000
+                14_900_000
             })
         })
         .unwrap();
@@ -394,13 +371,13 @@ mod tests {
         let selected = fitting_prefix(
             &whole,
             &[pause(100, 1), pause(900, 3)],
-            30_000_000,
+            18_000_000,
             |chunk| {
                 probes.push((chunk.core_end_sample, chunk.boundary));
                 Ok(if chunk.boundary == BoundaryKind::StrongPause {
                     29_000_000
                 } else {
-                    24_000_000
+                    14_000_000
                 })
             },
         )
@@ -418,11 +395,16 @@ mod tests {
     fn silence_file_long_pause_uses_a_guarded_cut_near_the_byte_estimate() {
         let whole = whole();
         let pauses = [pause(100, 850)];
-        let selected = fitting_prefix(&whole, &pauses, 30_000_000, |_| Ok(24_900_000)).unwrap();
+        let selected = fitting_prefix(&whole, &pauses, 18_000_000, |_| Ok(14_900_000)).unwrap();
         let cut = selected.core_end_sample;
         assert_eq!(
             cut,
-            estimated_end(&whole, 30_000_000, openai_limits()).unwrap()
+            estimated_end(
+                &whole,
+                18_000_000,
+                crate::VertexAudioPolicy::AudioUnderstandingFileV1.limits()
+            )
+            .unwrap()
         );
         assert!(cut >= pauses[0].start_sample + GUARD_SAMPLES);
         assert!(cut <= pauses[0].end_sample - GUARD_SAMPLES);
@@ -431,11 +413,11 @@ mod tests {
     fn silence_file_long_pause_can_fit_before_its_oversized_estimated_cut() {
         let whole = whole();
         let pauses = [pause(100, 850)];
-        let selected = fitting_prefix(&whole, &pauses, 30_000_000, |chunk| {
+        let selected = fitting_prefix(&whole, &pauses, 18_000_000, |chunk| {
             Ok(if chunk.core_end_sample > 123 + 600 * 16_000 {
                 28_000_000
             } else {
-                20_000_000
+                12_000_000
             })
         })
         .unwrap();
@@ -455,7 +437,7 @@ mod tests {
             })
             .collect::<Vec<_>>();
         let mut probes = 0;
-        let selected = fitting_prefix(&whole, &pauses, 30_000_000, |chunk| {
+        let selected = fitting_prefix(&whole, &pauses, 18_000_000, |chunk| {
             probes += 1;
             Ok(if chunk.boundary == BoundaryKind::Forced {
                 1
@@ -467,7 +449,7 @@ mod tests {
         assert_eq!(selected.boundary, BoundaryKind::Forced);
         assert!(probes <= 35);
         assert!(
-            fitting_prefix(&whole, &[], 30_000_000, |_| Err(local_error("cancelled"))).is_err()
+            fitting_prefix(&whole, &[], 18_000_000, |_| Err(local_error("cancelled"))).is_err()
         );
     }
 }

@@ -4,9 +4,8 @@ pub(super) fn reusable_repair_quote(
     state: &AppState,
     parent: &RepairParent,
 ) -> Result<Option<crate::application::ai::AiQuote>> {
-    let settings = state.preferences.read()?.settings.clone();
     for receipt in receipts(state)? {
-        if !super::policy::compatible(&receipt, &settings, true) {
+        if !super::policy::compatible(&receipt, true) {
             continue;
         }
         if let Some(saved) = repair_parent(&receipt)?

@@ -182,57 +182,24 @@ fn structured_answer(task: &RequestTask, subtitle: &str) -> Value {
 fn wire_response(request: &ReservedRequest, report_usage: bool) -> Vec<u8> {
     let number = request.ordinal + 1;
     let subtitle = format!("Mock subtitle {number}.");
-    let mode = request.execution.response_mode;
-    let answer = structured_answer(&request.task, &subtitle).to_string();
-    let raw = match mode {
-        ResponseMode::AudioTranscriptions => {
-            let mut raw = json!({"text":subtitle});
-            if report_usage {
-                let ms = request
-                    .task
-                    .audio_attachment()
-                    .expect("validated audio request")
-                    .duration_ms;
-                raw["usage"] = json!({"type":"duration","seconds":ms as f64 / 1000.0});
-            }
-            raw
+    let part = if let RequestTask::TranscribePreview { audio, .. } = &request.task {
+        let mut tx = json!({"text":subtitle,"finished":true});
+        if audio.duration_ms >= 900 {
+            tx["words"] = json!([
+                {"word":"Mock","startOffset":"0.1s","endOffset":"0.3s"},
+                {"word":"subtitle","startOffset":"0.4s","endOffset":"0.65s"},
+                {"word":number.to_string(),"startOffset":"0.7s","endOffset":"0.9s"}]);
         }
-        ResponseMode::Responses | ResponseMode::StreamResponses => {
-            let mut raw = json!({"status":"completed","model":request.execution.model_id,
-                "output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":answer}]}]});
-            if report_usage {
-                raw["usage"] = json!({"input_tokens":12,"output_tokens":1});
-            }
-            raw
-        }
-        ResponseMode::GenerateContent | ResponseMode::StreamGenerateContent => {
-            let part = if let RequestTask::TranscribePreview { audio, .. } = &request.task {
-                let mut tx = json!({"text":subtitle,"finished":true});
-                if audio.duration_ms >= 900 {
-                    tx["words"] = json!([
-                        {"word":"Mock","startOffset":"0.1s","endOffset":"0.3s"},
-                        {"word":"subtitle","startOffset":"0.4s","endOffset":"0.65s"},
-                        {"word":number.to_string(),"startOffset":"0.7s","endOffset":"0.9s"}]);
-                }
-                json!({"audioTranscription":tx})
-            } else {
-                json!({"text":answer})
-            };
-            let mut raw =
-                json!({"candidates":[{"finishReason":"STOP","content":{"parts":[part]}}]});
-            if report_usage {
-                raw["usageMetadata"] = json!({"promptTokenCount":12,"candidatesTokenCount":1});
-            }
-            raw
-        }
+        json!({"audioTranscription":tx})
+    } else {
+        json!({"text":structured_answer(&request.task, &subtitle).to_string()})
     };
-    match mode {
+    let mut raw = json!({"candidates":[{"finishReason":"STOP","content":{"parts":[part]}}]});
+    if report_usage {
+        raw["usageMetadata"] = json!({"promptTokenCount":12,"candidatesTokenCount":1});
+    }
+    match request.execution.response_mode {
         ResponseMode::StreamGenerateContent => format!("data: {raw}\n\n").into_bytes(),
-        ResponseMode::StreamResponses => {
-            let delta = json!({"type":"response.output_text.delta","delta":answer});
-            let done = json!({"type":"response.completed","response":raw});
-            format!("data: {delta}\n\ndata: {done}\n\n").into_bytes()
-        }
-        _ => raw.to_string().into_bytes(),
+        ResponseMode::GenerateContent => raw.to_string().into_bytes(),
     }
 }

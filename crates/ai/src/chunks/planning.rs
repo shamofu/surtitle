@@ -33,10 +33,6 @@ pub enum AudioChunkProfile {
     Quality30Seconds,
     #[serde(rename = "quality_15_seconds")]
     Quality15Seconds,
-    #[serde(rename = "openai_file")]
-    OpenAiFile,
-    #[serde(rename = "openai_file_silence")]
-    OpenAiFileSilence,
     #[serde(rename = "vertex_transcribe_file_silence")]
     VertexTranscribeFileSilence,
     #[serde(rename = "vertex_audio_file_silence")]
@@ -77,23 +73,16 @@ impl ChunkOptions {
                 context_ms: 0,
                 ..Self::default()
             },
-            AudioChunkProfile::OpenAiFile => Self {
-                maximum_file_bytes: Some(crate::AudioAttachment::MAX_OPENAI_FILE_BYTES),
-                context_ms: 0,
-                ..Self::default()
-            },
-            AudioChunkProfile::OpenAiFileSilence => Self {
-                strong_pause_ms: crate::prepare::MINIMUM_PAUSE_MS,
-                weak_pause_ms: crate::prepare::MINIMUM_PAUSE_MS,
-                ..Self::for_profile(AudioChunkProfile::OpenAiFile)
-            },
             AudioChunkProfile::VertexTranscribeFileSilence
             | AudioChunkProfile::VertexAudioFileSilence => {
                 let limits = profile.vertex_audio_policy().unwrap().limits();
                 Self {
                     maximum_file_bytes: Some(limits.maximum_bytes),
                     hard_maximum_ms: limits.maximum_duration_ms,
-                    ..Self::for_profile(AudioChunkProfile::OpenAiFileSilence)
+                    strong_pause_ms: crate::prepare::MINIMUM_PAUSE_MS,
+                    weak_pause_ms: crate::prepare::MINIMUM_PAUSE_MS,
+                    context_ms: 0,
+                    ..Self::default()
                 }
             }
             AudioChunkProfile::Quality240Seconds => Self {
@@ -112,8 +101,6 @@ impl ChunkOptions {
             AudioChunkProfile::Legacy,
             AudioChunkProfile::Quality30Seconds,
             AudioChunkProfile::Quality15Seconds,
-            AudioChunkProfile::OpenAiFile,
-            AudioChunkProfile::OpenAiFileSilence,
             AudioChunkProfile::VertexTranscribeFileSilence,
             AudioChunkProfile::VertexAudioFileSilence,
             AudioChunkProfile::Quality240Seconds,
@@ -249,24 +236,23 @@ pub fn plan_chunks(
 ) -> Result<Vec<AudioChunk>> {
     let o = options;
     let profile = o.profile();
-    if matches!(
-        profile,
-        Some(
-            AudioChunkProfile::OpenAiFile
-                | AudioChunkProfile::OpenAiFileSilence
-                | AudioChunkProfile::VertexTranscribeFileSilence
-                | AudioChunkProfile::VertexAudioFileSilence
-        )
-    ) {
+    if profile
+        .and_then(AudioChunkProfile::vertex_audio_policy)
+        .is_some()
+    {
         if start_sample >= end_sample {
             return Err(AiError::Invalid("Invalid whole-file selection".into()));
         }
-        return Ok(vec![file_chunk(
-            start_sample,
-            end_sample,
-            BoundaryKind::EndOfSelection,
-            None,
-        )]);
+        return Ok(vec![ChunkBoundaryProvenance {
+            sample_rate: o.sample_rate,
+            core_start_sample: start_sample,
+            boundary_sample: end_sample,
+            request_start_sample: start_sample,
+            request_end_sample: end_sample,
+            kind: BoundaryKind::EndOfSelection,
+            supporting_pause: None,
+        }
+        .as_chunk(0)]);
     }
     if o.sample_rate == 0
         || o.maximum_file_bytes.is_some()
@@ -412,84 +398,6 @@ pub fn plan_chunks(
         start = end;
     }
     Ok(chunks)
-}
-
-fn file_chunk(start: u64, end: u64, kind: BoundaryKind, pause: Option<Pause>) -> AudioChunk {
-    ChunkBoundaryProvenance {
-        sample_rate: 16_000,
-        core_start_sample: start,
-        boundary_sample: end,
-        request_start_sample: start,
-        request_end_sample: end,
-        kind,
-        supporting_pause: pause,
-    }
-    .as_chunk(0)
-}
-
-/// Split only an encoded file already known to exceed its byte cap. Keep each
-/// child at most three quarters of the samples so repeated encodes make progress.
-pub(crate) fn split_file_chunk(
-    chunk: &AudioChunk,
-    pauses: &[Pause],
-) -> Result<(AudioChunk, AudioChunk)> {
-    let start = chunk.core_start_sample;
-    let end = chunk.core_end_sample;
-    let length = end
-        .checked_sub(start)
-        .filter(|length| *length >= 2)
-        .ok_or_else(|| AiError::Invalid("Encoded audio cannot fit the upload limit".into()))?;
-    let low = start + (length / 4).max(1);
-    let high = end - (length / 4).max(1);
-    let middle = start + length / 2;
-    let candidate = pauses
-        .iter()
-        .filter_map(|pause| {
-            let duration = pause.end_sample.checked_sub(pause.start_sample)?;
-            if duration < 3200 {
-                return None;
-            }
-            let guarded_low = pause.start_sample.checked_add(1600)?.max(low);
-            let guarded_high = pause.end_sample.checked_sub(1600)?.min(high);
-            if guarded_low > guarded_high {
-                return None;
-            }
-            let cut = middle.clamp(guarded_low, guarded_high);
-            Some((cut, duration, *pause))
-        })
-        .min_by_key(|(cut, duration, _)| {
-            (
-                *duration < 8000,
-                cut.abs_diff(middle),
-                std::cmp::Reverse(*duration),
-                *cut,
-            )
-        });
-    let (cut, kind, pause) = match candidate {
-        Some((cut, duration, pause)) => (
-            cut,
-            if duration >= 8000 {
-                BoundaryKind::StrongPause
-            } else {
-                BoundaryKind::WeakPause
-            },
-            Some(pause),
-        ),
-        None => (middle, BoundaryKind::Forced, None),
-    };
-    let left = file_chunk(start, cut, kind, pause);
-    let right = file_chunk(
-        cut,
-        end,
-        chunk.boundary,
-        chunk
-            .boundary_provenance
-            .as_ref()
-            .and_then(|p| p.supporting_pause),
-    );
-    left.boundary_provenance.as_ref().unwrap().validate()?;
-    right.boundary_provenance.as_ref().unwrap().validate()?;
-    Ok((left, right))
 }
 
 /// Exact total samples sent, including overlapping context. This is the duration

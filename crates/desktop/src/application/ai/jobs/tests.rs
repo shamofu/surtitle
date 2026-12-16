@@ -12,90 +12,81 @@ async fn mock_desktop_dispatch_publishes_text_results_and_keeps_profile_settings
     fixtures::configure_mock(&state, MockScenario::Success).unwrap();
     fixtures::seed_saved_translation(&state).unwrap();
     assert_eq!(state.settings().unwrap().locale, "en");
-    for provider in [AiProvider::Vertex, AiProvider::Openai] {
-        let mut settings = state.settings().unwrap();
-        settings.active_provider = provider;
-        settings.locale = "ja".into();
-        settings.ai_pacing_interval_ms = 0;
-        models::update_settings(state.clone(), settings).unwrap();
-        let catalog = match provider {
-            AiProvider::Vertex => models::list_vertex_models(state.clone(), None).await,
-            AiProvider::Openai => models::list_openai_models(state.clone()).await,
-        }
+    let mut settings = state.settings().unwrap();
+    settings.locale = "ja".into();
+    settings.ai_pacing_interval_ms = 0;
+    models::update_settings(state.clone(), settings).unwrap();
+    let catalog = models::list_vertex_models(state.clone(), None)
+        .await
         .unwrap();
-        for (kind, focus_term) in [
-            ("translate", None),
-            ("vocabulary", None),
-            ("vocabulary", Some("Hello")),
-        ] {
-            let quote = create_quote(
-                state.clone(),
-                QuoteRequest {
-                    source_cue_ids: vec![],
-                    provider: Some(provider),
-                    ai_configuration_generation: None,
-                    media_id: "e2e-ai-recovery".into(),
-                    kind: kind.into(),
-                    start_ms: 0,
-                    end_ms: 2000,
-                    focus_term: focus_term.map(String::from),
-                    model: None,
-                },
-            )
+    for (kind, focus_term) in [
+        ("translate", None),
+        ("vocabulary", None),
+        ("vocabulary", Some("Hello")),
+    ] {
+        let quote = create_quote(
+            state.clone(),
+            QuoteRequest {
+                source_cue_ids: vec![],
+                ai_configuration_generation: None,
+                media_id: "e2e-ai-recovery".into(),
+                kind: kind.into(),
+                start_ms: 0,
+                end_ms: 2000,
+                focus_term: focus_term.map(String::from),
+                model: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(quote.can_approve, "{:?}", quote.blocked_reason);
+        assert!(catalog.iter().any(|model| model.id == quote.model));
+        assert_eq!(state.ai.quote(&quote.id).unwrap().usage.started_sends, 0);
+        let approved = approve_for_execution_with_retry(
+            &state,
+            &quote.id,
+            &quote.digest,
+            false,
+            true,
+            ApprovalReview {
+                ai_configuration_generation: Some(quote.ai_configuration_generation),
+                retry_policy_version: None,
+            },
+        )
+        .unwrap();
+        run_approved(state.clone(), quote.id.clone(), approved)
             .await
             .unwrap();
-            assert!(quote.can_approve, "{:?}", quote.blocked_reason);
-            assert!(catalog.iter().any(|model| model.id == quote.model));
-            assert_eq!(state.ai.quote(&quote.id).unwrap().usage.started_sends, 0);
-            let approved = approve_for_execution_with_retry(
-                &state,
-                &quote.id,
-                &quote.digest,
-                false,
-                true,
-                ApprovalReview {
-                    ai_configuration_generation: Some(quote.ai_configuration_generation),
-                    retry_policy_version: None,
-                },
+        assert_eq!(state.ai.quote(&quote.id).unwrap().usage.token_reports, 1);
+        if kind == "translate" {
+            let cue = lock(&state.db)
+                .unwrap()
+                .segment("e2e-ai-recovery-1")
+                .unwrap();
+            assert_eq!(cue.translation.as_deref(), Some("模擬訳：Hello."));
+        } else {
+            let candidates = results::vocabulary_candidates(
+                state.clone(),
+                "e2e-ai-recovery".into(),
+                Some(&quote.id),
             )
             .unwrap();
-            run_approved(state.clone(), quote.id.clone(), approved)
-                .await
-                .unwrap();
-            assert_eq!(state.ai.quote(&quote.id).unwrap().usage.token_reports, 1);
-            if kind == "translate" {
-                let cue = lock(&state.db)
-                    .unwrap()
-                    .segment("e2e-ai-recovery-1")
-                    .unwrap();
-                assert_eq!(cue.translation.as_deref(), Some("模擬訳：Hello."));
-            } else {
-                let candidates = results::vocabulary_candidates(
-                    state.clone(),
-                    "e2e-ai-recovery".into(),
-                    Some(&quote.id),
-                )
-                .unwrap();
-                assert_eq!(candidates.len(), 1);
-            }
-            let history = super::super::runtime::get_ai_runtime(state.clone(), quote.id)
-                .unwrap()
-                .unwrap();
-            assert!(
-                history
-                    .events
-                    .iter()
-                    .any(|event| event.attempt_id.is_some())
-            );
+            assert_eq!(candidates.len(), 1);
         }
+        let history = super::super::runtime::get_ai_runtime(state.clone(), quote.id)
+            .unwrap()
+            .unwrap();
+        assert!(
+            history
+                .events
+                .iter()
+                .any(|event| event.attempt_id.is_some())
+        );
     }
     drop(state);
     let reopened = Services::open(directory.path().to_owned()).unwrap();
     fixtures::configure_mock(&reopened, MockScenario::MissingUsage).unwrap();
-    assert_eq!(
-        reopened.settings().unwrap().active_provider,
-        AiProvider::Openai
-    );
+    assert_eq!(reopened.settings().unwrap().ai_pacing_interval_ms, 0);
     assert_eq!(reopened.settings().unwrap().locale, "ja");
     assert_eq!(
         reopened
@@ -138,6 +129,7 @@ impl Fixture {
             .preferences
             .update(|preferences| {
                 preferences.credential_id = Some("offline-app-credential".into());
+                preferences.settings.ai_pacing_interval_ms = 0;
                 preferences.settings.credential_configured = true;
                 preferences.settings.vertex_project = "offline-app-project".into();
                 preferences.settings.vertex_location = "global".into();
@@ -192,7 +184,6 @@ impl Fixture {
             state.clone(),
             QuoteRequest {
                 source_cue_ids: vec![],
-                provider: None,
                 ai_configuration_generation: None,
                 media_id: "offline-app-media".into(),
                 kind: "translate".into(),
@@ -234,7 +225,8 @@ impl Fixture {
     }
 
     fn connection(&self) -> rusqlite::Connection {
-        rusqlite::Connection::open(self.directory.path().join("data-v1/ai-usage.sqlite")).unwrap()
+        rusqlite::Connection::open(self.directory.path().join("data-v1/vertex-usage.sqlite"))
+            .unwrap()
     }
 
     fn assert_attempts(&self, expected: &[&str]) {
@@ -329,7 +321,7 @@ fn assert_applied(state: &AppState, job: &str, ordinal: u32) {
 }
 
 fn attempt_snapshot(root: &Path) -> Vec<(String, u32, String, Option<i64>)> {
-    let connection = rusqlite::Connection::open(root.join("data-v1/ai-usage.sqlite")).unwrap();
+    let connection = rusqlite::Connection::open(root.join("data-v1/vertex-usage.sqlite")).unwrap();
     connection
         .prepare("SELECT id,ordinal,state,dispatched_at_ms FROM ai_attempts ORDER BY ordinal,created_at_ms")
         .unwrap()
@@ -491,7 +483,6 @@ async fn another_job_can_start_during_a_request_and_gets_the_next_dispatch_turn(
         fixture.state.clone(),
         QuoteRequest {
             source_cue_ids: vec![],
-            provider: None,
             ai_configuration_generation: None,
             media_id: "offline-app-media".into(),
             kind: "translate".into(),
@@ -560,7 +551,6 @@ async fn queued_pause_cancel_or_new_unknown_outcome_never_dispatches_waiting_wor
             fixture.state.clone(),
             QuoteRequest {
                 source_cue_ids: vec![],
-                provider: None,
                 ai_configuration_generation: None,
                 media_id: "offline-app-media".into(),
                 kind: "translate".into(),
@@ -892,50 +882,31 @@ async fn source_or_settings_change_during_auth_prevents_the_first_send() {
 }
 
 #[tokio::test]
-async fn provider_switch_during_auth_keeps_approved_vertex_work_and_usage_on_vertex() {
+async fn model_selection_change_during_auth_keeps_approved_work_and_usage() {
     let fixture = Fixture::new().await;
     let service = fixture.offline(Scenario::Translation);
     let mut checkpoint = service.checkpoint(Stage::BeforeDispatch, 0);
     let worker = fixture.start(fixture.approve(), service.clone());
     reached(&mut checkpoint).await;
-    fixture
-        .state
-        .preferences
-        .update(|p| {
-            p.settings.active_provider = surtitle_core::AiProvider::Openai;
-            p.openai_credential_id = Some("new-openai-key".into());
-            p.settings.ai_configuration_generation += 1;
-            Ok(())
-        })
-        .unwrap();
+    let mut settings = fixture.state.settings().unwrap();
+    settings.ai_models.get_mut("translation").unwrap().model_id = "gemini-new-selection".into();
+    crate::application::models::update_settings(fixture.state.clone(), settings).unwrap();
     checkpoint.resume();
     finished(worker).await.unwrap();
     assert_eq!(service.sent_ordinals(), [0, 1]);
     fixture.assert_attempts(&["settled", "settled"]);
     assert!(fixture.translations().iter().all(Option::is_some));
+    assert_eq!(fixture.state.ai.summary().unwrap().totals.token_reports, 2);
 }
 
 #[tokio::test]
-async fn provider_round_trip_requires_reviewing_an_unapproved_quote_again() {
+async fn model_round_trip_requires_reviewing_an_unapproved_quote_again() {
     let fixture = Fixture::new().await;
-    fixture
-        .state
-        .preferences
-        .update(|p| {
-            p.settings.active_provider = surtitle_core::AiProvider::Openai;
-            p.settings.ai_configuration_generation += 1;
-            Ok(())
-        })
-        .unwrap();
-    fixture
-        .state
-        .preferences
-        .update(|p| {
-            p.settings.active_provider = surtitle_core::AiProvider::Vertex;
-            p.settings.ai_configuration_generation += 1;
-            Ok(())
-        })
-        .unwrap();
+    let original = fixture.state.settings().unwrap();
+    let mut edited = original.clone();
+    edited.ai_models.get_mut("translation").unwrap().model_id = "gemini-new-selection".into();
+    crate::application::models::update_settings(fixture.state.clone(), edited).unwrap();
+    crate::application::models::update_settings(fixture.state.clone(), original).unwrap();
     assert!(
         approve_for_execution(
             &fixture.state,
@@ -954,7 +925,6 @@ async fn provider_round_trip_requires_reviewing_an_unapproved_quote_again() {
         fixture.state.clone(),
         QuoteRequest {
             source_cue_ids: vec![],
-            provider: Some(surtitle_core::AiProvider::Vertex),
             ai_configuration_generation: Some(0),
             media_id: "offline-app-media".into(),
             kind: "translate".into(),
@@ -981,7 +951,6 @@ async fn provider_round_trip_requires_reviewing_an_unapproved_quote_again() {
         fixture.state.clone(),
         QuoteRequest {
             source_cue_ids: vec![],
-            provider: None,
             ai_configuration_generation: None,
             media_id: "offline-app-media".into(),
             kind: "translate".into(),
@@ -1028,7 +997,7 @@ async fn provider_round_trip_requires_reviewing_an_unapproved_quote_again() {
 }
 
 #[tokio::test]
-async fn changing_frozen_provider_credential_stops_dispatch_after_switching_away() {
+async fn changing_frozen_vertex_credential_stops_dispatch() {
     let fixture = Fixture::new().await;
     let service = fixture.offline(Scenario::Translation);
     let mut checkpoint = service.checkpoint(Stage::BeforeDispatch, 0);
@@ -1038,7 +1007,6 @@ async fn changing_frozen_provider_credential_stops_dispatch_after_switching_away
         .state
         .preferences
         .update(|p| {
-            p.settings.active_provider = surtitle_core::AiProvider::Openai;
             p.credential_id = Some("replacement-vertex-credential".into());
             p.settings.ai_configuration_generation += 1;
             Ok(())
@@ -1051,37 +1019,16 @@ async fn changing_frozen_provider_credential_stops_dispatch_after_switching_away
 }
 
 #[tokio::test]
-async fn openai_unknown_acknowledgement_keeps_its_history_and_releases_its_blocker() {
+async fn unknown_acknowledgement_keeps_its_history_and_releases_its_blocker() {
     let fixture = Fixture::new().await;
-    let original = fixture.state.ai.prepared_job(&fixture.quote.id).unwrap();
-    let mut execution = original.execution.clone();
-    execution.provider = surtitle_core::AiProvider::Openai;
-    execution.response_mode = ResponseMode::Responses;
-    let plan = PreparedJob::new(
-        "OpenAI unknown recovery".into(),
-        "openai".into(),
-        "offline-openai-key".into(),
-        original.binding,
-        original.requests,
-        execution,
-    )
-    .unwrap();
-    let quote = fixture.state.ai.prepare(plan).unwrap();
+    let quote = &fixture.quote;
     fixture.state.ai.approve(&quote.id, &quote.digest).unwrap();
     let attempt = fixture.state.ai.reserve_next(&quote.id).unwrap().unwrap();
     fixture.state.ai.validate_dispatch(&attempt).unwrap();
     fixture.state.ai.mark_unknown(&attempt.attempt_id).unwrap();
-    let before = fixture
-        .state
-        .ai
-        .summary_for(surtitle_core::AiProvider::Openai)
-        .unwrap();
+    let before = fixture.state.ai.summary().unwrap();
     resolve_unknown_attempt(fixture.state.clone(), attempt.attempt_id.clone()).unwrap();
-    let after = fixture
-        .state
-        .ai
-        .summary_for(surtitle_core::AiProvider::Openai)
-        .unwrap();
+    let after = fixture.state.ai.summary().unwrap();
     assert_eq!(before.totals.started_sends, 1);
     assert_eq!(after.totals, before.totals);
     assert!(

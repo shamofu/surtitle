@@ -496,8 +496,6 @@ pub async fn save_draft_selection_card(
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SelectionQuote {
     #[serde(default)]
-    pub(crate) provider: Option<surtitle_core::AiProvider>,
-    #[serde(default)]
     pub(crate) ai_configuration_generation: Option<u64>,
     pub(crate) selection_id: String,
     pub(crate) version: u64,
@@ -572,15 +570,13 @@ pub async fn create_draft_selection_quote(
             let p = state.preferences.read()?.clone();
             crate::application::models::verify_ai_selection(
                 &p.settings,
-                request.provider,
                 request.ai_configuration_generation,
             )?;
-            let provider = p.settings.active_provider;
             let generation = p.settings.ai_configuration_generation;
             let credential = p
-                .credential_for(provider)
-                .context("Configure this service in Settings")?
-                .to_owned();
+                .credential_id
+                .clone()
+                .context("Configure this service in Settings")?;
             let cues = vec![SourceCue {
                 id: cue.id,
                 start_ms: cue.start_ms,
@@ -623,7 +619,7 @@ pub async fn create_draft_selection_quote(
             let quote = state.ai.prepare(
                 PreparedJob::new(
                     format!("{} · study excerpt", media.title),
-                    p.settings.project_for(provider).to_owned(),
+                    p.settings.vertex_project.to_owned(),
                     credential,
                     PreparationBinding {
                         media_id: media.id.clone(),

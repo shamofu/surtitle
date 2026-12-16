@@ -10,7 +10,7 @@ function Test-UiFaultRecovery {
     # it during audio preparation or before dispatch would test a different outcome.
     $probe = @'
 import pathlib, sqlite3, sys
-uri = pathlib.Path(sys.argv[1], "data-v1", "ai-usage.sqlite").as_uri() + "?mode=ro"
+uri = pathlib.Path(sys.argv[1], "data-v1", "vertex-usage.sqlite").as_uri() + "?mode=ro"
 with sqlite3.connect(uri, uri=True) as db:
     print(db.execute("SELECT count(*) FROM ai_attempts WHERE state='reserved' AND dispatched_at_ms IS NOT NULL").fetchone()[0])
 '@

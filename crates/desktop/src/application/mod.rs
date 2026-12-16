@@ -155,7 +155,7 @@ impl Services {
         let db = Store::open(root.join("data-v1/learning.sqlite"))?;
         let workspace =
             surtitle_core::workspace::WorkspaceStore::open(root.join("data-v1/workspace.sqlite"))?;
-        let ai = surtitle_ai::AiStore::open(root.join("data-v1/ai-usage.sqlite"))?;
+        let ai = surtitle_ai::AiStore::open(root.join("data-v1/vertex-usage.sqlite"))?;
         let tools = ToolRuntime::open(root.join("tools"), tool_path)?;
         let changes = changes::Changes::default();
         let operations = operations::OperationRegistry::with_changes(changes.clone());
@@ -188,9 +188,19 @@ impl Services {
         let p = self.preferences.read()?;
         let mut settings = p.settings.clone();
         settings.credential_configured = p.credential_id.is_some();
-        settings.openai.credential_configured = p.openai_credential_id.is_some();
         Ok(settings)
     }
+    #[cfg(test)]
+    pub(crate) fn configure_vertex_credential_for_test(&self) -> Result<()> {
+        self.preferences.update(|preferences| {
+            preferences.credential_id = Some("test-vertex-credential".into());
+            preferences.settings.vertex_project = "test-vertex-project".into();
+            preferences.settings.credential_configured = true;
+            preferences.settings.ai_configuration_generation += 1;
+            Ok(())
+        })
+    }
+
     pub fn player_state(&self) -> Result<PlayerState> {
         self.playback_tick(false)
     }
@@ -255,14 +265,6 @@ impl Services {
             preparation.cancel();
         }
         let _ = self.playback.shutdown();
-    }
-    #[cfg(test)]
-    pub(crate) fn set_openai_credential_configured_for_test(&self, configured: bool) -> Result<()> {
-        self.preferences.update(|preferences| {
-            preferences.openai_credential_id = configured.then(|| "test-openai-credential".into());
-            preferences.settings.openai.credential_configured = configured;
-            Ok(())
-        })
     }
 }
 

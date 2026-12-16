@@ -365,7 +365,7 @@ impl SettingsView {
                                     .label(self.t("この候補を選択", "Choose candidate", cx))
                                     .disabled(busy || !candidate.selectable)
                                     .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.ensure_input(&field, &path, false, window, cx);
+                                        this.ensure_input(&field, &path, window, cx);
                                         cx.notify();
                                     })),
                                 ),
@@ -411,7 +411,7 @@ impl SettingsView {
                                                 let _ = handle.update(cx, |_, window, cx| {
                                                     let _ = this.update(cx, |this, cx| {
                                                         let state = this.ensure_input(
-                                                            &field, &chosen, false, window, cx,
+                                                            &field, &chosen, window, cx,
                                                         );
                                                         state.update(cx, |input, cx| {
                                                             input.set_value(

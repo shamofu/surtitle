@@ -15,7 +15,7 @@ use std::{
 use surtitle_tools::ToolSnapshot;
 
 mod silence;
-pub(super) use silence::{encode_file_silence, encode_openai_file_silence};
+pub(super) use silence::encode_file_silence;
 
 /// Only closed pause evidence inside a fully observed decision window is final.
 /// A still-growing pause may change duration tie breaks, so wait for its end.
@@ -197,55 +197,6 @@ fn encode_flac(
     child.finish()?;
     check_cancel(&cancel)?;
     Ok(())
-}
-
-/// The full selection is encoded first. Only a measured oversized FLAC causes
-/// splitting; candidates and PCM copies stay on disk and are processed serially.
-pub(super) fn encode_openai_file(
-    spool: &Path,
-    directory: &Path,
-    whole: AudioChunk,
-    pauses: &[Pause],
-    tool: &ToolSnapshot,
-    cancel: Arc<AtomicBool>,
-    mut progress: impl FnMut(u32, u64),
-) -> Result<(Vec<AudioChunk>, Vec<AudioAttachment>)> {
-    let selection_start = whole.request_start_sample;
-    let mut pending = vec![whole];
-    let mut chunks = Vec::new();
-    let mut audio = Vec::new();
-    while let Some(mut chunk) = pending.pop() {
-        check_cancel(&cancel)?;
-        let candidate = directory.join("candidate.flac");
-        let pcm = copy_pcm_span(spool, directory, selection_start, &chunk, &cancel)?;
-        encode_flac(pcm, &candidate, tool, cancel.clone())?;
-        if candidate.metadata()?.len() > AudioAttachment::MAX_OPENAI_FILE_BYTES {
-            std::fs::remove_file(&candidate)?;
-            if chunks.len() + pending.len() + 2 > 5000 {
-                return Err(local_error("selection exceeds 5000 byte-bounded requests"));
-            }
-            let (left, right) = crate::chunks::split_file_chunk(&chunk, pauses)?;
-            pending.push(right);
-            pending.push(left);
-            continue;
-        }
-        chunk.index = chunks.len() as u32;
-        let output = directory.join(format!("chunk-{:05}.flac", chunk.index));
-        if output.exists() {
-            return Err(local_error("prepared audio destination already exists"));
-        }
-        std::fs::rename(candidate, &output)?;
-        audio.push(AudioAttachment::from_file_for_provider(
-            output,
-            chunk.request_start_ms(),
-            chunk.request_duration_ms(),
-            crate::AiProvider::Openai,
-        )?);
-        let end_ms = chunk.core_end_ms();
-        chunks.push(chunk);
-        progress(chunks.len() as u32, end_ms);
-    }
-    Ok((chunks, audio))
 }
 
 #[cfg(test)]

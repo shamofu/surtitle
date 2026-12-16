@@ -158,12 +158,6 @@ trait ResponseBody {
 
 impl Authorization for CredentialVault {
     async fn access_token(&self, request: &ReservedRequest) -> Result<Zeroizing<String>> {
-        if request.execution.provider == crate::AiProvider::Openai {
-            if request.project_id != "openai" {
-                return Err(AiError::Credentials);
-            }
-            return self.load_openai_key(&request.credential_id);
-        }
         self.google_access_token(&request.credential_id, Some(&request.project_id))
             .await
     }
@@ -179,62 +173,13 @@ impl Transport for reqwest::Client {
         token: &str,
         body: &Value,
     ) -> std::result::Result<Self::Response, ()> {
-        self.execute(build_provider_request(self, url, token, body)?)
+        self.post(url)
+            .bearer_auth(token)
+            .json(body)
+            .send()
             .await
             .map_err(|_| ())
     }
-}
-
-fn build_provider_request(
-    client: &reqwest::Client,
-    url: &str,
-    token: &str,
-    body: &Value,
-) -> std::result::Result<reqwest::Request, ()> {
-    let request = client.post(url).bearer_auth(token);
-    let request = if url == "https://api.openai.com/v1/audio/transcriptions" {
-        use base64::Engine;
-        if body.get("language").is_some() && body.get("languages").is_some() {
-            return Err(());
-        }
-        let bytes = base64::engine::general_purpose::STANDARD
-            .decode(
-                body.pointer("/file/data")
-                    .and_then(Value::as_str)
-                    .ok_or(())?,
-            )
-            .map_err(|_| ())?;
-        let part = reqwest::multipart::Part::bytes(bytes)
-            .file_name("prepared.flac")
-            .mime_str("audio/flac")
-            .map_err(|_| ())?;
-        let mut form = reqwest::multipart::Form::new()
-            .part("file", part)
-            .text("model", body["model"].as_str().ok_or(())?.to_owned())
-            .text("response_format", "json");
-        if let Some(language) = body.get("language").and_then(Value::as_str) {
-            form = form.text("language", language.to_owned());
-        }
-        if let Some(languages) = body.get("languages") {
-            let languages = languages.as_array().ok_or(())?;
-            if languages.is_empty() {
-                return Err(());
-            }
-            for language in languages {
-                form = form.text("languages[]", language.as_str().ok_or(())?.to_owned());
-            }
-        }
-        if let Some(chunking) = body.get("chunking_strategy").and_then(Value::as_str) {
-            form = form.text("chunking_strategy", chunking.to_owned());
-        }
-        if let Some(prompt) = body.get("prompt") {
-            form = form.text("prompt", prompt.as_str().ok_or(())?.to_owned());
-        }
-        request.multipart(form)
-    } else {
-        request.json(body)
-    };
-    request.build().map_err(|_| ())
 }
 
 impl ResponseBody for reqwest::Response {
@@ -470,32 +415,6 @@ async fn execute_observed_with_io(
             .retry_after()
             .filter(|value| value.len() <= 128)
             .map(str::to_owned);
-        if reservation.execution.provider == crate::AiProvider::Openai {
-            let mut error_bytes = Vec::new();
-            loop {
-                match response.chunk().await {
-                    Ok(Some(chunk)) if chunk.len() <= 64 * 1024 - error_bytes.len() => {
-                        error_bytes.extend_from_slice(&chunk)
-                    }
-                    Ok(None) => break,
-                    _ => {
-                        store.mark_unknown(&reservation.attempt_id)?;
-                        return Err(AiError::UnknownOutcome);
-                    }
-                }
-            }
-            if crate::openai::quota_exhausted(&error_bytes) {
-                store.mark_unknown(&reservation.attempt_id)?;
-                observe(
-                    observer,
-                    &reservation,
-                    ExecutionStage::Unknown,
-                    None,
-                    Some(status),
-                );
-                return Err(AiError::CreditExhausted);
-            }
-        }
         if status == 429 {
             let retry = store.handle_429(&reservation, retry_after.as_deref())?;
             if retry.state == "waiting" {
@@ -535,8 +454,6 @@ async fn execute_observed_with_io(
     let mut bytes = Vec::new();
     let mut stream = (reservation.execution.response_mode == ResponseMode::StreamGenerateContent)
         .then(streaming::StreamResponse::default);
-    let mut openai_stream = (reservation.execution.response_mode == ResponseMode::StreamResponses)
-        .then(crate::openai::ResponseStream::default);
     let mut received_bytes = 0usize;
     loop {
         let chunk = response.chunk().await;
@@ -545,47 +462,7 @@ async fn execute_observed_with_io(
             Ok(Some(chunk)) if chunk.len() <= MAX_RESPONSE_BYTES - received_bytes => {
                 received_bytes += chunk.len();
                 let elapsed_ms = started_at.elapsed().as_millis().min(u64::MAX as u128) as u64;
-                if let Some(stream) = &mut openai_stream {
-                    match stream.push(&chunk) {
-                        Ok(pushed) => {
-                            if pushed.saw_thought && pushed.deltas.is_empty() {
-                                observe_with_metrics(
-                                    observer,
-                                    &reservation,
-                                    ExecutionStage::Thinking,
-                                    None,
-                                    None,
-                                    None,
-                                    ObserveMetrics {
-                                        received_bytes: Some(received_bytes),
-                                        elapsed_ms: Some(elapsed_ms),
-                                        ..Default::default()
-                                    },
-                                );
-                            }
-                            for text in pushed.deltas {
-                                observe_with_metrics(
-                                    observer,
-                                    &reservation,
-                                    ExecutionStage::Receiving,
-                                    Some(text),
-                                    None,
-                                    None,
-                                    ObserveMetrics {
-                                        received_bytes: Some(received_bytes),
-                                        elapsed_ms: Some(elapsed_ms),
-                                        ..Default::default()
-                                    },
-                                );
-                            }
-                        }
-                        Err(()) => {
-                            store.mark_unknown(&reservation.attempt_id)?;
-                            observe(observer, &reservation, ExecutionStage::Unknown, None, None);
-                            return Err(AiError::UnknownOutcome);
-                        }
-                    }
-                } else if let Some(stream) = &mut stream {
+                if let Some(stream) = &mut stream {
                     match stream.push(&chunk) {
                         Ok(pushed) => {
                             if pushed.saw_thought && pushed.deltas.is_empty() {
@@ -637,27 +514,9 @@ async fn execute_observed_with_io(
             }
         }
     }
-    let decoded = if let Some(stream) = openai_stream {
-        stream.finish()
-    } else {
-        match stream {
-            Some(stream) => stream.finish(),
-            None => serde_json::from_slice(&bytes).map_err(|_| ()),
-        }
-    };
-    let decoded = if reservation.execution.provider == crate::AiProvider::Openai {
-        decoded.and_then(|raw| {
-            crate::openai::normalize_response(
-                &raw,
-                reservation
-                    .task
-                    .audio_attachment()
-                    .map(|audio| audio.duration_ms.div_ceil(1000)),
-            )
-            .map_err(|_| ())
-        })
-    } else {
-        decoded
+    let decoded = match stream {
+        Some(stream) => stream.finish(),
+        None => serde_json::from_slice(&bytes).map_err(|_| ()),
     };
     let value: Value = match decoded {
         Ok(v) => v,
@@ -690,7 +549,6 @@ async fn execute_observed_with_io(
         return Err(AiError::UnknownOutcome);
     }
     store.record_model_version(
-        reservation.execution.provider,
         &reservation.attempt_id,
         value.get("modelVersion").and_then(Value::as_str),
     )?;
@@ -704,19 +562,15 @@ async fn execute_observed_with_io(
     }
     let usage = value.get("usageMetadata").filter(|value| !value.is_null());
     let token_counts = usage.and_then(|report| usage_counts(report).ok());
-    let openai_audio = reservation.execution.provider == crate::AiProvider::Openai
-        && reservation.task.audio_attachment().is_some();
     if let Some(report) = usage {
-        let duration_only = openai_audio && report["audioDurationMillis"].as_u64().is_some();
-        if token_counts.is_none() && !duration_only {
+        if token_counts.is_none() {
             store.mark_unknown_usage(&reservation.attempt_id, &sanitized_usage(report))?;
             observe(observer, &reservation, ExecutionStage::Unknown, None, None);
             return Err(AiError::UnknownOutcome);
         }
     }
-    let output_exceeded = !openai_audio
-        && token_counts
-            .is_some_and(|(_, output)| output > u64::from(reservation.execution.max_output_tokens));
+    let output_exceeded = token_counts
+        .is_some_and(|(_, output)| output > u64::from(reservation.execution.max_output_tokens));
     let usage = usage.map(sanitized_usage);
     let text_task = matches!(
         reservation.task,
@@ -837,13 +691,8 @@ fn prepare_body(r: &ReservedRequest) -> Result<Value> {
     let mut body = r.body_snapshot.clone();
     if let Some(bytes) = audio {
         use base64::Engine;
-        let pointer = if r.execution.provider == crate::AiProvider::Openai {
-            "/file/data"
-        } else {
-            "/contents/0/parts/0/inlineData/data"
-        };
         let data = body
-            .pointer_mut(pointer)
+            .pointer_mut("/contents/0/parts/0/inlineData/data")
             .ok_or(AiError::PreparationChanged)?;
         *data = base64::engine::general_purpose::STANDARD
             .encode(bytes)
@@ -884,8 +733,6 @@ pub(crate) fn sanitized_usage(usage: &Value) -> Value {
         "totalTokenCount",
         "cachedContentTokenCount",
         "toolUsePromptTokenCount",
-        "audioDurationMillis",
-        "audioSubmittedSeconds",
     ] {
         if let Some(n) = usage.get(name).and_then(Value::as_u64) {
             result.insert(name.into(), n.into());

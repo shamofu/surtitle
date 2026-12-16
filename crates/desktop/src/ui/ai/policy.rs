@@ -203,13 +203,10 @@ pub(super) fn manual(
 }
 pub(super) fn approval_error(
     quote: &crate::application::ai::AiQuote,
-    provider: surtitle_core::AiProvider,
     generation: u64,
     now: i64,
 ) -> Option<String> {
-    if !quote.is_retry
-        && (quote.provider != provider || quote.ai_configuration_generation != generation)
-    {
+    if !quote.is_retry && quote.ai_configuration_generation != generation {
         return Some(
             "AI設定が変更されました。送信内容を再確認してください。 / AI settings changed. Review the request again."
                 .into(),
@@ -299,7 +296,6 @@ mod approval_tests {
             approved_scope: None,
             translation_target: None,
             ai_configuration_generation: 3,
-            provider: surtitle_core::AiProvider::Vertex,
             id: "quote".into(),
             media_id: "media".into(),
             kind: "translate".into(),
@@ -333,15 +329,13 @@ mod approval_tests {
         }
     }
     #[test]
-    fn approval_requires_the_current_provider_generation_unexpired_digest_and_native_permission() {
+    fn approval_requires_current_settings_unexpired_digest_and_native_permission() {
         let mut q = quote();
-        assert!(approval_error(&q, surtitle_core::AiProvider::Vertex, 3, 0).is_none());
-        assert!(approval_error(&q, surtitle_core::AiProvider::Openai, 3, 0).is_some());
-        assert!(approval_error(&q, surtitle_core::AiProvider::Vertex, 4, 0).is_some());
+        assert!(approval_error(&q, 3, 0).is_none());
+        assert!(approval_error(&q, 4, 0).is_some());
         assert!(
             approval_error(
                 &q,
-                surtitle_core::AiProvider::Vertex,
                 3,
                 surtitle_core::datetime::parse_rfc3339(&q.expires_at)
                     .unwrap()
@@ -350,24 +344,21 @@ mod approval_tests {
             .is_some()
         );
         q.digest.clear();
-        assert!(approval_error(&q, surtitle_core::AiProvider::Vertex, 3, 0).is_some());
+        assert!(approval_error(&q, 3, 0).is_some());
         q.digest = "new".into();
         q.can_approve = false;
         q.blocked_reason = Some("unknown receipt".into());
-        assert_eq!(
-            approval_error(&q, surtitle_core::AiProvider::Vertex, 3, 0).as_deref(),
-            Some("unknown receipt")
-        );
+        assert_eq!(approval_error(&q, 3, 0).as_deref(), Some("unknown receipt"));
     }
     #[test]
-    fn a_retry_keeps_its_original_provider_plan_after_active_settings_change() {
+    fn a_retry_keeps_its_original_plan_after_active_settings_change() {
         let mut quote = quote();
         quote.is_retry = true;
-        assert!(approval_error(&quote, surtitle_core::AiProvider::Openai, 99, 0).is_none());
+        assert!(approval_error(&quote, 99, 0).is_none());
         quote.can_approve = false;
         quote.blocked_reason = Some("unknown attempts need accounting".into());
         assert_eq!(
-            approval_error(&quote, surtitle_core::AiProvider::Openai, 99, 0).as_deref(),
+            approval_error(&quote, 99, 0).as_deref(),
             Some("unknown attempts need accounting")
         );
     }
@@ -411,7 +402,7 @@ mod source_rebind_tests {
         let mut value:crate::application::continuations::AiContinuation=serde_json::from_value(serde_json::json!({
             "id":"same-request","mediaId":"media","kind":"vocabulary","start":"00:","end":"1.","wholeMedia":true,
             "focusTerm":"focus unchanged","preparationId":"old-audio","quoteId":"old-quote",
-            "modelInputs":{"vertex:vocabulary":{"enabled":"true","maxOutputTokens":"1.","thinkingBudget":"-"}}
+            "modelInputs":{"vocabulary":{"enabled":"true","maxOutputTokens":"1.","thinkingBudget":"-"}}
         })).unwrap();
         let media:surtitle_core::Media=serde_json::from_value(serde_json::json!({
             "id":"media","title":"fixture","path":"C:/current.mp4","kind":"video","durationMs":5000,

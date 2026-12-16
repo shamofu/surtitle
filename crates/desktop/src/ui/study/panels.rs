@@ -304,7 +304,7 @@ impl StudyView {
                             .label(t("結果・処理を確認", "Review result and activity"))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.session
-                                    .update(cx, |_, cx| cx.emit(UiEvent::OpenAiJob(id.clone())))
+                                    .update(cx, |_, cx| cx.emit(UiEvent::ShowAiJob(id.clone())))
                             })),
                     )
             }))
@@ -1360,7 +1360,7 @@ impl StudyView {
                             .label(t("結果・処理を確認", "Review result and activity"))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.session
-                                    .update(cx, |_, cx| cx.emit(UiEvent::OpenAiJob(id.clone())))
+                                    .update(cx, |_, cx| cx.emit(UiEvent::ShowAiJob(id.clone())))
                             })),
                     )
             }))

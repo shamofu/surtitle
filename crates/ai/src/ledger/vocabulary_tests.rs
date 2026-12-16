@@ -78,7 +78,7 @@ fn mixed_history_preserves_reported_zero_unreported_and_unknown_across_restart()
     assert_eq!(store.quote(&quote.id).unwrap().usage, expected);
     store.mark_unknown(&in_flight.attempt_id).unwrap();
     let reopened = AiStore::open(directory.path().join("ai.db")).unwrap();
-    let summary = reopened.summary_for(quote.execution.provider).unwrap();
+    let summary = reopened.summary().unwrap();
     assert_eq!(summary.totals, expected);
     assert_eq!(summary.unknown_attempts.len(), 1);
 }

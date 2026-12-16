@@ -638,7 +638,6 @@ fn attention_indicator_and_error_dismiss_keep_header_controls_in_place(cx: &mut 
             let mut snapshot = commands::ai::get_app_snapshot(&harness.state).unwrap();
             snapshot.jobs.push(crate::application::ai::JobSummary {
                 usage: Default::default(),
-                provider: surtitle_core::AiProvider::Vertex,
                 id: "attention-job".into(),
                 media_id: Some("ui-media".into()),
                 kind: "translate".into(),
@@ -1287,11 +1286,6 @@ fn settings_controls_keep_intrinsic_widths_on_wide_viewport(cx: &mut TestAppCont
 
         window.click("settings-tab-ai", app);
         window.render_frame(app);
-        assert!(
-            window.find("setting-activeProvider").bounds().size.width < px(320.),
-            "activeProvider segmented control must keep intrinsic width: {:?}",
-            window.find("setting-activeProvider").bounds()
-        );
         assert!(
             window.find("vertex-credential-import").bounds().size.width < px(420.),
             "vertex-credential-import button must keep intrinsic width: {:?}",

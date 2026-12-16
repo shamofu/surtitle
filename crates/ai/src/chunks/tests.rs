@@ -34,8 +34,8 @@ fn whole_recording_options() -> ChunkOptions {
 }
 
 #[test]
-fn openai_file_plan_keeps_the_entire_selection_without_duration_cuts() {
-    let profile = serde_json::from_str("\"openai_file\"").unwrap();
+fn vertex_transcribe_file_plan_keeps_the_entire_selection_until_encoding() {
+    let profile = AudioChunkProfile::VertexTranscribeFileSilence;
     let options = ChunkOptions::for_profile(profile);
     let start = sm(31) + 5;
     let end = start + sm(360_000) + 7;
@@ -56,12 +56,12 @@ fn openai_file_plan_keeps_the_entire_selection_without_duration_cuts() {
 }
 
 #[test]
-fn openai_silence_file_profile_is_distinct_but_still_plans_the_whole_selection() {
-    let profile: AudioChunkProfile = serde_json::from_str("\"openai_file_silence\"").unwrap();
+fn vertex_audio_and_transcribe_profiles_have_distinct_limits() {
+    let profile = AudioChunkProfile::VertexAudioFileSilence;
     let options = ChunkOptions::for_profile(profile);
     assert_ne!(
         options,
-        ChunkOptions::for_profile(AudioChunkProfile::OpenAiFile)
+        ChunkOptions::for_profile(AudioChunkProfile::VertexTranscribeFileSilence)
     );
     assert_eq!(options.profile(), Some(profile));
     let chunks = plan_chunks(123, 16_000 * 3600 + 7, &[], options).unwrap();
@@ -297,52 +297,6 @@ fn legacy_chunk_json_round_trip_does_not_add_boundary_provenance() {
     );
 }
 
-#[test]
-fn openai_file_size_splits_preserve_every_sample_and_guarded_pause_evidence() {
-    let start = sm(17) + 5;
-    let end = start + sm(360_000) + 7;
-    let whole = plan_chunks(
-        start,
-        end,
-        &[],
-        ChunkOptions::for_profile(AudioChunkProfile::OpenAiFile),
-    )
-    .unwrap()
-    .remove(0);
-    for pauses in [
-        vec![],
-        vec![pause(179_900, 180_100)],
-        vec![pause(179_500, 180_500)],
-        vec![pause(0, 1)],
-    ] {
-        let (left, right) = split_file_chunk(&whole, &pauses).unwrap();
-        assert_eq!(left.request_start_sample, start);
-        assert_eq!(left.request_end_sample, right.request_start_sample);
-        assert_eq!(right.request_end_sample, end);
-        assert_eq!(
-            total_request_samples(&[left.clone(), right.clone()]).unwrap(),
-            end - start
-        );
-        assert_eq!(right.boundary, BoundaryKind::EndOfSelection);
-        for chunk in [&left, &right] {
-            let evidence = chunk.boundary_provenance.as_ref().unwrap();
-            evidence.validate().unwrap();
-            let restored: AudioChunk =
-                serde_json::from_slice(&serde_json::to_vec(chunk).unwrap()).unwrap();
-            assert_eq!(&restored, chunk);
-        }
-        if let Some(pause) = left.boundary_provenance.as_ref().unwrap().supporting_pause {
-            assert!(left.core_end_sample - pause.start_sample >= 1600);
-            assert!(pause.end_sample - left.core_end_sample >= 1600);
-        } else {
-            assert_eq!(left.boundary, BoundaryKind::Forced);
-        }
-        let (a, b) = split_file_chunk(&left, &[]).unwrap();
-        assert_eq!(b.boundary, left.boundary);
-        assert_eq!(a.request_end_sample, b.request_start_sample);
-        assert_eq!(b.request_end_sample, right.request_start_sample);
-    }
-}
 #[test]
 fn silence_near_target_wins_over_fixed_cut() {
     let p = plan_chunks(

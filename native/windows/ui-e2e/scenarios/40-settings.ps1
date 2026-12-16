@@ -19,13 +19,7 @@ Complete-FileDialog -Cancel
 Click-Ui -Id model-discovery -Enabled
 Click-Ui -Id model-discovery-dismiss -Enabled -ViewportId settings-scroll
 Wait-UiGone -Id model-discovery-dismiss
-Click-Ui -Name OpenAI
-$null = Wait-Ui -Id settings-apiKey
-Click-Ui -Id model-discovery -Enabled
-Click-Ui -Id model-discovery-dismiss -Enabled -ViewportId settings-scroll
-Wait-UiGone -Id model-discovery-dismiss
-Click-Ui -Name 'Vertex AI'
-$null = Wait-Ui -Id vertex-credential-import -Enabled
+Click-Ui -Name 'gemini-3.5-transcribe' -Enabled -ViewportId settings-scroll
 Click-Ui -Id settings-tab-tools
 Click-Ui -Name 'Rescan PATH' -Enabled
 $null = Wait-Ui -Name 'Rescan PATH' -Enabled
@@ -39,8 +33,13 @@ $null = Wait-Ui -Id settings-learningLanguage
 Restart-UiApp
 $settings = (Get-Content (Join-Path $script:ProfileDir 'preferences.json') -Raw | ConvertFrom-Json).settings
 if ($settings.theme -ne 'light' -or $settings.motionPreference -ne 'reduce' -or
-    $settings.locale -ne 'en' -or $settings.activeProvider -ne 'vertex') {
-    throw 'Appearance, language or AI service selection did not survive a restart'
+    $settings.locale -ne 'en') {
+    throw 'Appearance or language did not survive a restart'
+}
+if ($settings.aiModels.transcription.modelId -ne 'gemini-3.5-transcribe' -or
+    $settings.aiModels.transcription.transcriptionMode -ne 'transcribe' -or
+    $settings.aiModels.translation.modelId -ne 'gemini-offline-fixture') {
+    throw 'The Vertex transcription selection or the independent translation model changed on restart'
 }
 if ($hasMainMedia -eq 'registered') {
     $null = Wait-Ui -Id 'study-*' -Name $script:MainTitle -Type Button

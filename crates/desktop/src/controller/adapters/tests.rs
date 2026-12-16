@@ -52,7 +52,7 @@ fn saves_valid_settings_without_discarding_incomplete_numeric_input() {
     fields.insert("replayContextMs".into(), "1.5".into());
     fields.insert(
         "modelInputs".into(),
-        r#"{"vertex:translation":{"maxOutputTokens":"-"}}"#.into(),
+        r#"{"translation":{"maxOutputTokens":"-"}}"#.into(),
     );
     let mut durable = fields.clone();
     durable.insert("baseRevision".into(), loaded.state.revision.clone());
@@ -80,7 +80,7 @@ fn saves_valid_settings_without_discarding_incomplete_numeric_input() {
     assert_eq!(retained.fields["retention"], "-");
     assert_eq!(
         retained.fields["modelInputs"],
-        r#"{"vertex:translation":{"maxOutputTokens":"-"}}"#
+        r#"{"translation":{"maxOutputTokens":"-"}}"#
     );
 }
 
@@ -88,7 +88,7 @@ fn saves_valid_settings_without_discarding_incomplete_numeric_input() {
 fn credential_only_changes_rebase_but_other_writers_do_not() {
     let (_directory, state) = profile();
     let loaded = load(&state, "settings", "default");
-    commands::models::remove_openai_api_key(&state).unwrap();
+    state.configure_vertex_credential_for_test().unwrap();
     assert_ne!(
         commands::models::get_settings_state(&state)
             .unwrap()

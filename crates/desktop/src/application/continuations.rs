@@ -9,8 +9,6 @@ use surtitle_core::AiModelPreference;
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct AiContinuation {
     #[serde(default)]
-    pub provider: surtitle_core::AiProvider,
-    #[serde(default)]
     pub ai_configuration_generation: u64,
     pub id: String,
     pub media_id: String,
@@ -65,25 +63,23 @@ impl AiContinuation {
             "Too many source subtitles"
         );
         ensure!(
-            self.model_inputs.len() <= 8
+            self.model_inputs.len() <= 4
                 && self.model_inputs.iter().all(|(purpose, fields)| {
-                    purpose.split_once(':').is_some_and(|(provider, purpose)| {
-                        ["vertex", "openai"].contains(&provider)
-                            && ["transcription", "translation", "explanation", "vocabulary"]
-                                .contains(&purpose)
-                    }) && fields.iter().all(|(key, value)| {
-                        [
-                            "enabled",
-                            "modelId",
-                            "transcriptionMode",
-                            "maxOutputTokens",
-                            "recommendedOutputTokens",
-                            "thinkingLevel",
-                            "thinkingBudget",
-                        ]
-                        .contains(&key.as_str())
-                            && value.len() <= 4096
-                    })
+                    ["transcription", "translation", "explanation", "vocabulary"]
+                        .contains(&purpose.as_str())
+                        && fields.iter().all(|(key, value)| {
+                            [
+                                "enabled",
+                                "modelId",
+                                "transcriptionMode",
+                                "maxOutputTokens",
+                                "recommendedOutputTokens",
+                                "thinkingLevel",
+                                "thinkingBudget",
+                            ]
+                            .contains(&key.as_str())
+                                && value.len() <= 4096
+                        })
                 }),
             "Invalid unfinished model input"
         );
@@ -167,7 +163,6 @@ mod tests {
         let path = d.path().join("preferences.json");
         let p = super::super::PreferencesStore::open(path.clone()).unwrap();
         let mut item = AiContinuation {
-            provider: surtitle_core::AiProvider::Vertex,
             ai_configuration_generation: 0,
             id: "resume".into(),
             media_id: "media".into(),
@@ -186,7 +181,7 @@ mod tests {
             updated_at_ms: 1,
         };
         item.model_inputs.insert(
-            "vertex:transcription".into(),
+            "transcription".into(),
             [
                 ("enabled".into(), "true".into()),
                 ("maxOutputTokens".into(), "4096.".into()),
@@ -198,14 +193,14 @@ mod tests {
         let mut private = item.clone();
         private
             .model_inputs
-            .get_mut("vertex:transcription")
+            .get_mut("transcription")
             .unwrap()
             .insert("credentialId".into(), "private".into());
         assert!(private.validate().is_err());
         let mut oversized = item.clone();
         oversized
             .model_inputs
-            .get_mut("vertex:transcription")
+            .get_mut("transcription")
             .unwrap()
             .insert("modelId".into(), "x".repeat(4097));
         assert!(oversized.validate().is_err());
@@ -219,7 +214,7 @@ mod tests {
             serde_json::to_value(&reopened.read().unwrap().ai_continuations["resume"]).unwrap();
         assert_eq!(serialized["end"], "00:36:34.474");
         assert_eq!(
-            serialized["modelInputs"]["vertex:transcription"]["maxOutputTokens"],
+            serialized["modelInputs"]["transcription"]["maxOutputTokens"],
             "4096."
         );
         assert!(serialized["models"].as_object().unwrap().is_empty());

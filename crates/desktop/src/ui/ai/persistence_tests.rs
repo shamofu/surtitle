@@ -304,7 +304,7 @@ fn continuation_discard_drains_latest_raw_and_retires_only_its_original_writer()
     let value:AiContinuation=serde_json::from_value(serde_json::json!({
         "id":"request","mediaId":"media","kind":"vocabulary","start":"00:","end":"1.","wholeMedia":false,
         "focusTerm":"unfinished focus","preparationId":null,"quoteId":null,
-        "modelInputs":{"vertex:vocabulary":{"enabled":"true","maxOutputTokens":"1.","thinkingBudget":"-"}}
+        "modelInputs":{"vocabulary":{"enabled":"true","maxOutputTokens":"1.","thinkingBudget":"-"}}
     })).unwrap();
     let lease = store.continuation_epoch(&value.id);
     store.continuation(value.clone(), lease).unwrap();
@@ -316,10 +316,7 @@ fn continuation_discard_drains_latest_raw_and_retires_only_its_original_writer()
     // A list/open reader has captured this exact value, but its UI delivery is delayed.
     let delayed_read_epoch = store.continuation_read_epoch();
     let delayed_read = saved.clone();
-    assert_eq!(
-        saved[0].model_inputs["vertex:vocabulary"]["maxOutputTokens"],
-        "1."
-    );
+    assert_eq!(saved[0].model_inputs["vocabulary"]["maxOutputTokens"], "1.");
     commands::continuations::discard_ai_continuation(&store.backend.state, value.id.clone())
         .unwrap();
     store.retire_continuation(&value.id).unwrap();

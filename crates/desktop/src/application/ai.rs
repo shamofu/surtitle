@@ -16,7 +16,7 @@ pub struct AppSnapshot {
     pub(crate) settings: surtitle_core::AppSettings,
     pub(crate) jobs: Vec<JobSummary>,
     pub(crate) prepared_requests: Vec<PreparedRequest>,
-    pub(crate) usage: std::collections::BTreeMap<surtitle_core::AiProvider, ProviderUsageSummary>,
+    pub(crate) usage: ProviderUsageSummary,
 }
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -39,7 +39,6 @@ pub(crate) enum JobResultState {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct JobSummary {
-    pub(crate) provider: surtitle_core::AiProvider,
     pub(crate) id: String,
     pub(crate) media_id: Option<String>,
     pub(crate) kind: String,
@@ -72,7 +71,7 @@ pub(crate) struct TranscriptionRangeSummary {
     pub(crate) end_ms: u64,
     pub(crate) state: String,
 }
-#[derive(Serialize)]
+#[derive(Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProviderUsageSummary {
     pub(crate) totals: UsageTotals,
@@ -97,8 +96,6 @@ pub struct UnknownAttemptSummary {
 #[serde(rename_all = "camelCase")]
 pub struct QuoteRequest {
     #[serde(default)]
-    pub(crate) provider: Option<surtitle_core::AiProvider>,
-    #[serde(default)]
     pub(crate) ai_configuration_generation: Option<u64>,
     #[serde(default)]
     pub(crate) source_cue_ids: Vec<String>,
@@ -117,7 +114,6 @@ pub struct AiQuote {
     pub(crate) approved_scope: Option<ApprovedQuoteScope>,
     pub(crate) translation_target: Option<String>,
     pub(crate) ai_configuration_generation: u64,
-    pub(crate) provider: surtitle_core::AiProvider,
     pub(crate) id: String,
     pub(crate) media_id: String,
     pub(crate) kind: String,
@@ -199,7 +195,6 @@ pub struct VocabularyCandidate {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PreparationSummary {
-    pub(crate) provider: surtitle_core::AiProvider,
     pub(crate) ai_configuration_generation: u64,
     pub(crate) compatible: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
