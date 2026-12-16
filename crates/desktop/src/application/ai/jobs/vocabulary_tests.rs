@@ -269,7 +269,7 @@ async fn translation_quote_ignores_focus_term_skips_unusable_and_unblocks_via_re
     .unwrap();
     assert!(translation_quote.can_approve);
     assert_eq!(translation_quote.skipped_unusable_cues, 1);
-    assert_eq!(translation_quote.target_cue_count, 41);
+    assert_eq!(translation_quote.subtitles.targets.unwrap().count, 41);
     assert!(translation_quote.request_count >= 3);
 
     // Create an unknown attempt, verify blocking, then acknowledge all inline.

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Form projections preserve incomplete input separately from typed preferences.
+use super::thinking::ThinkingAdjustment;
 use crate::application::models::recommended_tokens;
 use crate::controller::editing::EditFields;
 use serde_json::{Map, Value};
@@ -93,12 +94,13 @@ pub fn model_patch(
     purpose: &str,
     key: &str,
     raw: &str,
-) -> Result<EditFields, String> {
+) -> Result<(EditFields, ThinkingAdjustment), String> {
     let mut values = models(fields)?;
     let configured = values.contains_key(purpose);
     let mut value = values.remove(purpose).unwrap_or_else(empty_model);
     let mut all = inputs(fields)?;
     let mut input = input_draft(&all, purpose);
+    let mut adjustment = ThinkingAdjustment::default();
     match key {
         "modelId" => {
             value.model_id = raw.into();
@@ -110,12 +112,10 @@ pub fn model_patch(
                     value.transcription_mode = "subtitles".into();
                 }
             }
-            if lower.starts_with("gemini-4-") {
-                value.thinking_budget = None;
+            adjustment =
+                ThinkingAdjustment::normalize(&mut value, input.contains_key("thinkingBudget"));
+            if adjustment.clear_budget {
                 input.remove("thinkingBudget");
-                if value.thinking_level.as_deref() == Some("MINIMAL") {
-                    value.thinking_level = Some("LOW".into());
-                }
             }
         }
         "maxOutputTokens" => {
@@ -157,7 +157,7 @@ pub fn model_patch(
         values.insert(purpose.into(), value);
     }
     all.insert(purpose.into(), Value::Object(input));
-    Ok(EditFields::from([
+    let patch = EditFields::from([
         (
             "aiModels".into(),
             serde_json::to_string(&values).map_err(|error| error.to_string())?,
@@ -166,7 +166,8 @@ pub fn model_patch(
             "modelInputs".into(),
             serde_json::to_string(&all).map_err(|error| error.to_string())?,
         ),
-    ]))
+    ]);
+    Ok((patch, adjustment))
 }
 pub fn field_error(name: &str, raw: &str) -> Option<(&'static str, &'static str)> {
     if name == "retentionInput" && number(raw).is_none_or(|value| !(70.0..=97.0).contains(&value)) {
@@ -251,7 +252,7 @@ mod tests {
     fn model_switches_refresh_only_recommended_limits() {
         let mut fields = EditFields::new();
         let mut change = |key: &str, raw: &str| {
-            fields.extend(model_patch(&fields, "transcription", key, raw).unwrap());
+            fields.extend(model_patch(&fields, "transcription", key, raw).unwrap().0);
             model(&fields, "transcription")
         };
         assert_eq!(
@@ -271,8 +272,16 @@ mod tests {
     #[test]
     fn model_token_draft_survives_partial_edit_without_mutating_the_last_valid_limit() {
         let mut fields = EditFields::new();
-        fields.extend(model_patch(&fields, "translation", "maxOutputTokens", "1234").unwrap());
-        fields.extend(model_patch(&fields, "translation", "maxOutputTokens", "-").unwrap());
+        fields.extend(
+            model_patch(&fields, "translation", "maxOutputTokens", "1234")
+                .unwrap()
+                .0,
+        );
+        fields.extend(
+            model_patch(&fields, "translation", "maxOutputTokens", "-")
+                .unwrap()
+                .0,
+        );
         assert_eq!(model(&fields, "translation").max_output_tokens, 1234);
         let input: serde_json::Value = serde_json::from_str(&fields["modelInputs"]).unwrap();
         assert_eq!(input["translation"]["maxOutputTokens"], "-");
@@ -280,7 +289,7 @@ mod tests {
 
     #[test]
     fn invalid_input_for_an_unconfigured_model_does_not_create_a_configuration() {
-        let fields =
+        let (fields, _) =
             model_patch(&EditFields::new(), "translation", "maxOutputTokens", "-").unwrap();
         let models: serde_json::Value = serde_json::from_str(&fields["aiModels"]).unwrap();
         assert!(models.as_object().unwrap().is_empty());
@@ -291,14 +300,34 @@ mod tests {
     #[test]
     fn gemini_4_model_selection_updates_transcription_mode_and_clears_unsupported_thinking() {
         let mut fields = EditFields::new();
-        fields
-            .extend(model_patch(&fields, "transcription", "modelId", "gemini-4-hydrogen").unwrap());
+        fields.extend(
+            model_patch(&fields, "transcription", "modelId", "gemini-4-hydrogen")
+                .unwrap()
+                .0,
+        );
         assert_eq!(
             model(&fields, "transcription").transcription_mode,
             "subtitles"
         );
-        fields.extend(model_patch(&fields, "explanation", "thinkingMode", "budget").unwrap());
-        fields.extend(model_patch(&fields, "explanation", "modelId", "gemini-4-argon").unwrap());
+        fields.extend(
+            model_patch(&fields, "explanation", "thinkingMode", "budget")
+                .unwrap()
+                .0,
+        );
+        fields.extend(
+            model_patch(&fields, "explanation", "thinkingBudget", "-")
+                .unwrap()
+                .0,
+        );
+        let (patch, adjustment) =
+            model_patch(&fields, "explanation", "modelId", "gemini-4-argon").unwrap();
+        fields.extend(patch);
+        assert!(adjustment.notice().is_some());
+        assert!(
+            inputs(&fields).unwrap()["explanation"]
+                .get("thinkingBudget")
+                .is_none()
+        );
         assert_eq!(model(&fields, "explanation").thinking_budget, None);
         let recommended = recommended_vertex_models_patch(&fields).unwrap();
         assert_eq!(

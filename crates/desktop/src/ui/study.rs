@@ -39,7 +39,9 @@ use std::{
 };
 use surtitle_core::SubtitleSegment;
 
+mod capture;
 mod controls;
+use capture::{Captures, SaveStyle};
 mod panels;
 pub(super) use controls::popover_occlusion_probe;
 use controls::{PendingControl, WheelSteps};
@@ -169,9 +171,7 @@ pub(crate) struct StudyView {
     segments_loaded: bool,
     applied_scroll_target: Option<super::session::StudyTarget>,
     load_succeeded: bool,
-    capturing: bool,
-    captured: Option<surtitle_core::EditorDraftVersion>,
-    already_captured: bool,
+    captures: Captures,
     embedded_ai: Option<Entity<super::ai::AiView>>,
     extracting_subtitles: bool,
     embedded_tracks: Option<(String, Vec<crate::application::media_tools::MediaStream>)>,
@@ -189,7 +189,6 @@ pub(crate) struct StudyView {
     candidates: Vec<BoundCandidate>,
     candidates_loading: bool,
     candidates_error: Option<String>,
-    candidate_busy: bool,
     rate_footprint: Arc<std::sync::Mutex<Option<crate::player::SurfaceRect>>>,
     settings_footprint: Arc<std::sync::Mutex<Option<crate::player::SurfaceRect>>>,
     shortcuts_footprint: Arc<std::sync::Mutex<Option<crate::player::SurfaceRect>>>,
@@ -372,6 +371,9 @@ impl StudyView {
                         }
                     }
                     UiEvent::Snapshot => {
+                        if let Some(snapshot) = this.session.read(cx).snapshot.as_deref() {
+                            this.captures.sync(&this.media_id, snapshot);
+                        }
                         let placeholder =
                             this.session.read(cx).text("字幕を検索", "Search subtitles");
                         this.search.update(cx, |search, cx| {
@@ -439,9 +441,7 @@ impl StudyView {
             segments_loaded: false,
             applied_scroll_target: None,
             load_succeeded: false,
-            capturing: false,
-            captured: None,
-            already_captured: false,
+            captures: Captures::default(),
             embedded_ai: None,
             extracting_subtitles: false,
             embedded_tracks: None,
@@ -468,7 +468,6 @@ impl StudyView {
             candidates: vec![],
             candidates_loading: false,
             candidates_error: None,
-            candidate_busy: false,
             rate_footprint: Default::default(),
             settings_footprint: Default::default(),
             shortcuts_footprint: Default::default(),
@@ -494,6 +493,9 @@ impl StudyView {
                 search_events,
             ],
         };
+        if let Some(snapshot) = this.session.read(cx).snapshot.as_deref() {
+            this.captures.sync(&this.media_id, snapshot);
+        }
         this.load_media(cx);
         this.refresh(cx);
         this.refresh_candidates(cx);
@@ -700,6 +702,7 @@ impl StudyView {
             next.iter()
                 .map(|index| Some(self.cue_focus[*index].row.clone())),
         );
+        self.captures.close_menu();
         self.visible = Arc::new(next);
         self.list.scroll_to(anchor.unwrap_or_default());
     }
@@ -1193,6 +1196,13 @@ impl StudyView {
             .filter(|cue| cue.text.contains(&text))
             .map(|cue| (cue.clone(), text))
     }
+    fn clear_cue_selection(&mut self, window: &mut Window, cx: &mut gpui_kit::App) {
+        Arc::make_mut(&mut self.selected).clear();
+        self.selection_anchor = None;
+        self.begin_text_selection(None);
+        gpui_kit::base::TextSelection::clear(window, cx);
+    }
+
     fn begin_text_selection(&mut self, id: Option<String>) {
         self.selection_source = id;
         self.retained_selection = None;
@@ -1209,23 +1219,22 @@ impl StudyView {
         window: &mut Window,
         cx: &mut gpui_kit::App,
     ) -> (Vec<SubtitleSegment>, Option<String>) {
-        let current = self.current_caption(cx);
-        let selected: Vec<_> = if self.selected.is_empty() {
-            current.into_iter().collect()
+        if let Some((cue, term)) = self.selected_text(window, cx) {
+            return (vec![cue], Some(term));
+        }
+        let cues = if self.selected.is_empty() {
+            self.current_caption(cx)
+                .and_then(|i| self.segments.get(i))
+                .cloned()
+                .into_iter()
+                .collect()
         } else {
-            self.selected.iter().copied().collect()
+            self.selected
+                .iter()
+                .filter_map(|i| self.segments.get(*i).cloned())
+                .collect()
         };
-        let mut cues: Vec<_> = selected
-            .into_iter()
-            .filter_map(|index| self.segments.get(index).cloned())
-            .collect();
-        let term = if let Some((cue, text)) = self.selected_text(window, cx) {
-            cues = vec![cue];
-            Some(text)
-        } else {
-            None
-        };
-        (cues, term)
+        (cues, None)
     }
     fn edit_source(&mut self, kind: &str, window: &mut Window, cx: &mut Context<Self>) {
         if self.sources.read(cx).frozen() {
@@ -1243,91 +1252,6 @@ impl StudyView {
             self.error = Some(error.to_string());
             cx.notify();
         }
-    }
-    fn capture_phrase(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (cues, term) = self.phrase_selection(window, cx);
-        self.capture(cues, term, cx);
-    }
-
-    fn capture(
-        &mut self,
-        cues: Vec<SubtitleSegment>,
-        term: Option<String>,
-        cx: &mut Context<Self>,
-    ) {
-        if self.capturing || self.sources.read(cx).frozen() || cues.is_empty() {
-            return;
-        }
-        let backend = self.session.read(cx).backend.clone();
-        let state = backend.state.clone();
-        self.capturing = true;
-        run(
-            &backend,
-            cx,
-            async move {
-                tokio::task::spawn_blocking(move || {
-                    commands::editor_drafts::capture_candidate(&state, cues, term)
-                })
-                .await
-                .map_err(|error| error.to_string())?
-            },
-            |this, result, cx| {
-                this.capturing = false;
-                match result {
-                    Ok(result) => this.candidate_saved(result),
-                    Err(error) => this.error = Some(error),
-                }
-                cx.notify();
-            },
-        );
-    }
-
-    fn candidate_saved(&mut self, result: surtitle_core::CaptureResult) {
-        let surtitle_core::CaptureResult::Candidate { view, created } = result else {
-            self.already_captured = true;
-            self.captured = None;
-            self.error = None;
-            return;
-        };
-        self.already_captured = !created;
-        self.captured = created.then_some(surtitle_core::EditorDraftVersion {
-            id: view.draft.id,
-            version: view.draft.version,
-        });
-        self.error = None;
-    }
-
-    fn undo_capture(&mut self, cx: &mut Context<Self>) {
-        if self.capturing || self.sources.read(cx).frozen() {
-            return;
-        }
-        let Some(reference) = self.captured.clone() else {
-            return;
-        };
-        let backend = self.session.read(cx).backend.clone();
-        let state = backend.state.clone();
-        self.capturing = true;
-        run(
-            &backend,
-            cx,
-            async move {
-                tokio::task::spawn_blocking(move || {
-                    commands::editor_drafts::delete_editor_draft(&state, reference)
-                })
-                .await
-                .map_err(|error| error.to_string())?
-            },
-            |this, result, _| {
-                this.capturing = false;
-                match result {
-                    Ok(()) => {
-                        this.captured = None;
-                        this.error = None;
-                    }
-                    Err(error) => this.error = Some(error),
-                }
-            },
-        );
     }
     fn current_caption(&self, cx: &gpui_kit::App) -> Option<usize> {
         let session = self.session.read(cx);
@@ -1465,12 +1389,13 @@ impl Render for StudyView {
             window,
             cx,
         );
+        if resized || self.companion_visible != subtitle_panel {
+            self.captures.close_menu();
+        }
         if self.companion_visible && !subtitle_panel {
             // Fullscreen can hide the panel independently of its toggle. Retire
             // its copy selection and focus before removing its controls.
-            self.retained_selection = None;
-            self.clear_retained_after_up = false;
-            gpui_kit::base::TextSelection::clear(window, cx);
+            self.clear_cue_selection(window, cx);
             if self.companion_has_focus(window, cx) {
                 self.focus.focus(window, cx);
             }
@@ -1530,6 +1455,7 @@ impl Render for StudyView {
         let settings_footprint = self.settings_footprint.clone();
         let shortcuts_footprint = self.shortcuts_footprint.clone();
         let notifications_footprint = self.notifications_footprint.clone();
+        let saved_footprint = self.captures.footprint.clone();
         let show_surface = self.playback_ready(cx);
         let video = div()
             .relative()
@@ -1560,6 +1486,7 @@ impl Render for StudyView {
                             &settings_footprint,
                             &shortcuts_footprint,
                             &notifications_footprint,
+                            &saved_footprint,
                         ] {
                             if let Some(rect) = footprint.lock().unwrap().clone() {
                                 occlusions.push(crate::player::SurfaceOcclusion {
@@ -1733,6 +1660,19 @@ impl Render for StudyView {
             .and_then(|cue| cue.translation.clone())
             .unwrap_or_default();
         let selected = self.selected.clone();
+        let captures = &self.captures;
+        let text_selection = self.selected_text(window, cx);
+        let selected_target = if let Some((cue, term)) = &text_selection {
+            captures.target([cue], Some(term))
+        } else {
+            captures.target(selected.iter().filter_map(|i| self.segments.get(*i)), None)
+        };
+        let caption_target = selected_target
+            .clone()
+            .or_else(|| captures.target(caption.iter(), None));
+        self.captures
+            .sync_menu(caption_target.as_ref(), &self.visible, &self.list);
+        let captures = self.captures.clone();
         let show_translations = self.show_translation;
         let frozen = self.sources.read(cx).frozen();
         let segments = self.segments.clone();
@@ -1784,6 +1724,31 @@ impl Render for StudyView {
                 let selection_id = id.clone();
                 let is_current = current == Some(index);
                 let is_selected = selected.contains(&index);
+                let save_selection = text_selection.as_ref().map_or(is_selected, |(source, _)| source.id == cue.id);
+                let single;
+                let row_target = if save_selection {
+                    selected_target.as_ref()
+                } else {
+                    single = captures.target([cue], None);
+                    single.as_ref()
+                };
+                let row_save = icon_button(
+                    format!("cue-save-{}", cue.id),
+                    IconName::BookmarkPlus,
+                    t("候補に残す", "Save as candidate"),
+                )
+                .w(px(28.))
+                .h(px(28.))
+                .on_click(move |_, window, cx| {
+                    let _ = save_view.update(cx, |this, cx| {
+                        if !save_selection {
+                            this.clear_cue_selection(window, cx);
+                            Arc::make_mut(&mut this.selected).insert(index);
+                            this.selection_anchor = Some(index);
+                        }
+                        this.capture_phrase(window, cx);
+                    });
+                });
                 let target_bg = if is_selected {
                     cx.theme().accent
                 } else if is_current {
@@ -2130,32 +2095,14 @@ impl Render for StudyView {
                                                         });
                                                     }),
                                                 )
-                                                .child(
-                                                    icon_button(
-                                                        format!("cue-save-{}", cue.id),
-                                                        IconName::BookmarkPlus,
-                                                        t(
-                                                            "候補に残す",
-                                                            "Save as candidate",
-                                                        ),
-                                                    )
-                                                    .w(px(28.))
-                                                    .h(px(28.))
-                                                    .disabled(frozen)
-                                                    .on_click(
-                                                        move |_, window, cx| {
-                                                            let _ = save_view.update(cx, |this, cx| {
-                                                                if !this.selected.contains(&index) {
-                                                                    Arc::make_mut(&mut this.selected).clear();
-                                                                    Arc::make_mut(&mut this.selected).insert(index);
-                                                                    this.selection_anchor =
-                                                                        Some(index);
-                                                                }
-                                                                this.capture_phrase(window, cx);
-                                                            });
-                                                        },
-                                                    ),
-                                                )
+                                                .child(captures.button(
+                                                    row_save,
+                                                    row_target,
+                                                    SaveStyle::Row(index),
+                                                    view.clone(),
+                                                    japanese,
+                                                    frozen,
+                                                ))
                                                 .child(
                                                     icon_button(
                                                         format!("cue-more-{}", cue.id),
@@ -2558,6 +2505,13 @@ impl Render for StudyView {
                 "transcript-selection-bar-reveal",
                 (!self.selected.is_empty()).then(|| {
                     let count = self.selected.len();
+                    let hidden = self.selected.iter().filter(|i| self.visible.binary_search(i).is_err()).count();
+                    let count_label = match (japanese, hidden) {
+                        (true, 0) => format!("{count} 件選択中"),
+                        (true, _) => format!("{count} 件選択中（非表示 {hidden} 件）"),
+                        (false, 0) => format!("{count} selected"),
+                        (false, _) => format!("{count} selected ({hidden} hidden)"),
+                    };
                     row()
                         .id("transcript-selection-bar")
                         .test_support()
@@ -2572,20 +2526,18 @@ impl Render for StudyView {
                             div()
                                 .text_size(px(TEXT_CAPTION))
                                 .font_features(tabular_numbers())
-                                .child(if japanese {
-                                    format!("{count} 件選択中")
-                                } else {
-                                    format!("{count} selected")
-                                }),
+                                .id("cue-selection-count")
+                                .test_support()
+                                .child(count_label.clone())
+                                .test_text(count_label),
                         )
                         .child(
                             compact_button("clear-cue-selection")
                                 .ghost()
                                 .h(px(26.))
                                 .label(t("選択解除", "Clear selection"))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    Arc::make_mut(&mut this.selected).clear();
-                                    this.selection_anchor = None;
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.clear_cue_selection(window, cx);
                                     cx.notify();
                                 })),
                         )
@@ -3070,7 +3022,7 @@ impl Render for StudyView {
                                                         "Explore meaning (M)",
                                                     ))
                                                     .disabled(
-                                                        caption.is_none()
+                                                        caption_target.is_none()
                                                             || self.sources.read(cx).frozen(),
                                                     )
                                                     .on_click(cx.listener(
@@ -3079,27 +3031,22 @@ impl Render for StudyView {
                                                         },
                                                     )),
                                             )
-                                            .child(
+                                            .child(self.captures.button(
                                                 button("save-phrase")
+                                                    .accessibility_id("save-phrase")
                                                     .primary()
-                                                    .icon(IconName::BookmarkPlus)
-                                                    .label(if scroll_watch { t("候補に残す", "Save candidate") } else { t("候補に残す", "Save as candidate") })
-                                                    .accessibility_label(t("候補に残す", "Save as candidate"))
                                                     .when(scroll_watch, |button| button.h(px(32.)).px(px(9.)))
                                                     .tooltip(t(
                                                         "字幕や選んだ語句を候補に残す (S)",
                                                         "Save the subtitle or selected words as a candidate (S)",
                                                     ))
-                                                    .disabled(
-                                                        caption.is_none()
-                                                            || self.sources.read(cx).frozen(),
-                                                    )
-                                                    .on_click(cx.listener(
-                                                        |this, _, window, cx| {
-                                                            this.capture_phrase(window, cx)
-                                                        },
-                                                    )),
-                                            ),
+                                                    .on_click(cx.listener(|this, _, window, cx| this.capture_phrase(window, cx))),
+                                                caption_target.as_ref(),
+                                                SaveStyle::Caption(scroll_watch),
+                                                cx.weak_entity(),
+                                                japanese,
+                                                frozen,
+                                            )),
                                     ),
                             )
                             .when(translation_progress > 0., |body| {
@@ -3286,6 +3233,7 @@ impl Render for StudyView {
                         && !this.rate_open
                         && !this.settings_open
                         && !this.shortcuts_open
+                        && !this.captures.menu_open()
                         && !this.search.read(cx).focus_handle(cx).is_focused(window)
                     {
                         this.control("fullscreen", Some(0.), cx);
@@ -3300,6 +3248,7 @@ impl Render for StudyView {
                         && !this.rate_open
                         && !this.settings_open
                         && !this.shortcuts_open
+                        && !this.captures.menu_open()
                         && gpui_kit::base::active_focus_trap(window, cx).is_none()
                     {
                         use gpui_kit::EntityInputHandler;
@@ -3372,19 +3321,17 @@ impl Render for StudyView {
                             cx.notify();
                         }
                         "m" if !event.is_held => {
-                            if this.current_caption(cx).is_some() || !this.selected.is_empty() {
+                            if this.selected_text(window, cx).is_some() || !this.selected.is_empty() || this.current_caption(cx).is_some() {
                                 this.open_meaning(window, cx);
                             } else {
                                 return;
                             }
                         }
                         "s" if !event.is_held => {
-                            if this.current_caption(cx).is_some() || !this.selected.is_empty() {
-                                if this.companion_open && this.companion_tab == CompanionTab::Meaning {
-                                    this.edit_meaning("phrase", cx);
-                                } else {
-                                    this.capture_phrase(window, cx);
-                                }
+                            if this.companion_visible && this.companion_tab == CompanionTab::Meaning {
+                                this.edit_meaning("phrase", cx);
+                            } else if this.selected_text(window, cx).is_some() || !this.selected.is_empty() || this.current_caption(cx).is_some() {
+                                this.capture_phrase(window, cx);
                             } else {
                                 return;
                             }
@@ -3504,51 +3451,6 @@ impl Render for StudyView {
                 .child(button("confirm-ai-source").primary().label(t("選択した字幕を使う","Use selected subtitles")).disabled(self.selected.is_empty()||self.sources.read(cx).frozen()).on_click(cx.listener(|this,_,_,cx|this.confirm_ai_source(cx))))
                 .child(button("cancel-ai-rebind").label(t("選び直しを終了","Cancel reselection")).on_click(cx.listener(|this,_,_,cx|{this.rebind_request=None;cx.notify();})))))
             .when(!short || self.activity_visible, |body| body.child(heading.take().unwrap()))
-            .children(motion_controls::collapsible_reveal(
-                "study-captured-bar-reveal",
-                (self.captured.is_some() || self.already_captured).then(|| {
-                    row()
-                        .flex_none()
-                        .flex_wrap()
-                        .gap_2()
-                        .when(scroll_watch, |row| {
-                            reveal_focused_controls(
-                                row,
-                                "watch-focus-feedback",
-                                &self.watch_scroll,
-                                window,
-                                cx,
-                            )
-                        })
-                        .child(muted(if self.already_captured {
-                            t("保存済み", "Already saved")
-                        } else {
-                            t("候補に残しました", "Candidate saved")
-                        }))
-                        .child(
-                            compact_button("open-candidate-notebook")
-                                .ghost()
-                                .label(t("学習ノートを開く (B)", "Open notebook (B)"))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.session.update(cx, |session, cx| {
-                                        session.navigate(super::session::Route::Cards, cx)
-                                    })
-                                })),
-                        )
-                        .when(self.captured.is_some(), |actions| {
-                            actions.child(
-                                compact_button("undo-save-candidate")
-                                    .label(t("取り消す", "Undo"))
-                                    .disabled(self.capturing || self.sources.read(cx).frozen())
-                                    .on_click(cx.listener(|this, _, _, cx| this.undo_capture(cx))),
-                            )
-                        })
-                        .into_any_element()
-                }),
-                resized,
-                window,
-                cx,
-            ))
             .when(narrow && !self.activity_visible, |body| body.child(row().flex_none().items_center().gap_2()
                 .when(viewport_w < 720., |row| row.flex_wrap())
                 .when(scroll_watch, |row| reveal_focused_controls(row, "watch-focus-tabs", &self.watch_scroll, window, cx))

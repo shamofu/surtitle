@@ -324,7 +324,7 @@ mod approval_tests {
 
             location: "global".into(),
             apply_policy: surtitle_ai::TranscriptApplyPolicy::Manual,
-            target_cue_count: 1,
+            subtitles: Default::default(),
             skipped_unusable_cues: 0,
         }
     }

@@ -68,9 +68,19 @@ function Test-UiTranscription {
     # visible Watch tab to read the actual synchronized caption.
     $watchTab = Find-Ui -Name 'Watch' -Type Button
     if ($watchTab) { Click-Ui -Element $watchTab }
-    $null = Wait-Ui -Id 'caption-accessible-text' -Name 'Mock subtitle 1.'
-    Click-Ui -Name 'Save as candidate' -Type Button
+    $caption = Wait-Ui -Id 'caption-accessible-text' -Name 'Mock subtitle 1.'
+    $bounds = $caption.Current.BoundingRectangle
+    Click-Ui -Id save-phrase -Name 'Save as candidate' -Type Button
+    $saved = Wait-Ui -Id save-phrase -Name Saved -Type Button -Enabled
+    $caption = Wait-Ui -Id 'caption-accessible-text' -Name 'Mock subtitle 1.'
+    if (!$bounds.Equals($caption.Current.BoundingRectangle)) {
+        throw 'Saving a candidate moved the subtitle.'
+    }
+    Click-Ui -Element $saved
     $null = Wait-Ui -Name 'Open notebook (B)' -Type Button -Enabled
+    $null = Wait-Ui -Name Undo -Type Button -Enabled
+    Send-UiKeys '{ESC}'
+    Wait-UiGone -Name 'Open notebook (B)' -Type Button
 }
 
 function Open-UiFixtureManagement {

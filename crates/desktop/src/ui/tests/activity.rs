@@ -716,6 +716,166 @@ fn first_open_transcription_offers_approval_when_duration_arrives(cx: &mut TestA
 }
 
 #[gpui_kit::test]
+fn restored_gemini_4_override_is_ready_before_opening_request_options(cx: &mut TestAppContext) {
+    let harness = Harness::open(cx);
+    crate::application::ai::fixtures::configure_offline_translation(&harness.state).unwrap();
+    harness.update(cx, |root, _, cx| {
+        root.session.update(cx, |s, cx| s.refresh(cx))
+    });
+    harness.wait(cx, "offline configuration", |root, app| {
+        root.session
+            .read(app)
+            .snapshot
+            .as_ref()
+            .unwrap()
+            .settings
+            .credential_configured
+    });
+    let generation = harness
+        .state
+        .settings()
+        .unwrap()
+        .ai_configuration_generation;
+    let cues = commands::subtitles::list_segments(&harness.state, "ui-media".into()).unwrap();
+    let snapshot = commands::ai::get_app_snapshot(&harness.state).unwrap();
+    let media = snapshot.media.iter().find(|m| m.id == "ui-media").unwrap();
+    let signature = serde_json::to_string(&(
+        &media.path,
+        media.audio_stream_index,
+        &media.learning_language,
+        &media.explanation_language,
+    ))
+    .unwrap();
+    let draft = serde_json::from_value(serde_json::json!({
+        "id": "gemini-4-draft", "mediaId": "ui-media", "kind": "translate",
+        "start": "00:00", "end": "00:00.900", "wholeMedia": false, "focusTerm": "",
+        "aiConfigurationGeneration": generation,
+        "sourceMediaSignature": signature,
+        "sourceCueIds": ["ui-cue"], "sourceRevision": serde_json::to_string(&cues).unwrap(),
+        "modelInputs": { "translation": {
+            "enabled": "true", "modelId": "gemini-4-neon", "transcriptionMode": "subtitles",
+            "maxOutputTokens": "4096", "thinkingLevel": "minimal", "thinkingBudget": "-"
+        }}
+    }))
+    .unwrap();
+    commands::continuations::save_ai_continuation(&harness.state, draft).unwrap();
+    harness.update(cx, |root, window, cx| {
+        root.ai.update(cx, |view, cx| {
+            view.open_continuation("gemini-4-draft".into(), window, cx)
+        })
+    });
+    harness.wait_window(cx, harness.window, "restored request", |window| {
+        window.try_find("ai-request-options").is_some()
+    });
+    harness.wait_window(
+        cx,
+        harness.window,
+        "offline quote from the restored override",
+        |window| {
+            window.try_find("approve-ai-quote").is_some()
+                && window.try_find("override-request-model").is_none()
+                && window
+                    .try_find("model-thinking-adjustment")
+                    .is_some_and(|notice| notice.visible())
+        },
+    );
+    harness.wait(cx, "persisted normalized override", |_, _| {
+        commands::continuations::list_ai_continuations(&harness.state)
+            .unwrap()
+            .iter()
+            .any(|flow| flow.id == "gemini-4-draft" && flow.quote_id.is_some())
+    });
+    let saved = commands::continuations::list_ai_continuations(&harness.state)
+        .unwrap()
+        .into_iter()
+        .find(|flow| flow.id == "gemini-4-draft")
+        .unwrap();
+    let raw = &saved.model_inputs["translation"];
+    assert_eq!(raw["thinkingLevel"], "LOW");
+    assert!(raw.get("thinkingBudget").is_none_or(String::is_empty));
+    let model = &saved.models["translation"];
+    assert_eq!(model.model_id, "gemini-4-neon");
+    assert_eq!(model.max_output_tokens, 4096);
+    assert_eq!(model.thinking_level.as_deref(), Some("LOW"));
+    assert_eq!(model.thinking_budget, None);
+    assert!(
+        commands::ai::get_app_snapshot(&harness.state)
+            .unwrap()
+            .jobs
+            .is_empty()
+    );
+    harness.close(cx);
+}
+
+#[gpui_kit::test]
+fn typing_a_gemini_4_id_clears_the_hidden_budget_and_keeps_focus(cx: &mut TestAppContext) {
+    let harness = Harness::open(cx);
+    cx.simulate_window_resize(harness.window, size(px(1600.), px(1500.)));
+    harness.update(cx, |root, window, cx| {
+        root.ai.update(cx, |view, cx| {
+            view.open_continuation("ui-flow".into(), window, cx)
+        });
+    });
+    harness.wait_window(cx, harness.window, "request options", |window| {
+        window.try_find("ai-request-options").is_some()
+    });
+    cx.update_window(harness.window, |_, window, app| {
+        window.click("ai-request-options", app);
+        window.render_frame(app);
+        window.click("override-request-model", app);
+        window.render_frame(app);
+        window.click("request-thinking-level-MINIMAL", app);
+        window.click("request-thinking-budget", app);
+        window.input("-", app);
+        window.render_frame(app);
+        assert_eq!(window.find("request-thinking-budget").value(), Some("-"));
+        window.click("request-model-id", app);
+        window.press("ctrl-a", app);
+        window.input("Gemini-4-", app);
+        window.render_frame(app);
+        assert_eq!(window.find("request-model-id").value(), Some("Gemini-4-"));
+    })
+    .unwrap();
+    cx.update_window(harness.window, |_, window, app| {
+        window.render_frame(app);
+        assert!(window.try_find("request-thinking-budget").is_none());
+        assert!(window.try_find("request-thinking-level-MINIMAL").is_none());
+        window.input("neon", app);
+        window.render_frame(app);
+        assert_eq!(window.find("request-model-id").focused(), Some(true));
+        assert_eq!(
+            window.find("request-model-id").value(),
+            Some("Gemini-4-neon")
+        );
+        let notice = window.find("model-thinking-adjustment");
+        assert!(notice.visible());
+        assert!(notice.label().unwrap().contains("thinking token budget"));
+        assert!(notice.label().unwrap().contains("MINIMAL to LOW"));
+        window.press("ctrl-a", app);
+        window.input("other-model", app);
+    })
+    .unwrap();
+    cx.update_window(harness.window, |_, window, app| {
+        window.render_frame(app);
+        assert_eq!(window.find("request-thinking-budget").value(), Some(""));
+    })
+    .unwrap();
+    harness.wait(cx, "edited model with no hidden budget", |_, _| {
+        commands::continuations::list_ai_continuations(&harness.state)
+            .unwrap()
+            .iter()
+            .any(|flow| {
+                flow.model_inputs.get("translation").is_some_and(|raw| {
+                    raw.get("modelId").map(String::as_str) == Some("other-model")
+                        && raw.get("thinkingBudget").is_none_or(String::is_empty)
+                        && raw.get("thinkingLevel").map(String::as_str) == Some("LOW")
+                })
+            })
+    });
+    harness.close(cx);
+}
+
+#[gpui_kit::test]
 fn ai_request_dialog_uses_semantic_segmented_and_switch_controls(cx: &mut TestAppContext) {
     let harness = Harness::open(cx);
     harness.update(cx, |root, window, cx| {

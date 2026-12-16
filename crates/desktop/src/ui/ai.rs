@@ -19,7 +19,7 @@ use super::{
 };
 use crate::{
     application::{
-        ai::{AiQuote, AppSnapshot},
+        ai::{AiQuote, AppSnapshot, QuoteSubtitles, SubtitleBlock, SubtitleSpan},
         continuations::AiContinuation,
         operations::OperationProgress,
     },
@@ -27,8 +27,11 @@ use crate::{
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    ActiveTheme, Icon, Sizable, alert::Alert, button::ButtonVariants,
-    description_list::DescriptionList, progress::Progress,
+    ActiveTheme, Icon, Sizable,
+    alert::Alert,
+    button::ButtonVariants,
+    description_list::{DescriptionItem, DescriptionList},
+    progress::Progress,
 };
 use gpui_kit::{
     AppContext, Context, Entity, IntoElement, Subscription, Window, div, prelude::*, px,
@@ -1499,20 +1502,21 @@ pub(super) fn sync_virtual_list<K: Eq + Hash>(
 }
 
 fn keyboard_list(
-    id: &'static str,
+    id: impl Into<gpui_kit::SharedString>,
     label: String,
     list: &gpui_kit::ListState,
     window: &mut Window,
     cx: &mut gpui_kit::App,
 ) -> gpui_kit::base::ObservedElement<gpui_kit::Stateful<gpui_kit::Div>> {
+    let id = id.into();
     let focus = window
-        .use_keyed_state(id, cx, |_, cx| cx.focus_handle().tab_stop(true))
+        .use_keyed_state(id.clone(), cx, |_, cx| cx.focus_handle().tab_stop(true))
         .read(cx)
         .clone();
     let list = list.clone();
     let ring = cx.theme().ring;
     div()
-        .id(id)
+        .id(id.clone())
         .test_support()
         .track_focus(&focus)
         .role(gpui_kit::accesskit::Role::List)
@@ -2676,24 +2680,190 @@ impl gpui_kit::RenderOnce for DisclosureBox {
             })
     }
 }
-fn quote_blocks(targets: usize, count: usize, japanese: bool) -> String {
-    if japanese {
-        if targets == 0 {
-            format!("{count} ブロック")
-        } else {
-            format!("{targets} 件の字幕 → {count} ブロック")
-        }
+fn quote_blocks(
+    subtitles: &QuoteSubtitles,
+    count: usize,
+    selection: std::ops::Range<u64>,
+    japanese: bool,
+) -> String {
+    let blocks = if japanese {
+        format!("{count} ブロック")
+    } else if count == 1 {
+        "1 block".into()
     } else {
-        let block = if count == 1 { "block" } else { "blocks" };
-        if targets == 0 {
-            return format!("{count} {block}");
-        }
-        let subtitle = if targets == 1 {
-            "subtitle"
+        format!("{count} blocks")
+    };
+    if subtitles.targets.is_none() {
+        return blocks;
+    }
+    let summary = |ja: &str, en: &str, span: Option<&SubtitleSpan>| {
+        let n = span.map_or(0, |s| s.count);
+        let mut line = if japanese {
+            format!("{ja} {n} 件")
         } else {
-            "subtitles"
+            format!("{en} · {n}")
         };
-        format!("{targets} {subtitle} → {count} context {block}")
+        if let Some(span) = span {
+            line.push_str(&format!(
+                " · {}–{}",
+                policy::timestamp(span.start_ms),
+                policy::timestamp(span.end_ms)
+            ));
+            if span.start_ms < selection.start || span.end_ms > selection.end {
+                line.push_str(if japanese {
+                    "（選択時間外を含む）"
+                } else {
+                    " (includes time outside selection)"
+                });
+            }
+        }
+        line
+    };
+    let targets = summary("対象字幕", "Target subtitles", subtitles.targets.as_ref());
+    let context = summary(
+        "前後の字幕",
+        "Surrounding subtitles",
+        subtitles.surrounding.as_ref(),
+    );
+    let repeats = match (count > 1, japanese) {
+        (true, true) => "（字幕は延べ件数）",
+        (true, false) => " (counts include repeats across blocks)",
+        _ => "",
+    };
+    format!("{blocks}{repeats}\n{targets}\n{context}")
+}
+
+fn subtitle_scope(
+    id: &'static str,
+    label: String,
+    quote: &AiQuote,
+    subtitles: &QuoteSubtitles,
+    count: usize,
+    cx: &gpui_kit::App,
+) -> DescriptionItem {
+    let summary = quote_blocks(subtitles, count, quote.start_ms..quote.end_ms, japanese(cx));
+    let mut value = column().gap_1().child(readable_text(id, summary));
+    if !subtitles.blocks.is_empty() {
+        value = value.child(SubtitleDetails {
+            id,
+            title: label.clone(),
+            quote_id: quote.id.clone(),
+            blocks: subtitles.blocks.clone(),
+        });
+    }
+    DescriptionItem::new(readable_text(format!("{id}-label"), label).into_any_element())
+        .value(value.into_any_element())
+}
+
+#[derive(gpui_kit::IntoElement)]
+struct SubtitleDetails {
+    id: &'static str,
+    title: String,
+    quote_id: String,
+    blocks: Arc<[Arc<SubtitleBlock>]>,
+}
+
+impl gpui_kit::RenderOnce for SubtitleDetails {
+    fn render(self, window: &mut Window, cx: &mut gpui_kit::App) -> impl IntoElement {
+        let Self {
+            id,
+            title,
+            quote_id,
+            blocks,
+        } = self;
+        let state =
+            window.use_keyed_state(format!("{id}-{quote_id}-{}", blocks.len()), cx, |_, _| {
+                false
+            });
+        let open = *state.read(cx);
+        let toggle = format!("{id}-toggle");
+        let content = column().gap_1().child(
+            Button::new(toggle.clone())
+                .accessibility_id(toggle)
+                .self_start()
+                .small()
+                .icon(if open {
+                    IconName::ChevronDown
+                } else {
+                    IconName::ChevronRight
+                })
+                .label(ui_text(cx, "字幕の詳細", "Subtitle details"))
+                .accessibility_label(locale_format!(
+                    cx,
+                    "{title} · 字幕の詳細",
+                    "{title} · Subtitle details"
+                ))
+                .aria_expanded(open)
+                .on_click(move |_, _, cx| {
+                    state.update(cx, |open, cx| {
+                        *open = !*open;
+                        cx.notify();
+                    });
+                }),
+        );
+        if !open {
+            return content;
+        }
+        let list = window
+            .use_keyed_state(
+                format!("{id}-list-{quote_id}-{}", blocks.len()),
+                cx,
+                |_, _| {
+                    gpui_kit::ListState::new(blocks.len(), gpui_kit::ListAlignment::Top, px(100.))
+                },
+            )
+            .read(cx)
+            .clone();
+        content.child(
+            keyboard_list(format!("{id}-list"), title, &list, window, cx)
+                .relative()
+                .w_full()
+                .h(px(232.))
+                .flex_shrink_0()
+                .child(
+                    gpui_kit::list(list.clone(), move |index, _, cx| {
+                        let block = &blocks[index];
+                        let number = block.ordinal + 1;
+                        let mut lines = column().gap_2().p_2().pr_4().child(
+                            readable_text(
+                                format!("{id}-{number}"),
+                                locale_format!(cx, "ブロック {number}", "Block {number}"),
+                            )
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD),
+                        );
+                        for (key, label, cues) in [
+                            (
+                                "target",
+                                ui_text(cx, "対象字幕", "Target subtitle"),
+                                &block.targets,
+                            ),
+                            (
+                                "context",
+                                ui_text(cx, "前後の字幕", "Surrounding subtitle"),
+                                &block.surrounding,
+                            ),
+                        ] {
+                            for (index, cue) in cues.iter().enumerate() {
+                                lines = lines.child(readable_text(
+                                    format!("{id}-{number}-{key}-{}", index + 1),
+                                    format!(
+                                        "{label} · {}–{}\n{}",
+                                        policy::timestamp(cue.start_ms),
+                                        policy::timestamp(cue.end_ms),
+                                        cue.text
+                                    ),
+                                ));
+                            }
+                        }
+                        lines.into_any_element()
+                    })
+                    .size_full(),
+                )
+                .child(
+                    Scrollbar::vertical_list(format!("{id}-scrollbar"), &list)
+                        .view(window.current_view()),
+                ),
+        )
     }
 }
 
@@ -2903,25 +3073,30 @@ pub(super) fn approved_quote_content(
             en.to_owned()
         }
     };
-    let blocks = |targets, count| quote_blocks(targets, count, japanese(cx));
     let mut details = DescriptionList::vertical()
         .columns(1)
         .label_width(px(190.))
         .small()
-        .fact(
+        .child(subtitle_scope(
             "ai-approved-scope",
             if scope.approval_recorded {
                 label("承認した対象", "Approved scope")
             } else {
                 label("当初の計画全体", "Original plan")
             },
-            blocks(scope.target_cue_count, scope.request_count),
-        )
-        .fact(
+            quote,
+            &scope.subtitles,
+            scope.request_count,
+            cx,
+        ))
+        .child(subtitle_scope(
             "ai-approved-remaining",
             label("現在の未完了分", "Currently unfinished"),
-            blocks(quote.target_cue_count, quote.request_count),
-        )
+            quote,
+            &quote.subtitles,
+            quote.request_count,
+            cx,
+        ))
         .fact(
             "ai-approved-destination",
             label("サービス・モデル・地域", "Provider, model and location"),
@@ -2929,7 +3104,7 @@ pub(super) fn approved_quote_content(
         )
         .fact(
             "ai-approved-range",
-            label("対象区間", "Source range"),
+            label("選択した時間範囲", "Selected time range"),
             format!(
                 "{}–{}",
                 policy::timestamp(quote.start_ms),
@@ -2954,11 +3129,14 @@ pub(super) fn approved_quote_content(
         );
     }
     if scope.plan_request_count != scope.request_count {
-        details = details.fact(
+        details = details.child(subtitle_scope(
             "ai-approved-plan",
             label("当初の計画全体", "Original plan"),
-            blocks(scope.plan_target_cue_count, scope.plan_request_count),
-        );
+            quote,
+            &scope.plan_subtitles,
+            scope.plan_request_count,
+            cx,
+        ));
     }
     if scope.send_duration_ms > 0 {
         details = details.fact(
@@ -3033,7 +3211,11 @@ pub(super) fn quote_content(quote: &AiQuote, cx: &gpui_kit::App) -> gpui_kit::Di
         )
         .fact(
             "ai-request-material",
-            text("送信する内容", "Material to send"),
+            if quote.subtitles.targets.is_some() {
+                text("選択した時間範囲", "Selected time range")
+            } else {
+                text("送信する内容", "Material to send")
+            },
             format!(
                 "{} · {}–{}",
                 payload_label,
@@ -3057,12 +3239,15 @@ pub(super) fn quote_content(quote: &AiQuote, cx: &gpui_kit::App) -> gpui_kit::Di
             term,
         );
     }
-    if quote.target_cue_count > 0 {
-        summary_list = summary_list.fact(
+    if quote.subtitles.targets.is_some() {
+        summary_list = summary_list.child(subtitle_scope(
             "ai-request-blocks",
-            text("処理ブロック", "Processing blocks"),
-            quote_blocks(quote.target_cue_count, quote.request_count, japanese(cx)),
-        );
+            text("今回送信する字幕と時刻", "Subtitle text and timing to send"),
+            quote,
+            &quote.subtitles,
+            quote.request_count,
+            cx,
+        ));
     }
     summary_list = summary_list
         .fact(
@@ -3171,6 +3356,131 @@ mod navigation_tests {
     use super::*;
     use gpui_kit::{TestAppContext, base::Root, test::TestWindowExt};
 
+    #[cfg(feature = "e2e-test")]
+    #[gpui_kit::test]
+    fn approval_discloses_surrounding_subtitles_before_sending(cx: &mut TestAppContext) {
+        use crate::application::{
+            Services,
+            ai::{QuoteRequest, fixtures},
+        };
+
+        struct Confirmation(AiQuote);
+        impl Render for Confirmation {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                quote_content(&self.0, cx)
+            }
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let state = Services::open(directory.path().to_owned()).unwrap();
+        fixtures::configure_offline_translation(&state).unwrap();
+        fixtures::seed_saved_translation(&state).unwrap();
+        let quote = crate::runtime::test_runtime()
+            .block_on(commands::ai::create_quote(
+                &state,
+                QuoteRequest {
+                    source_cue_ids: vec!["e2e-ai-recovery-1".into()],
+                    ai_configuration_generation: None,
+                    media_id: "e2e-ai-recovery".into(),
+                    kind: "translate".into(),
+                    start_ms: 0,
+                    end_ms: 1000,
+                    focus_term: None,
+                    model: None,
+                },
+            ))
+            .unwrap();
+        assert!(quote.can_approve);
+        cx.update(|app| {
+            gpui_kit::init(app);
+            crate::ui::style::init(app);
+        });
+        let (_, visual) = cx.add_window_view(|window, cx| {
+            let confirmation = cx.new(|_| Confirmation(quote));
+            Root::new(confirmation, window, cx)
+        });
+        visual.update(|window, app| {
+            window.render_frame(app);
+            assert_eq!(
+                window.find("ai-request-blocks").value(),
+                Some("1 ブロック\n対象字幕 1 件 · 00:00:00.000–00:00:01.000\n前後の字幕 1 件 · 00:00:01.000–00:00:02.000（選択時間外を含む）")
+            );
+            let extra = "ai-request-blocks-1-context-1";
+            assert!(window.try_find(extra).is_none());
+            window.click("ai-request-blocks-toggle", app);
+            window.render_frame(app);
+            assert_eq!(
+                window.find("ai-request-blocks-1-target-1").value(),
+                Some("対象字幕 · 00:00:00.000–00:00:01.000\nHello.")
+            );
+            assert_eq!(
+                window.find(extra).value(),
+                Some("前後の字幕 · 00:00:01.000–00:00:02.000\nSee you tomorrow.")
+            );
+            window.click("ai-request-blocks-toggle", app);
+            window.render_frame(app);
+            assert!(window.try_find(extra).is_none());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn subtitle_details_scroll_to_the_last_block_by_keyboard(cx: &mut TestAppContext) {
+        struct Preview(Arc<[Arc<SubtitleBlock>]>);
+        impl Render for Preview {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                SubtitleDetails {
+                    id: "preview",
+                    title: "Subtitles".into(),
+                    quote_id: "large".into(),
+                    blocks: self.0.clone(),
+                }
+            }
+        }
+        cx.update(|app| {
+            gpui_kit::init(app);
+            crate::ui::style::init(app);
+        });
+        let blocks = (0..5000)
+            .map(|ordinal| {
+                Arc::new(SubtitleBlock {
+                    ordinal,
+                    targets: vec![surtitle_ai::SourceCue {
+                        id: ordinal.to_string(),
+                        start_ms: u64::from(ordinal) * 1000,
+                        end_ms: u64::from(ordinal + 1) * 1000,
+                        text: format!("Line {ordinal}"),
+                    }],
+                    surrounding: Vec::new(),
+                })
+            })
+            .collect();
+        let (_, visual) = cx.add_window_view(|window, cx| {
+            let preview = cx.new(|_| Preview(blocks));
+            Root::new(preview, window, cx)
+        });
+        visual.update(|window, app| {
+            window.render_frame(app);
+            window.click("preview-toggle", app);
+            window.render_frame(app);
+            assert!(window.find("preview-1-target-1").visible());
+            assert!(window.try_find("preview-5000-target-1").is_none());
+            for _ in 0..3 {
+                if window.find("preview-list").focused() == Some(true) {
+                    break;
+                }
+                window.press("tab", app);
+                window.render_frame(app);
+            }
+            assert_eq!(window.find("preview-list").focused(), Some(true));
+            window.press("end", app);
+            window.render_frame(app);
+            assert!(window.find("preview-5000-target-1").visible());
+            window.press("home", app);
+            window.render_frame(app);
+            assert!(window.find("preview-1-target-1").visible());
+        });
+    }
+
     struct Panel {
         width: f32,
         stage: WorkStage,
@@ -3233,9 +3543,26 @@ mod locale_tests {
     use super::*;
     #[test]
     fn approved_single_block_and_finished_work_have_distinct_labels() {
-        assert_eq!(quote_blocks(2, 1, false), "2 subtitles → 1 context block");
-        assert_eq!(quote_blocks(2, 1, true), "2 件の字幕 → 1 ブロック");
-        assert_eq!(quote_blocks(0, 0, false), "0 blocks");
+        let subtitles = QuoteSubtitles {
+            targets: Some(SubtitleSpan {
+                count: 2,
+                start_ms: 0,
+                end_ms: 2000,
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            quote_blocks(&subtitles, 1, 0..2000, false),
+            "1 block\nTarget subtitles · 2 · 00:00:00.000–00:00:02.000\nSurrounding subtitles · 0"
+        );
+        assert_eq!(
+            quote_blocks(&subtitles, 1, 0..2000, true),
+            "1 ブロック\n対象字幕 2 件 · 00:00:00.000–00:00:02.000\n前後の字幕 0 件"
+        );
+        assert_eq!(
+            quote_blocks(&QuoteSubtitles::default(), 0, 0..2000, false),
+            "0 blocks"
+        );
     }
     #[test]
     fn language_selection_preserves_units_english_slashes_and_checked_state() {

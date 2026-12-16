@@ -34,6 +34,7 @@ mod forms;
 mod models;
 mod render;
 mod section_rail;
+pub(super) mod thinking;
 mod tools;
 
 pub(super) const CATEGORIES: [(&str, &str, &str, IconName); 5] = [
@@ -105,8 +106,7 @@ pub(crate) struct SettingsView {
     pending: BTreeSet<String>,
     error: Option<String>,
     notice: Option<String>,
-    catalogue: Vec<surtitle_ai::DiscoveredModel>,
-    catalogue_identity: String,
+    catalogue: Option<models::ModelCatalogue>,
     credential_revision: u64,
     candidates: Vec<ExternalCandidate>,
     choose_external: BTreeSet<String>,
@@ -180,8 +180,7 @@ impl SettingsView {
             pending: BTreeSet::new(),
             error: None,
             notice: None,
-            catalogue: vec![],
-            catalogue_identity: String::new(),
+            catalogue: None,
             credential_revision: 0,
             candidates: vec![],
             choose_external: BTreeSet::new(),
@@ -204,8 +203,7 @@ impl SettingsView {
         if generation != self.generation {
             self.generation = generation;
             self.pending.clear();
-            self.catalogue.clear();
-            self.catalogue_identity.clear();
+            self.catalogue = None;
             self.credential_revision = self.credential_revision.wrapping_add(1);
         }
         if self
@@ -220,6 +218,13 @@ impl SettingsView {
                     registry.ensure("settings", "default", cx)
                 })
                 .ok();
+        }
+        if self
+            .catalogue
+            .as_ref()
+            .is_some_and(|catalogue| catalogue.connection != self.catalogue_key(cx))
+        {
+            self.catalogue = None;
         }
     }
     fn editing(&self, cx: &Context<Self>) -> EditorView {
@@ -327,23 +332,18 @@ impl SettingsView {
         if self.frozen(cx) {
             return;
         }
+        if let Some((purpose, key)) = name
+            .strip_prefix("model:")
+            .and_then(|rest| rest.split_once(':'))
+        {
+            self.model_change(purpose, key, raw, cx);
+            return;
+        }
         let fields = self.fields(cx);
         let patch = if name == "retentionInput" {
             forms::retention_patch(raw)
         } else if name == "vertexLocation" {
             match forms::location_patch(&fields, raw) {
-                Ok(patch) => patch,
-                Err(error) => {
-                    self.error = Some(error);
-                    cx.notify();
-                    return;
-                }
-            }
-        } else if let Some(rest) = name.strip_prefix("model:") {
-            let Some((purpose, key)) = rest.split_once(':') else {
-                return;
-            };
-            match forms::model_patch(&fields, purpose, key, raw) {
                 Ok(patch) => patch,
                 Err(error) => {
                     self.error = Some(error);

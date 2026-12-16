@@ -144,7 +144,7 @@ impl RequestDialog {
             _ => "vocabulary",
         };
         let model_form = cx.new(|cx| {
-            ModelForm::new(
+            let mut form = ModelForm::new(
                 session.clone(),
                 store.clone(),
                 purpose.into(),
@@ -152,7 +152,13 @@ impl RequestDialog {
                 value.model_inputs.clone(),
                 window,
                 cx,
-            )
+            );
+            if value.quote_id.is_none() && form.normalize_override() {
+                let normalized = form.values();
+                value.models = normalized.models;
+                value.model_inputs = normalized.raw;
+            }
+            form
         });
         subscriptions.push(
             cx.subscribe(&model_form, |this, _, event: &ModelValues, cx| {
@@ -910,6 +916,9 @@ impl Render for RequestDialog {
                         super::readable_text("ai-request-steps", next_step)
                             .text_color(theme.muted_foreground),
                     )
+            })
+            .when(!self.options_open && !self.started, |header| {
+                header.children(self.model_form.read(cx).thinking_notice(cx))
             });
         let mut content = column().p_6().gap_4();
         if self.retired() {

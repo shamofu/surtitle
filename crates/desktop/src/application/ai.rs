@@ -138,8 +138,7 @@ pub struct AiQuote {
     pub(crate) maximum_total_output_tokens: u64,
     pub(crate) location: String,
     pub(crate) apply_policy: TranscriptApplyPolicy,
-    #[serde(default)]
-    pub(crate) target_cue_count: usize,
+    pub(crate) subtitles: QuoteSubtitles,
     #[serde(default)]
     pub(crate) skipped_unusable_cues: usize,
 }
@@ -148,13 +147,44 @@ pub struct AiQuote {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ApprovedQuoteScope {
     pub(crate) approval_recorded: bool,
-    pub(crate) plan_target_cue_count: usize,
+    pub(crate) plan_subtitles: QuoteSubtitles,
     pub(crate) plan_request_count: usize,
-    pub(crate) target_cue_count: usize,
+    pub(crate) subtitles: QuoteSubtitles,
     pub(crate) request_count: usize,
     pub(crate) send_duration_ms: u64,
     pub(crate) total_output_tokens: u64,
     pub(crate) max_retries: u32,
+}
+
+#[derive(Default, Serialize)]
+pub(crate) struct QuoteSubtitles {
+    pub(crate) targets: Option<SubtitleSpan>,
+    pub(crate) surrounding: Option<SubtitleSpan>,
+    #[serde(skip)]
+    pub(crate) blocks: Arc<[Arc<SubtitleBlock>]>,
+}
+
+impl std::fmt::Debug for QuoteSubtitles {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("QuoteSubtitles")
+            .field("targets", &self.targets)
+            .field("surrounding", &self.surrounding)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SubtitleSpan {
+    pub(crate) count: usize,
+    pub(crate) start_ms: u64,
+    pub(crate) end_ms: u64,
+}
+
+pub(crate) struct SubtitleBlock {
+    pub(crate) ordinal: u32,
+    pub(crate) targets: Vec<SourceCue>,
+    pub(crate) surrounding: Vec<SourceCue>,
 }
 
 #[derive(Serialize)]

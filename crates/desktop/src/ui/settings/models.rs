@@ -1,8 +1,17 @@
 use super::*;
 use crate::application::models::recommended_tokens;
 
+const CANDIDATE_LIMIT: usize = 12;
+
+pub(super) struct ModelCatalogue {
+    pub(super) connection: String,
+    models: Vec<surtitle_ai::DiscoveredModel>,
+    search: Entity<InputState>,
+    _edits: Subscription,
+}
+
 impl SettingsView {
-    fn catalogue_key(&self, cx: &Context<Self>) -> String {
+    pub(super) fn catalogue_key(&self, cx: &Context<Self>) -> String {
         let fields = self.fields(cx);
         let snapshot = self.session.read(cx).snapshot.as_ref();
         let location = fields
@@ -16,27 +25,45 @@ impl SettingsView {
             self.credential_revision
         )
     }
+    fn show_catalogue(
+        &mut self,
+        models: Vec<surtitle_ai::DiscoveredModel>,
+        search: Entity<InputState>,
+        cx: &mut Context<Self>,
+    ) {
+        let edits = cx.subscribe(&search, |_, _, _: &InputEditsEvent, cx| cx.notify());
+        self.catalogue = Some(ModelCatalogue {
+            connection: self.catalogue_key(cx),
+            models,
+            search,
+            _edits: edits,
+        });
+        cx.notify();
+    }
     #[cfg(test)]
     pub(crate) fn seed_catalogue_for_test(
         &mut self,
         models: Vec<surtitle_ai::DiscoveredModel>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.catalogue = models;
-        self.catalogue_identity = self.catalogue_key(cx);
-        cx.notify();
+        let search = cx.new(|cx| InputState::new(window, cx));
+        self.show_catalogue(models, search, cx);
     }
-    fn discover_models(&mut self, cx: &mut Context<Self>) {
+    fn discover_models(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.frozen(cx) || self.pending.contains("models") {
             return;
         }
         let fields = self.fields(cx);
         let location = fields.get("vertexLocation").cloned();
         let requested = self.catalogue_key(cx);
+        self.catalogue = None;
+        let search = cx.new(|cx| InputState::new(window, cx));
         let backend = self.session.read(cx).backend.clone();
         let state = backend.state.clone();
         self.pending.insert("models".into());
         self.error = None;
+        self.notice = None;
         session::run(
             &backend,
             cx,
@@ -48,9 +75,13 @@ impl SettingsView {
                 }
                 match result {
                     Ok(models) => {
-                        this.notice=Some(this.t(&format!("{}件の候補を取得しました。掲載されても実行権限を保証するものではありません。",models.len()),&format!("Retrieved {} candidates. Listing does not confirm access to run them.",models.len()),cx));
-                        this.catalogue = models;
-                        this.catalogue_identity = requested;
+                        let count = models.len();
+                        this.notice = Some(this.t(
+                            &format!("{count}件の候補を取得しました。掲載されても実行権限を保証するものではありません。"),
+                            &format!("Retrieved {count} candidates. Listing does not confirm access to run them."),
+                            cx,
+                        ));
+                        this.show_catalogue(models, search, cx);
                     }
                     Err(error) => {
                         this.error = Some(format!(
@@ -84,8 +115,7 @@ impl SettingsView {
                 match result {
                     Ok(true) => {
                         this.credential_revision = this.credential_revision.wrapping_add(1);
-                        this.catalogue.clear();
-                        this.catalogue_identity.clear();
+                        this.catalogue = None;
                         this.notice =
                             Some(this.t("認証情報を保存しました。", "Credential saved.", cx));
                     }
@@ -101,10 +131,24 @@ impl SettingsView {
             },
         );
     }
-    fn model_change(&mut self, purpose: &str, key: &str, raw: &str, cx: &mut Context<Self>) {
+    pub(super) fn model_change(
+        &mut self,
+        purpose: &str,
+        key: &str,
+        raw: &str,
+        cx: &mut Context<Self>,
+    ) {
         match forms::model_patch(&self.fields(cx), purpose, key, raw) {
-            Ok(patch) => self.change(patch, cx),
-            Err(error) => self.error = Some(error),
+            Ok((patch, adjustment)) => {
+                self.change(patch, cx);
+                if let Some((ja, en)) = adjustment.notice() {
+                    self.notice = Some(self.t(ja, en, cx));
+                }
+            }
+            Err(error) => {
+                self.error = Some(error);
+                cx.notify();
+            }
         }
     }
     fn model_choices(
@@ -367,7 +411,7 @@ impl SettingsView {
                     .label(self.t("サービスからモデル候補を取得", "Fetch model candidates", cx))
                     .disabled(frozen || self.pending.contains("models"))
                     .loading(self.pending.contains("models"))
-                    .on_click(cx.listener(|this, _, _, cx| this.discover_models(cx))),
+                    .on_click(cx.listener(|this, _, window, cx| this.discover_models(window, cx))),
             )
             .child(self.model_input(
                 purpose,
@@ -382,10 +426,15 @@ impl SettingsView {
                 cx,
             ));
 
-        let catalogue_content = (self.catalogue_identity == self.catalogue_key(cx)).then(|| {
-            let query = model.model_id.to_lowercase();
-            let found: Vec<_> = self
-                .catalogue
+        let catalogue_content = self.catalogue.as_ref().map(|catalogue| {
+            let query = catalogue.search.read(cx).value().trim().to_lowercase();
+            let search_label = self.t(
+                "モデルIDまたは表示名で検索",
+                "Search by model ID or display name",
+                cx,
+            );
+            let found: Vec<_> = catalogue
+                .models
                 .iter()
                 .filter(|candidate| {
                     query.is_empty()
@@ -393,28 +442,38 @@ impl SettingsView {
                         || candidate.display_name.to_lowercase().contains(&query)
                 })
                 .collect();
-            let mut choices = column().gap_1().child(
-                row()
-                    .justify_between()
-                    .child(muted(self.t("モデル候補", "Model candidates", cx)))
-                    .child(
-                        compact_button("model-discovery-dismiss")
-                            .accessibility_id("model-discovery-dismiss")
-                            .ghost()
-                            .label(self.t("候補を閉じる", "Dismiss candidates", cx))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.catalogue.clear();
-                                this.catalogue_identity.clear();
-                                cx.notify();
-                            })),
-                    ),
-            );
-            if !found.is_empty() {
+            let search = Input::new(&catalogue.search)
+                .id("model-candidate-search")
+                .accessibility_id("model-candidate-search")
+                .aria_label(search_label.clone())
+                .cleanable(true)
+                .disabled(frozen)
+                .w_full();
+            let dismiss = compact_button("model-discovery-dismiss")
+                .accessibility_id("model-discovery-dismiss")
+                .ghost()
+                .label(self.t("候補を閉じる", "Dismiss candidates", cx))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.catalogue = None;
+                    cx.notify();
+                }));
+            let mut choices = column()
+                .gap_1()
+                .child(row().justify_between().child(muted(search_label)).child(dismiss))
+                .child(search);
+            if found.is_empty() {
+                choices = choices.child(muted(self.t(
+                    "一致する候補がありません。",
+                    "No matching candidates.",
+                    cx,
+                )));
+            } else {
                 choices = choices.child(row().flex_wrap().gap_2().children(
-                    found.iter().take(12).enumerate().map(|(index, candidate)| {
+                    found.iter().take(CANDIDATE_LIMIT).enumerate().map(|(index, candidate)| {
                         let candidate_id = candidate.id.clone();
                         compact_button(("model-candidate", index))
                             .label(candidate.id.clone())
+                            .selected(model.model_id.trim() == candidate.id)
                             .tooltip(format!(
                                 "{} {}",
                                 candidate.display_name,
@@ -427,17 +486,10 @@ impl SettingsView {
                     }),
                 ));
             }
-            if found.is_empty() {
+            if found.len() > CANDIDATE_LIMIT {
                 choices = choices.child(muted(self.t(
-                    "一致する候補がありません。",
-                    "No matching candidates.",
-                    cx,
-                )));
-            }
-            if found.len() > 12 {
-                choices = choices.child(muted(self.t(
-                    "モデルIDを入力すると候補を絞り込めます。",
-                    "Type a model ID to narrow the candidates.",
+                    &format!("{}件中、先頭の{CANDIDATE_LIMIT}件を表示しています。検索で候補を絞り込めます。", found.len()),
+                    &format!("Showing the first {CANDIDATE_LIMIT} of {} matches. Search to narrow the list.", found.len()),
                     cx,
                 )));
             }
@@ -533,11 +585,13 @@ impl SettingsView {
         ) {
             model_body = model_body.child(panel);
         }
-        let is_gemini_4 = model
-            .model_id
-            .trim()
-            .to_ascii_lowercase()
-            .starts_with("gemini-4-");
+        let is_gemini_4 = thinking::is_gemini_4(&model.model_id);
+        if is_gemini_4 {
+            let budget = format!("model:{purpose}:thinkingBudget");
+            if self.inputs.contains_key(&budget) {
+                self.ensure_input(&budget, "", window, cx);
+            }
+        }
         let mode = if model.thinking_level.is_some() {
             "level"
         } else if model.thinking_budget.is_some() && !is_gemini_4 {

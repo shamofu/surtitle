@@ -726,6 +726,15 @@ impl SettingsView {
                             .when_some(self.notice.clone(), |body, notice| {
                                 body.child(
                                     div()
+                                        .id("settings-notice")
+                                        .test_support()
+                                        .role(gpui_kit::Role::Status)
+                                        .aria_label(notice.clone())
+                                        .a11y_synthetic_children(|builder| {
+                                            builder
+                                                .parent_node()
+                                                .set_live(gpui_kit::accesskit::Live::Polite)
+                                        })
                                         .text_size(px(TEXT_CAPTION))
                                         .text_color(cx.theme().primary)
                                         .child(notice),

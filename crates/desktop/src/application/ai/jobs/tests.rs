@@ -397,18 +397,105 @@ async fn source_changed_before_approval_reports_only_the_selected_language() {
     }
 }
 
+fn assert_subtitles_match_requests(
+    subtitles: &QuoteSubtitles,
+    plan: &PreparedJob,
+    ordinals: &[u32],
+) {
+    assert_eq!(subtitles.blocks.len(), ordinals.len());
+    let mut targets = Vec::new();
+    let mut surrounding = Vec::new();
+    for (block, &ordinal) in subtitles.blocks.iter().zip(ordinals) {
+        assert_eq!(block.ordinal, ordinal);
+        let body = plan.request_body_snapshot(ordinal).unwrap();
+        let input: serde_json::Value =
+            serde_json::from_str(body["contents"][0]["parts"][0]["text"].as_str().unwrap())
+                .unwrap();
+        for (field, displayed, times) in [
+            ("subtitles", &block.targets, &mut targets),
+            ("surroundingContext", &block.surrounding, &mut surrounding),
+        ] {
+            let sent = input[field].as_array().unwrap();
+            assert_eq!(displayed.len(), sent.len());
+            for (cue, sent) in displayed.iter().zip(sent) {
+                assert_eq!(cue.text, sent["text"]);
+                assert_eq!(cue.start_ms, sent["startMs"]);
+                assert_eq!(cue.end_ms, sent["endMs"]);
+                times.push((cue.start_ms, cue.end_ms));
+            }
+        }
+    }
+    for (summary, times) in [
+        (&subtitles.targets, targets),
+        (&subtitles.surrounding, surrounding),
+    ] {
+        let span = summary.as_ref().unwrap();
+        assert_eq!(span.count, times.len());
+        assert_eq!(span.start_ms, times.iter().map(|t| t.0).min().unwrap());
+        assert_eq!(span.end_ms, times.iter().map(|t| t.1).max().unwrap());
+    }
+}
+
+#[tokio::test]
+async fn selected_subtitle_quotes_disclose_the_frozen_context_outside_the_range() {
+    let fixture = Fixture::new().await;
+    let state = &fixture.state;
+    state
+        .preferences
+        .update(|prefs| {
+            for purpose in ["vocabulary", "explanation"] {
+                let model = prefs.settings.ai_models["translation"].clone();
+                prefs.settings.ai_models.insert(purpose.into(), model);
+            }
+            Ok(())
+        })
+        .unwrap();
+    for (kind, focus) in [
+        ("translate", None),
+        ("vocabulary", None),
+        ("vocabulary", Some("sentence")),
+    ] {
+        let quote = create_quote(
+            state.clone(),
+            QuoteRequest {
+                source_cue_ids: vec!["fixture-cue-15".into()],
+                ai_configuration_generation: None,
+                media_id: "offline-app-media".into(),
+                kind: kind.into(),
+                start_ms: 15_000,
+                end_ms: 16_000,
+                focus_term: focus.map(String::from),
+                model: None,
+            },
+        )
+        .await
+        .unwrap();
+        let plan = state.ai.prepared_job(&quote.id).unwrap();
+        assert_subtitles_match_requests(&quote.subtitles, &plan, &[0]);
+        let targets = quote.subtitles.targets.as_ref().unwrap();
+        assert_eq!(
+            (targets.count, targets.start_ms, targets.end_ms),
+            (1, 15_000, 16_000)
+        );
+        let context = quote.subtitles.surrounding.as_ref().unwrap();
+        assert!(context.start_ms < quote.start_ms && context.end_ms > quote.end_ms);
+        assert!(!format!("{quote:?}").contains("Source sentence"));
+        assert!(
+            !serde_json::to_string(&quote)
+                .unwrap()
+                .contains("Source sentence")
+        );
+    }
+    fixture.assert_attempts(&[]);
+}
+
 #[tokio::test]
 async fn approved_scope_and_remaining_retry_targets_stay_distinct_after_settlement() {
     let fixture = Fixture::new().await;
     let provider = fixture.offline(Scenario::Translation);
     let approved = fixture.approve();
     let plan = fixture.state.ai.prepared_job(&fixture.quote.id).unwrap();
-    let RequestTask::Translation {
-        cues: last_targets, ..
-    } = &plan.requests[1]
-    else {
-        panic!("translation expected")
-    };
+    assert_subtitles_match_requests(&fixture.quote.subtitles, &plan, &[0, 1]);
     let execute = |approval: &ApprovedExecution| {
         let id = approval.approval_id.clone();
         let provider = provider.clone();
@@ -428,12 +515,12 @@ async fn approved_scope_and_remaining_retry_targets_stay_distinct_after_settleme
             .unwrap()
     };
     let retry = review();
-    assert_eq!(
-        (retry.request_count, retry.target_cue_count),
-        (1, last_targets.len())
-    );
+    assert_eq!(retry.request_count, 1);
+    assert_subtitles_match_requests(&retry.subtitles, &plan, &[1]);
     let first = retry.approved_scope.unwrap();
-    assert_eq!((first.request_count, first.target_cue_count), (2, 31));
+    assert_eq!(first.request_count, 2);
+    assert_eq!(first.subtitles.targets.as_ref().unwrap().count, 31);
+    assert_subtitles_match_requests(&first.subtitles, &plan, &[0, 1]);
     let next = approve_for_execution(
         &fixture.state,
         &fixture.quote.id,
@@ -445,21 +532,17 @@ async fn approved_scope_and_remaining_retry_targets_stay_distinct_after_settleme
     execute(&next).await;
     fixture.edit_source();
     let completed = review();
-    assert_eq!(
-        (completed.request_count, completed.target_cue_count),
-        (0, 0)
-    );
+    assert_eq!(completed.request_count, 0);
+    assert!(completed.subtitles.targets.is_none());
+    assert!(completed.subtitles.surrounding.is_none());
+    assert!(completed.subtitles.blocks.is_empty());
     assert!(!completed.can_approve);
     assert!(completed.blocked_reason.is_none());
     let latest = completed.approved_scope.unwrap();
-    assert_eq!(
-        (latest.request_count, latest.target_cue_count),
-        (1, last_targets.len())
-    );
-    assert_eq!(
-        (latest.plan_request_count, latest.plan_target_cue_count),
-        (2, 31)
-    );
+    assert_eq!(latest.request_count, 1);
+    assert_subtitles_match_requests(&latest.subtitles, &plan, &[1]);
+    assert_eq!(latest.plan_request_count, 2);
+    assert_subtitles_match_requests(&latest.plan_subtitles, &plan, &[0, 1]);
     assert_eq!(
         fixture
             .state

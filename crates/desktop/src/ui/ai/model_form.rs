@@ -3,6 +3,7 @@
 //! are separate; an estimate uses only a fully validated preference snapshot.
 use super::persistence::Persistence;
 use super::{locale_format, localized};
+use crate::ui::settings::thinking::{ThinkingAdjustment, is_gemini_4};
 use crate::ui::style::{Button, SegmentedControl, SegmentedOption};
 use crate::{
     commands,
@@ -11,7 +12,7 @@ use crate::{
         style::{column, row},
     },
 };
-use gpui_kit::base::Disableable;
+use gpui_kit::base::{Disableable, TestSupportExt};
 use gpui_kit::component::{
     ActiveTheme, Sizable,
     alert::Alert,
@@ -42,6 +43,7 @@ pub(super) struct ModelForm {
     disabled: bool,
     revision: u64,
     error: Option<String>,
+    thinking_adjustment: ThinkingAdjustment,
     discovered: Vec<surtitle_ai::DiscoveredModel>,
 }
 impl EventEmitter<ModelValues> for ModelForm {}
@@ -79,6 +81,7 @@ impl ModelForm {
                     }
                     this.inputs.clear();
                     this.input_subscriptions.clear();
+                    this.thinking_adjustment = ThinkingAdjustment::default();
                     this.revision += 1;
                     this.emit(cx);
                 }
@@ -100,17 +103,15 @@ impl ModelForm {
             disabled: false,
             revision: 0,
             error: None,
+            thinking_adjustment: ThinkingAdjustment::default(),
             discovered: vec![],
         }
     }
     pub fn set_purpose(&mut self, purpose: &str, cx: &mut Context<Self>) {
         if self.purpose != purpose {
             self.purpose = purpose.into();
-            self.inputs.clear();
-            self.input_subscriptions.clear();
             self.discovered.clear();
-            self.revision += 1;
-            cx.notify();
+            self.reset_inputs(cx);
         }
     }
     pub fn set_disabled(&mut self, disabled: bool, cx: &mut Context<Self>) {
@@ -127,10 +128,49 @@ impl ModelForm {
     ) {
         self.models = models;
         self.raw = raw;
+        self.reset_inputs(cx);
+    }
+    fn reset_inputs(&mut self, cx: &mut Context<Self>) {
         self.inputs.clear();
         self.input_subscriptions.clear();
         self.revision += 1;
+        if self.normalize_override() {
+            cx.emit(self.values());
+        }
         cx.notify();
+    }
+    pub(super) fn normalize_override(&mut self) -> bool {
+        self.thinking_adjustment = if let Some(raw) = self.raw.get_mut(&self.purpose) {
+            if raw.get("enabled").is_some_and(|enabled| enabled == "true") {
+                normalize_thinking(raw)
+            } else {
+                ThinkingAdjustment::default()
+            }
+        } else if let Some(model) = self.models.get_mut(&self.purpose) {
+            ThinkingAdjustment::normalize(model, false)
+        } else {
+            ThinkingAdjustment::default()
+        };
+        self.thinking_adjustment.changed()
+    }
+    pub(super) fn thinking_notice(&self, cx: &gpui_kit::App) -> Option<gpui_kit::AnyElement> {
+        let (ja, en) = self.thinking_adjustment.notice()?;
+        let message = self.session.read(cx).text(ja, en);
+        Some(
+            gpui_kit::div()
+                .id("model-thinking-adjustment")
+                .test_support()
+                .role(gpui_kit::Role::Status)
+                .aria_label(message)
+                .a11y_synthetic_children(|builder| {
+                    builder
+                        .parent_node()
+                        .set_live(gpui_kit::accesskit::Live::Polite)
+                })
+                .text_color(cx.theme().primary)
+                .child(message)
+                .into_any_element(),
+        )
     }
     pub fn values(&self) -> ModelValues {
         ModelValues {
@@ -185,7 +225,7 @@ impl ModelForm {
         }
         let raw = self.raw.entry(self.purpose.clone()).or_default();
         if name == "modelId" && self.purpose == "transcription" {
-            let id = value.trim();
+            let id = value.trim().to_ascii_lowercase();
             if id.starts_with("gemini-") {
                 let mode = if id.contains("transcribe") {
                     "transcribe"
@@ -196,6 +236,17 @@ impl ModelForm {
             }
         }
         raw.insert(name.into(), value);
+        if matches!(name, "thinkingLevel" | "enabled")
+            || !raw.get("modelId").is_some_and(|id| is_gemini_4(id))
+        {
+            self.thinking_adjustment = ThinkingAdjustment::default();
+        }
+        if raw.get("enabled").is_some_and(|enabled| enabled == "true") {
+            let adjustment = normalize_thinking(raw);
+            if adjustment.changed() {
+                self.thinking_adjustment = adjustment;
+            }
+        }
         self.revision += 1;
         self.error = None;
         self.emit(cx);
@@ -364,6 +415,20 @@ fn default_raw(model: &AiModelPreference, enabled: bool) -> BTreeMap<String, Str
     ]
     .into()
 }
+fn normalize_thinking(raw: &mut BTreeMap<String, String>) -> ThinkingAdjustment {
+    let change = ThinkingAdjustment::for_model(
+        raw.get("modelId").map_or("", String::as_str),
+        raw.get("thinkingLevel").map(String::as_str),
+        raw.get("thinkingBudget").is_some_and(|b| !b.is_empty()),
+    );
+    if change.clear_budget {
+        raw.remove("thinkingBudget");
+    }
+    if change.use_low {
+        raw.insert("thinkingLevel".into(), "LOW".into());
+    }
+    change
+}
 fn integer(raw: &str, min: u32, max: u32) -> Option<u32> {
     if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
         return None;
@@ -414,7 +479,7 @@ fn parse_model(raw: &BTreeMap<String, String>, purpose: &str) -> Result<AiModelP
                 .into(),
         );
     }
-    if id.to_ascii_lowercase().starts_with("gemini-4-") {
+    if is_gemini_4(id) {
         if budget.is_some() {
             return Err(
                 "Gemini 4では思考トークン予算ではなく思考レベル（LOW・MEDIUM・HIGH・XHIGH）を使用してください。 / Gemini 4 uses thinking levels (LOW, MEDIUM, HIGH, XHIGH), not a thinking token budget."
@@ -454,9 +519,10 @@ impl Render for ModelForm {
         );
         let model_scope = format!("Vertex AI · {purpose}");
         let enabled = raw.get("enabled").is_some_and(|v| v == "true");
-        let is_gemini_4 = raw
-            .get("modelId")
-            .is_some_and(|id| id.trim().to_ascii_lowercase().starts_with("gemini-4-"));
+        let is_gemini_4 = raw.get("modelId").is_some_and(|id| is_gemini_4(id));
+        if is_gemini_4 && !self.inputs["thinkingBudget"].read(cx).value().is_empty() {
+            self.inputs["thinkingBudget"].update(cx, |input, cx| input.set_value("", window, cx));
+        }
         let mut content = column()
             .p_3()
             .border_1()
@@ -484,10 +550,13 @@ impl Render for ModelForm {
             content = content.child(
                 column().child(model_id_label.clone()).child(
                     Input::new(&self.inputs["modelId"])
+                        .id("request-model-id")
+                        .accessibility_id("request-model-id")
                         .aria_label(format!("{model_scope} · {model_id_label}"))
                         .disabled(frozen),
                 ),
             );
+            content = content.children(self.thinking_notice(cx));
             if self.purpose == "transcription" {
                 content = content.child(
                     self.render_segmented_field(
@@ -591,6 +660,8 @@ impl Render for ModelForm {
                 content = content.child(
                     column().child(budget_label.clone()).child(
                         Input::new(&self.inputs["thinkingBudget"])
+                            .id("request-thinking-budget")
+                            .accessibility_id("request-thinking-budget")
                             .aria_label(format!("{model_scope} · {budget_label}"))
                             .disabled(frozen),
                     ),

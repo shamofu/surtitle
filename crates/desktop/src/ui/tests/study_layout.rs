@@ -48,6 +48,13 @@ fn click_rail(harness: &Harness, label: &str, cx: &mut TestAppContext) {
     .unwrap();
 }
 
+pub(super) fn shows_text(window: &Window, id: &'static str, expected: &str) -> bool {
+    let id = gpui_kit::ElementId::from(id);
+    gpui_kit::base::test_support::texts(window)
+        .iter()
+        .any(|text| text.visible() && text.path().contains(&id) && text.text() == expected)
+}
+
 #[gpui_kit::test]
 fn transcript_follow_button_fits_and_keeps_its_accessible_name(cx: &mut TestAppContext) {
     let harness = Harness::open(cx);
@@ -233,7 +240,12 @@ fn narrow_study_gives_video_and_transcript_the_full_reading_width(cx: &mut TestA
 
 #[gpui_kit::test]
 fn study_three_sizes_keep_playback_and_cue_actions_steady(cx: &mut TestAppContext) {
-    for (width, height) in [(840., 443.), (1024., 720.), (1600., 1000.)] {
+    for (width, height, fullscreen) in [
+        (840., 443., false),
+        (1024., 720., false),
+        (1600., 1000., false),
+        (1600., 1000., true),
+    ] {
         let harness = Harness::open(cx);
         let mut db = Store::open(harness.root.path().join("data-v1/learning.sqlite")).unwrap();
         let mut cues = db.list_segments("ui-media").unwrap();
@@ -267,11 +279,20 @@ fn study_three_sizes_keep_playback_and_cue_actions_steady(cx: &mut TestAppContex
                 "study-chrome-transport",
                 "subtitle-cue-navigation",
                 "save-phrase",
+                "study-caption-reading",
+                "play-toggle",
+                "explore-meaning",
+                "caption-translation",
             ]
             .map(|id| window.find(id).bounds())
         };
         let initial = cx
             .update_window(harness.window, |_, window, app| {
+                if fullscreen {
+                    window.toggle_fullscreen();
+                    window.render_frame(app);
+                    assert!(window.is_fullscreen());
+                }
                 let initial = layout(window);
                 let reading = window.find("study-caption-reading").bounds();
                 assert!((px(8.)..=px(12.)).contains(&(initial[2].top() - reading.bottom())));
@@ -291,7 +312,7 @@ fn study_three_sizes_keep_playback_and_cue_actions_steady(cx: &mut TestAppContex
                     assert!(window.find("playback-shortcuts-reference").visible());
                     window.press("escape", app);
                     assert!(window.try_find("playback-shortcuts-reference").is_none());
-                } else {
+                } else if !fullscreen {
                     let rail = window.find("study-activity-rail").bounds();
                     let transcript = window.find("subtitle-panel").bounds();
                     let (rail_width, panel_width) = if width == 1024. {
@@ -306,30 +327,57 @@ fn study_three_sizes_keep_playback_and_cue_actions_steady(cx: &mut TestAppContex
                 window.click("caption-translation", app);
                 assert!(window.find("caption-translation-text").visible());
                 assert_eq!(layout(window), initial);
+                window.click("save-phrase", app);
                 initial
             })
             .unwrap();
+        harness.wait_window(cx, harness.window, "saved caption", |window| {
+            window.find("save-phrase").label() == Some("Saved")
+        });
+        cx.update_window(harness.window, |_, window, app| {
+            assert_eq!(layout(window), initial, "saved at {width}×{height}");
+            assert!(window.try_find("undo-save-candidate").is_none());
+            window.click("save-phrase", app);
+        })
+        .unwrap();
+        let undo_visible = |window: &Window| {
+            window
+                .try_find("undo-save-candidate")
+                .is_some_and(|node| node.visible())
+        };
+        harness.wait_window(cx, harness.window, "saved caption actions", undo_visible);
+        assert_eq!(db.study_candidates().unwrap().len(), 1);
+        cx.update_window(harness.window, |_, window, _| {
+            assert_eq!(layout(window), initial, "repeated save at {width}×{height}");
+            assert!(window.find("open-candidate-notebook").visible());
+        })
+        .unwrap();
         harness.update(cx, |root, _, cx| {
             root.study.as_ref().unwrap().update(cx, |study, cx| {
                 study.mark_load_succeeded_for_test(cx);
             });
-            root.session.update(cx, |session, cx| {
-                session.receive(
-                    DesktopEvent::PlayerState(crate::player::PlayerState {
-                        revision: 1000,
-                        ready: true,
-                        paused: false,
-                        media_id: Some("ui-media".into()),
-                        position_ms: 1100,
-                        duration_ms: 5000,
-                        volume: 80.,
-                        rate: 1.,
-                        ..Default::default()
-                    }),
-                    cx,
-                );
-            });
         });
+        let playback = |revision, position_ms, cx: &mut TestAppContext| {
+            harness.update(cx, |root, _, cx| {
+                root.session.update(cx, |session, cx| {
+                    session.receive(
+                        DesktopEvent::PlayerState(crate::player::PlayerState {
+                            revision,
+                            ready: true,
+                            paused: false,
+                            media_id: Some("ui-media".into()),
+                            position_ms,
+                            duration_ms: 5000,
+                            volume: 80.,
+                            rate: 1.,
+                            ..Default::default()
+                        }),
+                        cx,
+                    );
+                });
+            })
+        };
+        playback(1000, 1100, cx);
         cx.update_window(harness.window, |_, window, app| {
             window.render_frame(app);
             assert_eq!(
@@ -346,6 +394,66 @@ fn study_three_sizes_keep_playback_and_cue_actions_steady(cx: &mut TestAppContex
                 initial,
                 "playback update at {width}×{height}"
             );
+            assert_eq!(
+                window.find("save-phrase").label(),
+                Some("Save as candidate")
+            );
+            assert!(window.try_find("undo-save-candidate").is_none());
+        })
+        .unwrap();
+        playback(1001, 0, cx);
+        cx.update_window(harness.window, |_, window, app| {
+            window.render_frame(app);
+            assert_eq!(window.find("save-phrase").label(), Some("Saved"));
+            assert!(
+                window.try_find("undo-save-candidate").is_none(),
+                "returning to a cue must not reopen its menu"
+            );
+            window.click("save-phrase", app);
+        })
+        .unwrap();
+        harness.wait_window(cx, harness.window, "undo on returning to cue", undo_visible);
+        cx.update_window(harness.window, |_, window, app| {
+            window.click("undo-save-candidate", app);
+        })
+        .unwrap();
+        harness.wait_window(cx, harness.window, "caption capture undone", |window| {
+            window.find("save-phrase").label() == Some("Save as candidate")
+                && window.try_find("undo-save-candidate").is_none()
+        });
+        assert!(db.study_candidates().unwrap().is_empty());
+        let mut changed = cues.clone();
+        changed[0].translation = Some("Changed after selection".into());
+        db.set_segments("ui-media", &changed).unwrap();
+        cx.update_window(harness.window, |_, window, app| {
+            assert_eq!(layout(window), initial, "undo at {width}×{height}");
+            window.click("save-phrase", app);
+        })
+        .unwrap();
+        harness.wait_window(
+            cx,
+            harness.window,
+            "save failed without moving playback",
+            |window| {
+                window
+                    .find("save-phrase")
+                    .label()
+                    .is_some_and(|label| label.contains("subtitles have changed"))
+            },
+        );
+        assert!(db.study_candidates().unwrap().is_empty());
+        db.set_segments("ui-media", &cues).unwrap();
+        cx.update_window(harness.window, |_, window, app| {
+            assert_eq!(layout(window), initial, "failure at {width}×{height}");
+            assert_ne!(window.find("save-phrase").disabled(), Some(true));
+            window.click("save-phrase", app);
+        })
+        .unwrap();
+        harness.wait_window(cx, harness.window, "retry succeeded", |window| {
+            window.find("save-phrase").label() == Some("Saved")
+        });
+        cx.update_window(harness.window, |_, window, app| {
+            assert_eq!(layout(window), initial, "retry at {width}×{height}");
             window.click("caption-translation", app);
             assert!(window.try_find("caption-translation-text").is_none());
             assert_eq!(layout(window), initial);
@@ -608,7 +716,7 @@ fn study_suggestion_saves_to_notebook_without_leaving_the_list(cx: &mut TestAppC
     })
     .unwrap();
     harness.wait_window(cx, harness.window, "suggestion saved in place", |window| {
-        window.try_find("undo-save-candidate").is_some()
+        window.find("save-suggestion-one").label() == Some("Saved")
             && window.find("study-page-suggestions").visible()
     });
     let db = Store::open(harness.root.path().join("data-v1/learning.sqlite")).unwrap();
@@ -622,10 +730,16 @@ fn study_suggestion_saves_to_notebook_without_leaving_the_list(cx: &mut TestAppC
         window.click("save-suggestion-one", app)
     })
     .unwrap();
-    harness.wait_window(cx, harness.window, "duplicate safely retained", |window| {
-        window.try_find("undo-save-candidate").is_none()
+    harness.wait_window(cx, harness.window, "saved suggestion actions", |window| {
+        window
+            .try_find("undo-save-candidate")
+            .is_some_and(|undo| undo.visible())
             && window.find("open-candidate-notebook").visible()
     });
+    cx.update_window(harness.window, |_, window, _| {
+        assert!(shows_text(window, "saved-candidate-term", "suggested term"));
+    })
+    .unwrap();
     assert_eq!(db.study_candidates().unwrap().len(), 1);
     harness.close(cx);
 }
@@ -715,7 +829,7 @@ fn meaning_keeps_its_selected_source_and_refuses_a_changed_source(cx: &mut TestA
         cx,
         harness.window,
         "candidate saved from Meaning",
-        |window| window.try_find("undo-save-candidate").is_some(),
+        |window| window.find("save-meaning-phrase").label() == Some("Saved"),
     );
     assert_eq!(cx.read(|app| app.windows().len()), 1);
     let captured = store.study_candidates().unwrap().pop().unwrap().draft;
@@ -828,8 +942,6 @@ fn study_caption_status_distinguishes_empty_untimed_and_pre_cue_silence(cx: &mut
 fn study_filter_empty_state_resets_and_shift_click_selects_visible_range_only(
     cx: &mut TestAppContext,
 ) {
-    use gpui_kit::{Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, PlatformInput};
-
     let harness = Harness::open(cx);
     let template = commands::subtitles::list_segments(&harness.state, "ui-media".into())
         .unwrap()
@@ -898,28 +1010,7 @@ fn study_filter_empty_state_resets_and_shift_click_selects_visible_range_only(
     });
     cx.update_window(harness.window, |_, window, app| {
         window.click("cue-select-c1", app);
-        let pos = window.find("cue-select-c3").bounds().center();
-        window.pointer_move(pos, None, app);
-        window.dispatch_event(
-            PlatformInput::MouseDown(MouseDownEvent {
-                position: pos,
-                button: MouseButton::Left,
-                modifiers: Modifiers::shift(),
-                click_count: 1,
-                first_mouse: false,
-            }),
-            app,
-        );
-        window.dispatch_event(
-            PlatformInput::MouseUp(MouseUpEvent {
-                position: pos,
-                button: MouseButton::Left,
-                modifiers: Modifiers::shift(),
-                click_count: 1,
-            }),
-            app,
-        );
-        window.render_frame(app);
+        window.click_with_modifiers("cue-select-c3", gpui_kit::Modifiers::shift(), app);
         assert!(window.find("transcript-selection-bar").visible());
         window.click("reset-subtitle-filters", app);
         window.render_frame(app);
@@ -943,6 +1034,42 @@ fn study_filter_empty_state_resets_and_shift_click_selects_visible_range_only(
         window.render_frame(app);
         assert!(window.try_find("transcript-selection-bar").is_none());
         assert_eq!(window.find("cue-select-c1").label(), Some("Select"));
+        window.click("cue-select-c1", app);
+        window.click_with_modifiers("cue-select-c3", gpui_kit::Modifiers::shift(), app);
+        window.click("subtitle-search", app);
+        window.input("Beta", app);
+    })
+    .unwrap();
+    harness.wait_window(
+        cx,
+        harness.window,
+        "hidden selected cues counted",
+        |window| shows_text(window, "cue-selection-count", "3 selected (2 hidden)"),
+    );
+    cx.update_window(harness.window, |_, window, app| {
+        window.click("reset-subtitle-filters", app);
+    })
+    .unwrap();
+    harness.wait_window(cx, harness.window, "all selected cues visible", |window| {
+        shows_text(window, "cue-selection-count", "3 selected")
+    });
+    cx.update_window(harness.window, |_, window, app| {
+        window.click("close-study-companion", app);
+        assert!(window.try_find("study-page-transcript").is_none());
+        window.click("study-rail-transcript", app);
+    })
+    .unwrap();
+    harness.wait_window(cx, harness.window, "reopened transcript", |window| {
+        window
+            .try_find("cue-select-c3")
+            .is_some_and(|node| node.visible())
+    });
+    cx.update_window(harness.window, |_, window, app| {
+        assert!(window.try_find("transcript-selection-bar").is_none());
+        window.click_with_modifiers("cue-select-c3", gpui_kit::Modifiers::shift(), app);
+        assert_eq!(window.find("cue-select-c1").label(), Some("Select"));
+        assert_eq!(window.find("cue-select-c2").label(), Some("Select"));
+        assert_eq!(window.find("cue-select-c3").label(), Some("Deselect"));
     })
     .unwrap();
     harness.close(cx);

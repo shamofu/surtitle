@@ -628,13 +628,116 @@ fn completed_imports_preserve_row_bounds(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn settings_model_search_is_independent_of_the_selected_model(cx: &mut TestAppContext) {
+    let harness = Harness::open(cx);
+    let (window, settings) = open_settings(&harness, 1280., cx);
+    cx.simulate_window_resize(window, size(px(1280.), px(1450.)));
+    cx.update_window(window, |_, window, app| {
+        window.render_frame(app);
+        window.click("settings-tab-ai", app);
+        window.render_frame(app);
+        window.click("vertex-recommended-models", app);
+        window.render_frame(app);
+        window.click("model-choice-transcription-thinkingMode-budget", app);
+        window.render_frame(app);
+        window.click("settings-model:transcription:thinkingBudget", app);
+        window.press("ctrl-a", app);
+        window.input("-", app);
+    })
+    .unwrap();
+    let seed = |cx: &mut TestAppContext| {
+        cx.update_window(window, |_, window, app| {
+            settings.update(app, |view, cx| {
+                view.seed_catalogue_for_test(
+                    (0..15)
+                        .map(|index| surtitle_ai::DiscoveredModel {
+                            id: format!("gemini-4-model-{index}"),
+                            display_name: format!("Fixture name {index}"),
+                            launch_stage: None,
+                            version: None,
+                        })
+                        .collect(),
+                    window,
+                    cx,
+                );
+            });
+        })
+        .unwrap();
+    };
+    seed(cx);
+    harness.wait_window(cx, window, "model candidates", |window| {
+        window.try_find("model-discovery-dismiss").is_some()
+    });
+    let before = harness.raw_settings(cx, "aiModels");
+    let inputs = harness.raw_settings(cx, "modelInputs");
+    cx.update_window(window, |_, window, app| {
+        assert_eq!(
+            window.find("settings-model:transcription:modelId").value(),
+            Some("gemini-3.5-transcribe")
+        );
+        assert!(window.try_find(("model-candidate", 11usize)).is_some());
+        assert!(window.try_find(("model-candidate", 12usize)).is_none());
+        window.click("model-candidate-search", app);
+        window.input("NaMe ", app);
+        window.render_frame(app);
+        window.input("14", app);
+        window.render_frame(app);
+        assert_eq!(window.find("model-candidate-search").focused(), Some(true));
+        assert_eq!(
+            window.find(("model-candidate", 0usize)).label(),
+            Some("gemini-4-model-14")
+        );
+        assert!(window.try_find(("model-candidate", 1usize)).is_none());
+    })
+    .unwrap();
+    assert_eq!(harness.raw_settings(cx, "aiModels"), before);
+    assert_eq!(harness.raw_settings(cx, "modelInputs"), inputs);
+    cx.update_window(window, |_, window, app| {
+        window.press("ctrl-a", app);
+        window.input("MODEL-13", app);
+        window.render_frame(app);
+        window.click(("model-candidate", 0usize), app);
+        window.render_frame(app);
+        assert_eq!(
+            window.find("settings-model:transcription:modelId").value(),
+            Some("gemini-4-model-13")
+        );
+        assert!(
+            window
+                .try_find("settings-model:transcription:thinkingBudget")
+                .is_none()
+        );
+        let notice = window.find("settings-notice");
+        assert!(notice.visible());
+        assert!(
+            notice
+                .label()
+                .unwrap()
+                .contains("cleared the thinking token budget")
+        );
+        window.click("model-discovery-dismiss", app);
+        window.render_frame(app);
+        assert!(window.try_find("model-candidate-search").is_none());
+    })
+    .unwrap();
+    seed(cx);
+    harness.wait_window(cx, window, "fresh search", |window| {
+        window
+            .try_find("model-candidate-search")
+            .is_some_and(|s| s.value() == Some(""))
+            && window.try_find(("model-candidate", 11usize)).is_some()
+    });
+    harness.close(cx);
+}
+
+#[gpui_kit::test]
 fn settings_model_candidates_survive_autosave_and_clear_on_connection_change(
     cx: &mut TestAppContext,
 ) {
     let harness = Harness::open(cx);
     let (window, settings_view) = open_settings(&harness, 1280., cx);
     let seed_candidates = |cx: &mut TestAppContext| {
-        cx.update(|app| {
+        cx.update_window(window, |_, window, app| {
             settings_view.update(app, |view, cx| {
                 view.seed_catalogue_for_test(
                     vec![surtitle_ai::DiscoveredModel {
@@ -643,10 +746,12 @@ fn settings_model_candidates_survive_autosave_and_clear_on_connection_change(
                         launch_stage: None,
                         version: None,
                     }],
+                    window,
                     cx,
                 );
             });
-        });
+        })
+        .unwrap();
     };
 
     harness.wait_window(cx, window, "settings AI tab", |window| {

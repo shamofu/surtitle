@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::*;
 use gpui_kit::{
-    Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, PlatformInput,
     component::{WindowExt, input::AnyInputState},
-    test::{TestEventExt, TestInput},
+    test::TestInput,
 };
 
 fn advance(harness: &Harness, cx: &mut TestAppContext, millis: u64) {
@@ -171,6 +170,21 @@ fn study_shortcuts_and_non_fullscreen_escape_respect_ime_and_companion_toggle(
     .unwrap();
 
     harness.wait_window(cx, harness.window, "saved candidate feedback", |window| {
+        window.find("save-meaning-phrase").label() == Some("Saved")
+    });
+    cx.update_window(harness.window, |_, window, app| {
+        window.press("s", app);
+    })
+    .unwrap();
+    harness.drain_callbacks(cx);
+    cx.update_window(harness.window, |_, window, app| {
+        window.render_frame(app);
+        assert_eq!(window.find("save-meaning-phrase").label(), Some("Saved"));
+        assert!(window.try_find("undo-save-candidate").is_none());
+        window.click("save-meaning-phrase", app);
+    })
+    .unwrap();
+    harness.wait_window(cx, harness.window, "undo after repeated S", |window| {
         window
             .try_find("undo-save-candidate")
             .is_some_and(|node| node.visible())
@@ -184,8 +198,126 @@ fn study_shortcuts_and_non_fullscreen_escape_respect_ime_and_companion_toggle(
     .unwrap();
     harness.wait_window(cx, harness.window, "candidate capture undone", |window| {
         window.try_find("undo-save-candidate").is_none()
+            && window.find("save-meaning-phrase").label() == Some("Save as candidate")
     });
     assert!(db.study_candidates().unwrap().is_empty());
+    harness.close(cx);
+}
+
+#[gpui_kit::test]
+fn already_saved_caption_in_japanese_opens_notebook_without_offering_undo(cx: &mut TestAppContext) {
+    let harness = Harness::open(cx);
+    let db = Store::open(harness.root.path().join("data-v1/learning.sqlite")).unwrap();
+    let mut settings = harness.state.settings().unwrap();
+    settings.locale = "ja".into();
+    commands::models::update_settings(&harness.state, settings).unwrap();
+    harness.update(cx, |root, _, cx| {
+        root.session.update(cx, |session, cx| session.refresh(cx))
+    });
+    harness.wait(cx, "Japanese interface", |root, app| {
+        root.session.read(app).text("ja", "en") == "ja"
+    });
+    open_study(&harness, cx);
+    // Another capture wins before Study receives the next notebook snapshot.
+    db.capture_candidate(&db.list_segments("ui-media").unwrap(), None)
+        .unwrap();
+    let before = cx
+        .update_window(harness.window, |_, window, app| {
+            assert_eq!(window.find("save-phrase").label(), Some("候補に残す"));
+            let before = window.find("save-phrase").bounds();
+            window.click("save-phrase", app);
+            before
+        })
+        .unwrap();
+    harness.wait_window(
+        cx,
+        harness.window,
+        "existing candidate in Japanese",
+        |window| window.find("save-phrase").label() == Some("保存済み"),
+    );
+    cx.update_window(harness.window, |_, window, app| {
+        assert_eq!(window.find("save-phrase").bounds(), before);
+        window.click("save-phrase", app);
+    })
+    .unwrap();
+    harness.wait_window(cx, harness.window, "existing candidate actions", |window| {
+        window
+            .try_find("open-candidate-notebook")
+            .is_some_and(|button| button.visible())
+    });
+    cx.update_window(harness.window, |_, window, app| {
+        assert!(window.try_find("undo-save-candidate").is_none());
+        window.click("open-candidate-notebook", app);
+    })
+    .unwrap();
+    harness.wait_window(cx, harness.window, "notebook opened", |window| {
+        window
+            .try_find("notebook-candidates")
+            .is_some_and(|button| button.visible())
+    });
+    assert_eq!(db.study_candidates().unwrap().len(), 1);
+    harness.close(cx);
+}
+
+#[gpui_kit::test]
+fn undo_preserves_candidate_edited_after_capture(cx: &mut TestAppContext) {
+    let harness = Harness::open(cx);
+    open_study(&harness, cx);
+    cx.update_window(harness.window, |_, window, app| {
+        window.click("save-phrase", app);
+    })
+    .unwrap();
+    harness.wait_window(cx, harness.window, "caption saved", |window| {
+        window.find("save-phrase").label() == Some("Saved")
+    });
+    harness.wait(cx, "notebook reflects capture", |root, app| {
+        root.session
+            .read(app)
+            .snapshot
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.candidates.len() == 1)
+    });
+    cx.update_window(harness.window, |_, window, app| {
+        window.click("save-phrase", app);
+    })
+    .unwrap();
+    harness.wait_window(cx, harness.window, "undo available", |window| {
+        window
+            .try_find("undo-save-candidate")
+            .is_some_and(|button| button.visible())
+    });
+    let db = Store::open(harness.root.path().join("data-v1/learning.sqlite")).unwrap();
+    let mut draft = db.study_candidates().unwrap().remove(0).draft;
+    draft
+        .fields
+        .insert("meaning".into(), "Edited in notebook".into());
+    let edited = db
+        .save_editor_draft(&surtitle_core::SaveEditorDraft {
+            id: draft.id,
+            media_id: draft.media_id,
+            kind: draft.kind,
+            source_key: draft.source_key,
+            expected_version: draft.version,
+            fields: draft.fields,
+            source_cues: draft.source_cues,
+        })
+        .unwrap()
+        .draft;
+    cx.update_window(harness.window, |_, window, app| {
+        assert!(window.try_find("study-error-banner").is_none());
+        window.click("undo-save-candidate", app);
+    })
+    .unwrap();
+    harness.wait_window(cx, harness.window, "stale undo reported", |window| {
+        window
+            .find("notifications")
+            .label()
+            .is_some_and(|label| label.contains("Error"))
+            && window.try_find("study-error-banner").is_none()
+    });
+    let retained = db.editor_draft(&edited.id).unwrap();
+    assert_eq!(retained.version, edited.version);
+    assert_eq!(retained.fields["meaning"], "Edited in notebook");
     harness.close(cx);
 }
 
@@ -230,29 +362,7 @@ fn transcript_drag_preserves_selection_cue_save_opens_directly_and_shift_click_s
     // 1. Shift+click on cue-select-c3 after selecting cue-select-c1 selects c1..=c3.
     cx.update_window(harness.window, |_, window, app| {
         window.click("cue-select-c1", app);
-        let bounds = window.find("cue-select-c3").bounds();
-        let pos = bounds.center();
-        window.pointer_move(pos, None, app);
-        window.dispatch_event(
-            PlatformInput::MouseDown(MouseDownEvent {
-                position: pos,
-                button: MouseButton::Left,
-                modifiers: Modifiers::shift(),
-                click_count: 1,
-                first_mouse: false,
-            }),
-            app,
-        );
-        window.dispatch_event(
-            PlatformInput::MouseUp(MouseUpEvent {
-                position: pos,
-                button: MouseButton::Left,
-                modifiers: Modifiers::shift(),
-                click_count: 1,
-            }),
-            app,
-        );
-        window.render_frame(app);
+        window.click_with_modifiers("cue-select-c3", gpui_kit::Modifiers::shift(), app);
     })
     .unwrap();
     cx.run_until_parked();
@@ -267,9 +377,8 @@ fn transcript_drag_preserves_selection_cue_save_opens_directly_and_shift_click_s
         harness.window,
         "multi-cue candidate saved in Study",
         |window| {
-            window
-                .try_find("undo-save-candidate")
-                .is_some_and(|node| node.visible())
+            window.find("cue-save-c1").label() == Some("Saved")
+                && window.find("save-phrase").label() == Some("Saved")
         },
     );
     let db = Store::open(harness.root.path().join("data-v1/learning.sqlite")).unwrap();
@@ -279,6 +388,30 @@ fn transcript_drag_preserves_selection_cue_save_opens_directly_and_shift_click_s
     assert!(candidates[0].draft.fields["example"].contains("First"));
     assert!(candidates[0].draft.fields["example"].contains("Third"));
     assert_eq!(cx.read(|app| app.windows().len()), 1);
+    cx.update_window(harness.window, |_, window, app| {
+        window.click("save-phrase", app);
+    })
+    .unwrap();
+    harness.wait_window(cx, harness.window, "saved range details", |window| {
+        window
+            .try_find("undo-save-candidate")
+            .is_some_and(|node| node.visible())
+    });
+    cx.update_window(harness.window, |_, window, app| {
+        assert!(study_layout::shows_text(
+            window,
+            "saved-candidate-time",
+            "0:00–0:02"
+        ));
+        assert!(study_layout::shows_text(
+            window,
+            "saved-candidate-term",
+            "First transcript line. Second transcript line. Third transcript line.",
+        ));
+        window.press("escape", app);
+        assert!(window.try_find("undo-save-candidate").is_none());
+    })
+    .unwrap();
     // 2. Drag across cue-accessible-text-c1 (>= 5 px): creates TextSelection and stays on Transcript.
     cx.update_window(harness.window, |_, window, app| {
         window.render_frame(app);
@@ -457,8 +590,16 @@ fn source_form_focus_quick_fill_and_ctrl_enter_respects_ime(cx: &mut TestAppCont
         })
         .unwrap();
     harness.wait_window(cx, harness.window, "partial selection saved", |window| {
-        window.try_find("undo-save-candidate").is_some()
+        window.find("save-phrase").label() == Some("Saved")
     });
+    cx.update_window(harness.window, |_, window, _| {
+        assert_eq!(window.find("cue-save-c1").label(), Some("Saved"));
+        assert_eq!(
+            window.find("cue-save-c2").label(),
+            Some("Save as candidate")
+        );
+    })
+    .unwrap();
     let captured = Store::open(harness.root.path().join("data-v1/learning.sqlite"))
         .unwrap()
         .study_candidates()

@@ -10,6 +10,32 @@ pub(crate) fn quote_for_ui(state: &AppState, quote: JobQuote, is_retry: bool) ->
     quote_for_ui_with_policy(state, quote, is_retry, true)
 }
 
+impl QuoteSubtitles {
+    fn from_blocks(blocks: impl Iterator<Item = Arc<SubtitleBlock>>) -> Self {
+        fn span<'a>(mut cues: impl Iterator<Item = &'a SourceCue>) -> Option<SubtitleSpan> {
+            let first = cues.next()?;
+            let mut span = SubtitleSpan {
+                count: 1,
+                start_ms: first.start_ms,
+                end_ms: first.end_ms,
+            };
+            for cue in cues {
+                span.count += 1;
+                span.start_ms = span.start_ms.min(cue.start_ms);
+                span.end_ms = span.end_ms.max(cue.end_ms);
+            }
+            Some(span)
+        }
+
+        let blocks: Arc<[_]> = blocks.collect();
+        Self {
+            targets: span(blocks.iter().flat_map(|block| &block.targets)),
+            surrounding: span(blocks.iter().flat_map(|block| &block.surrounding)),
+            blocks,
+        }
+    }
+}
+
 pub(super) fn quote_for_ui_with_policy(
     state: &AppState,
     quote: JobQuote,
@@ -49,7 +75,7 @@ pub(super) fn quote_for_ui_with_policy(
     let remaining: Vec<_> = quote
         .requests
         .iter()
-        .filter(|r| quote.remaining_ordinals.contains(&r.ordinal))
+        .filter(|r| quote.remaining_ordinals.binary_search(&r.ordinal).is_ok())
         .collect();
     let adopted = lock(&state.db)?
         .transcript_adopted(&quote.id, &quote.digest)?
@@ -123,13 +149,41 @@ pub(super) fn quote_for_ui_with_policy(
             None
         }
     });
-    let target_cues = |ordinal: u32| match &prepared.requests[ordinal as usize] {
-        RequestTask::Vocabulary { cues, .. }
-        | RequestTask::Explanation { cues, .. }
-        | RequestTask::Translation { cues, .. } => cues.len(),
-        _ => 0,
+    let translation_target = prepared.requests.iter().find_map(|request| match request {
+        RequestTask::Translation {
+            target_language, ..
+        } => Some(target_language.clone()),
+        _ => None,
+    });
+    let blocks: Vec<_> = prepared
+        .requests
+        .into_iter()
+        .enumerate()
+        .map(|(ordinal, task)| match task {
+            RequestTask::Vocabulary {
+                cues, context_cues, ..
+            }
+            | RequestTask::Explanation {
+                cues, context_cues, ..
+            }
+            | RequestTask::Translation {
+                cues, context_cues, ..
+            } => Some(Arc::new(SubtitleBlock {
+                ordinal: ordinal as u32,
+                targets: cues,
+                surrounding: context_cues,
+            })),
+            _ => None,
+        })
+        .collect();
+    let subtitles_for = |requests: &[&RequestScope]| {
+        QuoteSubtitles::from_blocks(
+            requests
+                .iter()
+                .filter_map(|r| blocks[r.ordinal as usize].clone()),
+        )
     };
-    let target_cue_count = remaining.iter().map(|r| target_cues(r.ordinal)).sum();
+    let subtitles = subtitles_for(&remaining);
     let approved = state.ai.approved_request_scope(&quote.id)?;
     let approval_recorded = approved.is_some();
     let original_only = || {
@@ -148,14 +202,9 @@ pub(super) fn quote_for_ui_with_policy(
                 .collect::<Vec<_>>();
             ApprovedQuoteScope {
                 approval_recorded,
-                plan_target_cue_count: prepared
-                    .requests
-                    .iter()
-                    .enumerate()
-                    .map(|(ordinal, _)| target_cues(ordinal as u32))
-                    .sum(),
-                plan_request_count: prepared.requests.len(),
-                target_cue_count: accepted.iter().map(|r| target_cues(r.ordinal)).sum(),
+                plan_subtitles: QuoteSubtitles::from_blocks(blocks.iter().flatten().cloned()),
+                plan_request_count: blocks.len(),
+                subtitles: subtitles_for(&accepted),
                 request_count: accepted.len(),
                 send_duration_ms: accepted.iter().map(|r| r.audio_duration_ms).sum(),
                 total_output_tokens: accepted
@@ -165,12 +214,6 @@ pub(super) fn quote_for_ui_with_policy(
                 max_retries,
             }
         });
-    let translation_target = prepared.requests.iter().find_map(|request| match request {
-        RequestTask::Translation {
-            target_language, ..
-        } => Some(target_language.clone()),
-        _ => None,
-    });
     let apply_policy = prepared.apply_policy;
     Ok(AiQuote {
         approved_scope,
@@ -207,7 +250,7 @@ pub(super) fn quote_for_ui_with_policy(
         is_retry,
         focus_term,
         apply_policy,
-        target_cue_count,
+        subtitles,
         skipped_unusable_cues: 0,
     })
 }

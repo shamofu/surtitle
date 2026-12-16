@@ -68,6 +68,7 @@ impl StudyView {
         cx: &mut Context<Self>,
     ) {
         if tab != self.companion_tab || !self.companion_open {
+            self.captures.close_menu();
             let transfer_focus = self.companion_has_focus(window, cx);
             self.retained_selection = None;
             self.clear_retained_after_up = false;
@@ -108,14 +109,13 @@ impl StudyView {
 
     pub(super) fn close_companion(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.companion_open {
-            self.retained_selection = None;
-            self.clear_retained_after_up = false;
-            gpui_kit::base::TextSelection::clear(window, cx);
+            self.clear_cue_selection(window, cx);
             if self.companion_has_focus(window, cx) {
                 self.focus.focus(window, cx);
             }
         }
         self.companion_open = false;
+        self.captures.close_menu();
         self.save_study_memo(cx);
         cx.notify();
     }
@@ -364,22 +364,7 @@ impl StudyView {
         if self.sources.read(cx).frozen() {
             return;
         }
-        let (cues, term) = if let Some((cue, text)) = self.selected_text(window, cx) {
-            (vec![cue], Some(text))
-        } else {
-            let indices = if self.selected.is_empty() {
-                self.current_caption(cx).into_iter().collect::<Vec<_>>()
-            } else {
-                self.selected.iter().copied().collect()
-            };
-            (
-                indices
-                    .into_iter()
-                    .filter_map(|index| self.segments.get(index).cloned())
-                    .collect(),
-                None,
-            )
-        };
+        let (cues, term) = self.phrase_selection(window, cx);
         if cues.is_empty() {
             return;
         }
@@ -647,12 +632,13 @@ impl StudyView {
                     .gap_2()
                     .mt_4()
                     .child(
-                        button("save-meaning-phrase")
-                            .primary()
-                            .icon(IconName::BookmarkPlus)
-                            .label(t("候補に保存", "Save as candidate"))
-                            .disabled(disabled)
-                            .on_click(cx.listener(|this, _, _, cx| this.edit_meaning("phrase", cx))),
+                        self.captures.button(
+                            button("save-meaning-phrase")
+                                .primary()
+                                .on_click(cx.listener(|this, _, _, cx| this.edit_meaning("phrase", cx))),
+                            self.captures.target(&self.meaning_cues, self.meaning_term.as_deref()).as_ref(),
+                            SaveStyle::Meaning, cx.weak_entity(), ja, disabled,
+                        ),
                     )
                     .child(
                         button("meaning-resume")
@@ -782,7 +768,7 @@ impl StudyView {
     }
 
     fn prepare_suggestion(&mut self, index: usize, cx: &mut Context<Self>) {
-        if self.candidate_busy || self.sources.read(cx).frozen() {
+        if self.sources.read(cx).frozen() {
             return;
         }
         let Some(candidate) = self.candidates.get(index) else {
@@ -792,7 +778,10 @@ impl StudyView {
         let value = candidate.value.clone();
         let cues = candidate.cues.clone();
         let signature = candidate.media_signature.clone();
-        self.candidate_busy = true;
+        if !self.captures.begin(&cues, Some(&value.term)) {
+            return;
+        }
+        cx.notify();
         let receiver = self.session.update(cx, |session, cx| {
             session.prepare_candidate(value, cues, signature, cx)
         });
@@ -808,15 +797,7 @@ impl StudyView {
                 .into())
             });
             let _ = view.update(cx, |this, cx| {
-                this.candidate_busy = false;
-                match result {
-                    Ok(capture) => {
-                        this.candidates_error = None;
-                        this.candidate_saved(capture);
-                    }
-                    Err(error) => this.candidates_error = Some(error),
-                }
-                cx.notify();
+                this.finish_capture(result, cx);
             });
         })
         .detach();
@@ -1442,11 +1423,12 @@ impl StudyView {
                                         })),
                                 )
                                 .child(
-                                    compact_button(format!("save-suggestion-{}", value.id))
-                                        .icon(IconName::BookmarkPlus)
-                                        .label(t("候補に保存", "Save as candidate"))
-                                        .disabled(self.candidate_busy || self.sources.read(cx).frozen())
-                                        .on_click(cx.listener(move |this, _, _, cx| this.prepare_suggestion(index, cx))),
+                                    self.captures.button(
+                                        compact_button(format!("save-suggestion-{}", value.id))
+                                            .on_click(cx.listener(move |this, _, _, cx| this.prepare_suggestion(index, cx))),
+                                        self.captures.target(&candidate.cues, Some(&value.term)).as_ref(),
+                                        SaveStyle::Suggestion(index), cx.weak_entity(), ja, self.sources.read(cx).frozen(),
+                                    ),
                                 ),
                         )
                 })))
