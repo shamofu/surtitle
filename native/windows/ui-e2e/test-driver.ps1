@@ -14,6 +14,37 @@ Write-Output 'Native UI driver polling test passed.'
 Add-Type -AssemblyName WindowsBase
 . (Join-Path $PSScriptRoot 'compositor.ps1')
 
+function Test-CompositorOverlayPoints {
+    $viewport = [Windows.Rect]::new(103, 109, 556, 290)
+    $preview = [Windows.Rect]::new(303, 89, 116, 36)
+    $point = Get-UiCompositorOverlayPoint $preview $viewport
+    if ($point.X -ne 361 -or $point.Y -ne 117) {
+        throw "Expected Preview next over the video at (361,117) in the 1022 x 719 fixture, got ($($point.X),$($point.Y))."
+    }
+
+    $child = [Windows.Rect]::new(123, 109, 516, 290)
+    $edge = [Windows.Rect]::new(103, 154, 32, 36)
+    $point = Get-UiCompositorOverlayPoint $edge $viewport $child
+    if ($point.X -ne 129 -or $point.Y -ne 172) {
+        throw "Expected the 12-pixel strip inside the child at (129,172), got ($($point.X),$($point.Y))."
+    }
+    $point = Get-UiCompositorOverlayPoint $edge
+    if ($point.X -ne 119 -or $point.Y -ne 172) { throw 'A modal button must keep its own center.' }
+
+    foreach ($bounds in [Windows.Rect]::new(103, 154, 31, 36), [Windows.Rect]::new(303, 84, 116, 36),
+                        [Windows.Rect]::new(103, 154, 16, 36)) {
+        try {
+            $null = Get-UiCompositorOverlayPoint $bounds $viewport $child
+            throw "Accepted insufficient video overlap for $bounds."
+        } catch {
+            if ($_.Exception.Message -notlike '*must be an interactive overlay over the video*') { throw }
+        }
+    }
+}
+
+Test-CompositorOverlayPoints
+Write-Output 'Compositor overlay point tests passed.'
+
 function New-CompositorImage([string]$Name, [Drawing.Color]$Background, [int]$Bars = 0, [switch]$BlackViewport) {
     $path = Join-Path $fixture.FullName "$Name.png"
     $bitmap = [Drawing.Bitmap]::new(160, 160)

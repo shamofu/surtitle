@@ -8,7 +8,7 @@ public static class SurtitleCompositorProbe {
     delegate bool ChildCallback(IntPtr window, IntPtr data);
     [DllImport("user32.dll")] static extern bool EnumChildWindows(IntPtr parent, ChildCallback callback, IntPtr data);
     [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr window);
-    [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr window, out Rect rect);
+    [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr window, out Rect rect);
     [DllImport("user32.dll")] public static extern bool GetCursorPos(out Point point);
     [DllImport("user32.dll")] static extern IntPtr WindowFromPhysicalPoint(Point point);
     [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern int GetClassName(IntPtr window, StringBuilder name, int size);
@@ -179,9 +179,24 @@ function Get-UiCompositorPlaybackPosition {
     }
 }
 
-function Click-UiCompositorOverlay($Window, $Control, [IntPtr]$VideoWindow) {
-    # UIA can resolve the window underneath a GPUI popup or the native
-    # child through a hole. Check the actual input HWND at the control center.
+function Get-UiCompositorOverlayPoint([Windows.Rect]$Bounds, $Viewport, $ChildBounds) {
+    $target = $Bounds
+    if ($null -ne $Viewport) {
+        $target = [Windows.Rect]::Intersect($Viewport, $Bounds)
+        if ($null -ne $ChildBounds) {
+            $target = [Windows.Rect]::Intersect($target, $ChildBounds)
+        }
+        if ($target.Width -lt 12 -or $target.Height -lt 12) {
+            throw "The playback setting must be an interactive overlay over the video. Control=$Bounds viewport=$Viewport child=$ChildBounds overlap=$target."
+        }
+    }
+    $point = [SurtitleCompositorProbe+Point]::new()
+    $point.X = [int]($target.Left + $target.Width / 2)
+    $point.Y = [int]($target.Top + $target.Height / 2)
+    return $point
+}
+
+function Click-UiCompositorOverlay($Window, $Control, [IntPtr]$VideoWindow, $Viewport) {
     $handle = [IntPtr]$Window.Current.NativeWindowHandle
     $label = $Control.Current.Name
     $bounds = $Control.Current.BoundingRectangle
@@ -189,9 +204,18 @@ function Click-UiCompositorOverlay($Window, $Control, [IntPtr]$VideoWindow) {
         $Control.Current.ProcessId -ne $script:UiApp.Id) {
         throw "'$label' is not a visible, enabled fixture control with screen bounds."
     }
-    $point = [SurtitleCompositorProbe+Point]::new()
-    $point.X = [int]($bounds.Left + $bounds.Width / 2)
-    $point.Y = [int]($bounds.Top + $bounds.Height / 2)
+    $childBounds = if ($null -ne $Viewport -and $VideoWindow -ne [IntPtr]::Zero) {
+        $rect = [SurtitleCompositorProbe+Rect]::new()
+        if (![SurtitleCompositorProbe]::GetWindowRect($VideoWindow, [ref]$rect)) {
+            throw "Cannot locate the child video HWND=$VideoWindow for '$label'."
+        }
+        [Windows.Rect]::new($rect.Left, $rect.Top, $rect.Right - $rect.Left, $rect.Bottom - $rect.Top)
+    }
+    $point = Get-UiCompositorOverlayPoint $bounds $Viewport $childBounds
+    if ($null -ne $Viewport) {
+        Write-Host "'$label' at ($($point.X),$($point.Y)). Control=$bounds viewport=$Viewport child=$childBounds."
+    }
+    # UIA can see through a GPUI popup. Verify the actual input HWND at the click point.
     try {
         $null = Wait-UiState {
             [SurtitleUiDesktop]::OverlayReceivesPoint($handle, $point.X, $point.Y) -and
@@ -239,12 +263,8 @@ function Test-UiCompositorPlaying([string]$Mode, $Window, [IntPtr]$VideoWindow) 
 
         Click-Ui -Name 'Playback settings' -Type Button -Physical
         $preview = Wait-Ui -Name 'Preview next' -Type TabItem -Enabled -Seconds 5
-        $settingsOverlap = [Windows.Rect]::Intersect($video.Current.BoundingRectangle, $preview.Current.BoundingRectangle)
-        if ($settingsOverlap.Width -lt 12 -or $settingsOverlap.Height -lt 12) {
-            throw 'The playback setting must be an interactive overlay over the video.'
-        }
         $null = Save-UiCompositorImage $handle "$Mode-playing-settings"
-        $settingPoint = Click-UiCompositorOverlay $Window $preview $VideoWindow
+        $settingPoint = Click-UiCompositorOverlay $Window $preview $VideoWindow -Viewport $video.Current.BoundingRectangle
         $null = Wait-UiState {
             $settings = Get-Content (Join-Path $script:ProfileDir 'preferences.json') -Raw | ConvertFrom-Json
             $settings.settings.captionGapMode -eq 'preview'
@@ -255,7 +275,7 @@ function Test-UiCompositorPlaying([string]$Mode, $Window, [IntPtr]$VideoWindow) 
         if ($VideoWindow -ne [IntPtr]::Zero) {
             $null = Wait-UiState {
                 [SurtitleCompositorProbe]::VideoContains($VideoWindow, $settingPoint.X, $settingPoint.Y)
-            } 'the native child region to reopen at the former playback setting' 5
+            } "the native child region to reopen at the former playback setting ($($settingPoint.X),$($settingPoint.Y))" 5
             Write-Host "The child video region cleared at ($($settingPoint.X),$($settingPoint.Y)) for playback settings and reopened on Escape."
         }
 
@@ -336,6 +356,13 @@ function Test-UiCompositor([string]$Mode) {
     # during a capture would cover them, so establish z-order before opening.
     [SurtitleCompositorProbe]::SetFixtureTopmost($handle, $script:UiApp.Id, $true)
     try {
+        # The popup is constrained by the work area. Align the fixture before measuring the video.
+        $outer = $window.Current.BoundingRectangle
+        $top = [Windows.Forms.Screen]::FromHandle($handle).WorkingArea.Top
+        if ($outer.Top -gt $top) {
+            $window.GetCurrentPattern([Windows.Automation.TransformPattern]::Pattern).Move($outer.Left, $top)
+            $null = Wait-UiState { $window.Current.BoundingRectangle.Top -eq $top } 'the compositor fixture at the top of its work area' 5
+        }
         Test-UiCompositorOverlays $Mode $window $handle
     } finally {
         if (!$script:UiApp.HasExited) {
