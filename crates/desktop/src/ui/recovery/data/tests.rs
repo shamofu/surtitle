@@ -186,6 +186,7 @@ async fn source_discard_rejects_a_changed_draft_without_touching_subtitles() {
 #[test]
 fn recovery_item_formats_readable_localized_fields_without_raw_json() {
     let ai = RecoveryItem::Ai(AiContinuation {
+        example_card_id: None,
         ai_configuration_generation: 1,
         id: "cont-1".into(),
         media_id: "media-1".into(),

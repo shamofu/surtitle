@@ -1,8 +1,10 @@
 //! Read-only job quotes, prepared plans, responses, and reported usage.
 use super::accounting::read_job;
 use super::{AiStore, AttemptSummary, JobQuote, ProviderUsage, RequestCounts, UsageTotals};
-use crate::{AiError, OutputFailureReason, ParsedOutput, PreparedJob, Result};
+use crate::{AiError, OutputFailureReason, ParsedOutput, PreparedJob, RequestTask, Result};
 use rusqlite::params;
+
+pub type StudyHistoryEntry = (String, PreparedJob, Vec<(u32, ParsedOutput)>);
 
 impl AiStore {
     pub fn has_in_flight_attempt(&self, job: &str) -> Result<bool> {
@@ -110,6 +112,64 @@ impl AiStore {
             return Err(AiError::PreparationChanged);
         }
         Ok(plan)
+    }
+
+    /// Read this media's completed study requests in newest-job order.
+    pub fn study_history(&self, media_id: &str) -> Result<Vec<StudyHistoryEntry>> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction()?;
+        let mut jobs = tx.prepare(
+            "SELECT j.id,j.plan_json,j.digest FROM ai_jobs j
+             WHERE j.deleted_at_ms IS NULL
+             AND json_extract(j.plan_json,'$.binding.media_id')=?1
+             AND EXISTS(SELECT 1 FROM ai_requests r WHERE r.job_id=j.id
+                 AND r.state='completed'
+                 AND json_extract(r.response_json,'$.kind') IN ('scene_study','decision','vocabulary'))
+             ORDER BY j.created_at_ms DESC,j.rowid DESC",
+        )?;
+        let mut requests = tx.prepare(
+            "SELECT ordinal,response_json FROM ai_requests
+             WHERE job_id=?1 AND state='completed'
+             AND json_extract(response_json,'$.kind') IN ('scene_study','decision','vocabulary')
+             ORDER BY ordinal",
+        )?;
+        let mut history = Vec::new();
+        let mut rows = jobs.query([media_id])?;
+        while let Some(row) = rows.next()? {
+            let id: String = row.get(0)?;
+            let plan: PreparedJob = serde_json::from_str(&row.get::<_, String>(1)?)?;
+            let expected_digest: String = row.get(2)?;
+            if plan.digest()? != expected_digest {
+                return Err(AiError::PreparationChanged);
+            }
+            let mut results = Vec::new();
+            let mut result_rows = requests.query([&id])?;
+            while let Some(row) = result_rows.next()? {
+                let ordinal: u32 = row.get(0)?;
+                let task = plan
+                    .requests
+                    .get(ordinal as usize)
+                    .ok_or(AiError::PreparationChanged)?;
+                let output = serde_json::from_str(&row.get::<_, String>(1)?)?;
+                if matches!(
+                    (task, &output),
+                    (
+                        RequestTask::SceneStudy { .. },
+                        ParsedOutput::SceneStudy { .. }
+                    ) | (RequestTask::Decision { .. }, ParsedOutput::Decision { .. })
+                        | (
+                            RequestTask::Vocabulary { .. } | RequestTask::Explanation { .. },
+                            ParsedOutput::Vocabulary { .. }
+                        )
+                ) {
+                    results.push((ordinal, output));
+                }
+            }
+            if !results.is_empty() {
+                history.push((id, plan, results));
+            }
+        }
+        Ok(history)
     }
 
     pub fn response(&self, job_id: &str, ordinal: u32) -> Result<Option<ParsedOutput>> {

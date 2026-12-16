@@ -43,6 +43,7 @@ mod capture;
 mod controls;
 use capture::{Captures, SaveStyle};
 mod panels;
+mod scenes;
 pub(super) use controls::popover_occlusion_probe;
 use controls::{PendingControl, WheelSteps};
 use panels::{BoundCandidate, CompanionTab};
@@ -186,6 +187,7 @@ pub(crate) struct StudyView {
     companion_tab: CompanionTab,
     companion_tab_generation: u64,
     viewport_size: Option<gpui_kit::Size<gpui_kit::Pixels>>,
+    scene_browser: scenes::Browser,
     candidates: Vec<BoundCandidate>,
     candidates_loading: bool,
     candidates_error: Option<String>,
@@ -200,6 +202,7 @@ pub(crate) struct StudyView {
     shortcuts_open: bool,
     shortcuts_open_generation: u64,
     meaning_cues: Vec<SubtitleSegment>,
+    meaning_scenes: Vec<surtitle_ai::StudyScene>,
     meaning_term: Option<String>,
     meaning_resume: u64,
     meaning_visible: bool,
@@ -296,7 +299,7 @@ impl StudyView {
                     UiEvent::Changed(change)
                         if matches!(
                             change.domain,
-                            ChangeDomain::Subtitles | ChangeDomain::Restore
+                            ChangeDomain::Subtitles | ChangeDomain::Restore | ChangeDomain::Media
                         ) && change
                             .entity_id
                             .as_ref()
@@ -381,7 +384,12 @@ impl StudyView {
                         });
                         cx.notify();
                     }
-                    UiEvent::Changed(change) if change.domain == ChangeDomain::Review => {
+                    UiEvent::Changed(change)
+                        if matches!(
+                            change.domain,
+                            ChangeDomain::Review | ChangeDomain::Settings | ChangeDomain::Cards
+                        ) =>
+                    {
                         this.refresh_candidates(cx);
                     }
                     _ => {}
@@ -465,6 +473,7 @@ impl StudyView {
             companion_tab: CompanionTab::Transcript,
             companion_tab_generation: 0,
             viewport_size: None,
+            scene_browser: Default::default(),
             candidates: vec![],
             candidates_loading: false,
             candidates_error: None,
@@ -479,6 +488,7 @@ impl StudyView {
             shortcuts_open: false,
             shortcuts_open_generation: 0,
             meaning_cues: vec![],
+            meaning_scenes: vec![],
             meaning_term: None,
             meaning_resume: 0,
             meaning_visible: true,
@@ -2153,8 +2163,8 @@ impl Render for StudyView {
                                                         )
                                                         .item(
                                                             PopupMenuItem::new(t(
-                                                                "意味とフレーズ",
-                                                                "Meaning and phrases",
+                                                                "この場面を学ぶ",
+                                                                "Study this scene",
                                                             ))
                                                             .on_click(move |_, window, cx| {
                                                                 let _ = inspect_view.update(
@@ -3014,12 +3024,12 @@ impl Render for StudyView {
                                             )
                                             .child(
                                                 button("explore-meaning")
-                                                    .label(if scroll_watch { t("意味", "Meaning") } else { t("意味を調べる", "Explore meaning") })
-                                                    .accessibility_label(t("意味を調べる", "Explore meaning"))
+                                                    .label(if scroll_watch { t("学ぶ", "Study") } else { t("この場面を学ぶ", "Study this scene") })
+                                                    .accessibility_label(t("この場面を学ぶ", "Study this scene"))
                                                     .when(scroll_watch, |button| button.h(px(32.)).px(px(9.)))
                                                     .tooltip(t(
-                                                        "意味を調べる (M)",
-                                                        "Explore meaning (M)",
+                                                        "この場面を学ぶ (M)",
+                                                        "Study this scene (M)",
                                                     ))
                                                     .disabled(
                                                         caption_target.is_none()
@@ -3461,7 +3471,7 @@ impl Render for StudyView {
                 .children([
                     ("study-rail-transcript", CompanionTab::Transcript, t("字幕", "Transcript")),
                     ("study-rail-transcription", CompanionTab::Transcription, if self.embedded_ai.is_some() { t("AI依頼", "AI request") } else { t("文字起こし", "Transcription") }),
-                    ("study-rail-suggestions", CompanionTab::Suggestions, t("AIの提案", "Suggestions")),
+                    ("study-rail-suggestions", CompanionTab::Suggestions, t("学ぶ場面", "Scenes")),
                     ("study-rail-tools", CompanionTab::Tools, t("教材管理", "Tools")),
                 ].into_iter().map(|(id,tab,label)|compact_button(id).accessibility_id(id).toggled(reading_only && self.companion_tab == tab).when(reading_only && self.companion_tab == tab, |button| button.primary()).label(label)
                     .on_click(cx.listener(move|this,_,window,cx|this.select_companion(tab,window,cx))))))))

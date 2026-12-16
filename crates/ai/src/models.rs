@@ -2,6 +2,7 @@
 mod audio;
 mod output;
 mod plan;
+mod scene;
 mod task;
 
 pub use audio::{hash_file, AudioAttachment};
@@ -14,6 +15,8 @@ pub(crate) use output::{parse_output, parse_text_output};
 pub use plan::{
     PreparationBinding, PreparedJob, RequestScope, TextFailurePolicy, TranscriptApplyPolicy,
 };
+pub(crate) use scene::parse_decision_choices;
+pub use scene::{ExampleQuery, SceneChoice, SceneNote, StudyScene};
 pub(crate) use task::contains_term as contains_term_flexible;
 pub use task::{RequestTask, SourceCue};
 #[cfg(any(test, feature = "development-validation", feature = "e2e-fixtures"))]

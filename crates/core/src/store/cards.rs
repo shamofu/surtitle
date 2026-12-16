@@ -306,16 +306,29 @@ impl Store {
         }
         // A missing multi-cue translation must remain missing. Reusing only the
         // first subtitle's translation would describe different audio/context.
-        let source_translation = source_cues
-            .iter()
-            .map(|s| {
-                s.translation
-                    .as_ref()
-                    .filter(|t| !t.trim().is_empty())
-                    .cloned()
-            })
-            .collect::<Option<Vec<_>>>()
-            .map(|parts| parts.join("\n"));
+        ensure!(
+            request
+                .translation
+                .as_ref()
+                .is_none_or(|text| text.len() < 64 * 1024),
+            "card is too large"
+        );
+        let translation = request
+            .translation
+            .as_ref()
+            .filter(|text| !text.trim().is_empty())
+            .cloned()
+            .or_else(|| {
+                source_cues
+                    .iter()
+                    .map(|cue| {
+                        cue.translation
+                            .as_deref()
+                            .filter(|text| !text.trim().is_empty())
+                    })
+                    .collect::<Option<Vec<_>>>()
+                    .map(|parts| parts.join("\n"))
+            });
         let key = match capture {
             Some(key) => key,
             None => subtitle_capture_key(
@@ -355,8 +368,10 @@ impl Store {
             start_ms: source_range.start_ms,
             end_ms,
             source_cues,
+            translation: translation.clone(),
         };
         let mut card = target.unwrap_or_else(|| StudyCard {
+            translation_example_id: Some(example.id.clone()),
             id: id(),
             examples: vec![],
             last_reviewed_example_id: None,
@@ -368,7 +383,7 @@ impl Store {
             created_at: at,
             review_count: 0,
             suspended: false,
-            translation: request.translation.clone().or(source_translation),
+            translation,
             explanation: request.explanation.clone(),
             memory: None,
             last_review: None,
@@ -418,7 +433,9 @@ impl Store {
             .iter()
             .position(|example| example.id == example_id)
             .context("Example is no longer on this card")?;
-        let example = source.examples.remove(index);
+        source.translation_example_id = source.translated_example_id().map(str::to_owned);
+        let mut example = source.examples.remove(index);
+        example.translation = source.example_translation(&example).map(str::to_owned);
         let mut target = match destination {
             CardDestination::Existing(id) => {
                 ensure!(id != source_card_id, "Choose a different card");
@@ -427,6 +444,11 @@ impl Store {
             CardDestination::New => {
                 let at = now();
                 StudyCard {
+                    translation_example_id: Some(example.id.clone()),
+                    translation: example.translation.clone(),
+                    example: example
+                        .original_text()
+                        .unwrap_or_else(|| source.example.clone()),
                     id: id(),
                     examples: vec![],
                     last_reviewed_example_id: None,
@@ -453,6 +475,7 @@ impl Store {
                 break;
             }
         }
+        target.translation_example_id = target.translated_example_id().map(str::to_owned);
         target.examples.insert(position, example);
         self.put_card(&source)?;
         self.put_card(&target)?;

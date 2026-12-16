@@ -41,16 +41,17 @@ fn review_filters_examples_and_grades_only_the_revealed_scene(cx: &mut TestAppCo
     let initial = harness.replace_card(cx, |card| {
         card.meaning = "Test meaning".into();
         card.example = "An editable teaching example.".into();
+        card.translation = Some("Translation of scene A.".into());
         card.examples[0].source_cues[0].text = "Saved scene A.".into();
         card.examples[0].audio_path = Some(audio.to_string_lossy().into_owned());
         let mut second = card.examples[0].clone();
         second.id = "example-b".into();
         second.capture_key = "test:example-b".into();
-        second.capture_key = "test:example-b".into();
         second.media_id = "other-media".into();
         second.source_title = "Other media".into();
         second.source_cues[0].media_id = second.media_id.clone();
         second.source_cues[0].text = "Saved scene B.".into();
+        second.translation = Some("Translation of scene B.".into());
         second.audio_path = Some(
             harness
                 .root
@@ -76,6 +77,10 @@ fn review_filters_examples_and_grades_only_the_revealed_scene(cx: &mut TestAppCo
         assert_eq!(
             window.find("review-original").value(),
             Some("Saved scene A.")
+        );
+        assert_eq!(
+            window.find("review-translation").value(),
+            Some("Translation of scene A.")
         );
     })
     .unwrap();
@@ -107,6 +112,10 @@ fn review_filters_examples_and_grades_only_the_revealed_scene(cx: &mut TestAppCo
         assert!(window.try_find("review-meaning").is_none());
         window.click("review-reveal", app);
         window.render_frame(app);
+        assert_eq!(
+            window.find("review-translation").value(),
+            Some("Translation of scene B.")
+        );
         window.click("good", app);
     })
     .unwrap();

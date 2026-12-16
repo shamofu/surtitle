@@ -249,6 +249,9 @@ impl RequestDialog {
             .map(|s| s.settings.ai_configuration_generation)
             .unwrap_or_default()
     }
+    fn is_decision(&self) -> bool {
+        matches!(self.value.kind.as_str(), "recommend" | "examples")
+    }
     fn purpose(&self) -> &'static str {
         match self.value.kind.as_str() {
             "transcribe" => "transcription",
@@ -311,9 +314,10 @@ impl RequestDialog {
         if self.waiting_for_duration
             || !self.credential_configured(cx)
             || self.range(cx).is_err()
-            || !self
-                .model(cx)
-                .is_some_and(|m| !m.model_id.trim().is_empty() && m.max_output_tokens > 0)
+            || !self.is_decision()
+                && !self
+                    .model(cx)
+                    .is_some_and(|m| !m.model_id.trim().is_empty() && m.max_output_tokens > 0)
         {
             return;
         }
@@ -547,29 +551,33 @@ impl RequestDialog {
                 return;
             }
         };
-        let selected = match self.model_form.read(cx).selected(cx) {
-            Ok(model) => model,
-            Err(error) => {
-                self.error = Some(localized(cx, error));
+        let model = if self.is_decision() {
+            None
+        } else {
+            let selected = match self.model_form.read(cx).selected(cx) {
+                Ok(model) => model,
+                Err(error) => {
+                    self.error = Some(localized(cx, error));
+                    cx.notify();
+                    return;
+                }
+            };
+            if selected.model_id.trim().is_empty() || selected.max_output_tokens == 0 {
+                self.error = Some(localized(
+                    cx,
+                    "送信準備の前にAI設定でモデルを選択してください。 / Select a model in Settings before preparing the request.",
+                ));
                 cx.notify();
                 return;
             }
+            self.value
+                .models
+                .insert(self.purpose().into(), selected.clone());
+            Some(selected)
         };
-        if selected.model_id.trim().is_empty() || selected.max_output_tokens == 0 {
-            self.error = Some(localized(
-                cx,
-                "送信準備の前にAI設定でモデルを選択してください。 / Select a model in Settings before preparing the request.",
-            ));
-            cx.notify();
-            return;
-        }
-        self.value
-            .models
-            .insert(self.purpose().into(), selected.clone());
         self.persist(cx);
         let revision = self.revision;
         let value = self.value.clone();
-        let model = Some(selected);
         let backend = self.session.read(cx).backend.clone();
         let state = backend.state.clone();
         let host = backend.host.clone();
@@ -620,12 +628,13 @@ impl RequestDialog {
                     ) {
                         return Err(changed_msg);
                     }
-                    let focus_term = (value.kind == "vocabulary"
+                    let focus_term = (matches!(value.kind.as_str(), "vocabulary" | "study")
                         && !value.focus_term.trim().is_empty())
                     .then(|| value.focus_term.trim().into());
                     let quote = commands::ai::create_quote(
                         &state,
                         QuoteRequest {
+                            example_card_id: value.example_card_id,
                             source_cue_ids: value.source_cue_ids,
                             ai_configuration_generation: Some(value.ai_configuration_generation),
                             media_id: value.media_id,
@@ -855,9 +864,10 @@ impl Render for RequestDialog {
         let generation = self.configuration(cx);
         let credential_configured = self.credential_configured(cx);
         let chosen = self.model(cx);
-        let model_configured = chosen
-            .as_ref()
-            .is_some_and(|m| !m.model_id.trim().is_empty() && m.max_output_tokens > 0);
+        let model_configured = self.is_decision()
+            || chosen
+                .as_ref()
+                .is_some_and(|m| !m.model_id.trim().is_empty() && m.max_output_tokens > 0);
         let media = model
             .snapshot
             .as_ref()
@@ -917,9 +927,10 @@ impl Render for RequestDialog {
                             .text_color(theme.muted_foreground),
                     )
             })
-            .when(!self.options_open && !self.started, |header| {
-                header.children(self.model_form.read(cx).thinking_notice(cx))
-            });
+            .when(
+                !self.options_open && !self.started && !self.is_decision(),
+                |header| header.children(self.model_form.read(cx).thinking_notice(cx)),
+            );
         let mut content = column().p_6().gap_4();
         if self.retired() {
             content = content.child(
@@ -961,37 +972,45 @@ impl Render for RequestDialog {
             ));
         } else {
             let mut options = column().gap_3();
-            let kinds = [
-                ("transcribe", localized(cx, "文字起こし / Transcribe")),
-                ("translate", localized(cx, "翻訳 / Translate")),
-                (
-                    "vocabulary",
-                    localized(cx, "語彙・解説 / Vocabulary and explanation"),
-                ),
-            ];
-            let selected_kind = kinds.iter().position(|(kind, _)| *kind == self.value.kind);
-            let owner = cx.entity().downgrade();
-            let kind_ids = ["transcribe", "translate", "vocabulary"];
-            options = options.child(
-                SegmentedControl::new("ai-request-kind")
-                    .self_start()
-                    .options(
-                        kinds
-                            .into_iter()
-                            .map(|(kind, label)| SegmentedOption::new(kind, label)),
-                    )
-                    .selected_index(selected_kind)
-                    .disabled(frozen)
-                    .accessibility_label(localized(cx, "AIの依頼種別 / AI request kind"))
-                    .on_select(move |ix, _, cx| {
-                        if let Some(kind) = kind_ids.get(ix) {
-                            let _ = owner.update(cx, |this, cx| {
-                                this.value.kind = (*kind).into();
-                                this.changed(cx);
-                            });
-                        }
-                    }),
-            );
+            if !self.is_decision() && self.value.kind != "study" {
+                let kinds = [
+                    ("transcribe", localized(cx, "文字起こし / Transcribe")),
+                    ("translate", localized(cx, "翻訳 / Translate")),
+                    (
+                        "vocabulary",
+                        localized(cx, "語彙・解説 / Vocabulary and explanation"),
+                    ),
+                ];
+                let kinds = &kinds[..if self.value.kind == "vocabulary" {
+                    3
+                } else {
+                    2
+                }];
+                let selected_kind = kinds.iter().position(|(kind, _)| *kind == self.value.kind);
+                let owner = cx.entity().downgrade();
+                let kind_ids = ["transcribe", "translate", "vocabulary"];
+                options = options.child(
+                    SegmentedControl::new("ai-request-kind")
+                        .self_start()
+                        .options(
+                            kinds
+                                .iter()
+                                .cloned()
+                                .map(|(kind, label)| SegmentedOption::new(kind, label)),
+                        )
+                        .selected_index(selected_kind)
+                        .disabled(frozen)
+                        .accessibility_label(localized(cx, "AIの依頼種別 / AI request kind"))
+                        .on_select(move |ix, _, cx| {
+                            if let Some(kind) = kind_ids.get(ix) {
+                                let _ = owner.update(cx, |this, cx| {
+                                    this.value.kind = (*kind).into();
+                                    this.changed(cx);
+                                });
+                            }
+                        }),
+                );
+            }
             if self.value.kind == "transcribe" {
                 let owner = cx.entity().downgrade();
                 options = options.child(
@@ -1064,20 +1083,27 @@ impl Render for RequestDialog {
                             ),
                     ),
             );
-            if self.value.kind == "vocabulary" {
-                let label = localized(
-                    cx,
-                    "解説する表現（空欄なら語彙提案） / Phrase to explain; blank finds expressions",
-                );
+            if self.value.kind == "vocabulary"
+                || self.value.kind == "study" && self.value.source_cue_ids.len() <= 1
+            {
+                let label = if self.value.kind == "study" {
+                    localized(cx, "学びたい表現（任意） / Expression to study (optional)")
+                } else {
+                    localized(
+                        cx,
+                        "解説する表現（空欄なら語彙提案） / Phrase to explain; blank finds expressions",
+                    )
+                };
                 options = options.child(
                     column()
                         .child(label.clone())
                         .child(Input::new(&self.focus).aria_label(label).disabled(frozen)),
                 );
             }
-            options = options.child(self.model_form.clone());
-            options = options.child(div().text_color(theme.muted_foreground).child(
-                locale_format!(
+            if !self.is_decision() {
+                options = options.child(self.model_form.clone());
+                options = options.child(div().text_color(theme.muted_foreground).child(
+                    locale_format!(
                 cx,
                 "Vertex AI · モデル: {}",
                 "Vertex AI · model: {}",
@@ -1087,12 +1113,17 @@ impl Render for RequestDialog {
                     .filter(|id| !id.trim().is_empty())
                     .unwrap_or(model.text("未設定", "Not configured"))
             ),
-            ));
+                ));
+            }
             content = content
                 .child(
                     Button::new("ai-request-options")
                         .self_start()
-                        .label(localized(cx, "対象とモデルを変更 / Change scope and model"))
+                        .label(if self.is_decision() {
+                            localized(cx, "対象範囲を変更 / Change scope")
+                        } else {
+                            localized(cx, "対象とモデルを変更 / Change scope and model")
+                        })
                         .toggled(self.options_open)
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.options_open = !this.options_open;

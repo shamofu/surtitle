@@ -96,6 +96,8 @@ pub struct UnknownAttemptSummary {
 #[serde(rename_all = "camelCase")]
 pub struct QuoteRequest {
     #[serde(default)]
+    pub(crate) example_card_id: Option<String>,
+    #[serde(default)]
     pub(crate) ai_configuration_generation: Option<u64>,
     #[serde(default)]
     pub(crate) source_cue_ids: Vec<String>,
@@ -111,6 +113,7 @@ pub struct QuoteRequest {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AiQuote {
+    pub(crate) example_card_id: Option<String>,
     pub(crate) approved_scope: Option<ApprovedQuoteScope>,
     pub(crate) translation_target: Option<String>,
     pub(crate) ai_configuration_generation: u64,
@@ -209,6 +212,8 @@ pub struct SavedTranslation {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VocabularyCandidate {
+    #[serde(skip)]
+    pub(crate) scene: Option<Arc<scenes::NoteSource>>,
     pub(crate) id: String,
     pub(crate) media_id: String,
     pub(crate) segment_id: String,
@@ -243,6 +248,7 @@ pub struct PreparationSummary {
 
 pub(crate) mod bindings;
 pub(crate) mod runtime;
+pub(crate) mod scenes;
 pub(crate) mod scheduler;
 pub(crate) mod snapshot;
 use bindings::*;

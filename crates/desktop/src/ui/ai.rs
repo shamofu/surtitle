@@ -101,6 +101,9 @@ pub(super) fn job_kind_label(kind: &str, cx: &gpui_kit::App) -> String {
         "transcribe" => ui_text(cx, "文字起こし", "Transcription").to_owned(),
         "translate" => ui_text(cx, "翻訳", "Translation").to_owned(),
         "vocabulary" => ui_text(cx, "語彙・解説", "Vocabulary and explanation").to_owned(),
+        "study" => ui_text(cx, "選んだ場面を学ぶ", "Study selected scenes").to_owned(),
+        "recommend" => ui_text(cx, "学ぶ場面を探す", "Find scenes to study").to_owned(),
+        "examples" => ui_text(cx, "別の用例を探す", "Find other examples").to_owned(),
         other => other.to_owned(),
     }
 }
@@ -459,18 +462,25 @@ pub(super) fn job_issue_summary(issue: &surtitle_ai::JobIssue, cx: &gpui_kit::Ap
         "Issue: {cause}{status_note}{range_note} · Next: {action}"
     )
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum AiKind {
     Translation,
+    #[cfg(test)]
     Vocabulary,
-    Explanation,
+    Study,
+    Recommend,
+    Examples(String),
     Transcription,
 }
 impl AiKind {
-    pub fn as_str(self) -> &'static str {
+    pub fn as_str(&self) -> &'static str {
         match self {
             Self::Translation => "translate",
-            Self::Vocabulary | Self::Explanation => "vocabulary",
+            #[cfg(test)]
+            Self::Vocabulary => "vocabulary",
+            Self::Study => "study",
+            Self::Recommend => "recommend",
+            Self::Examples(_) => "examples",
             Self::Transcription => "transcribe",
         }
     }
@@ -837,6 +847,10 @@ impl AiView {
         };
         let settings = &self.session.read(cx).snapshot.as_ref().unwrap().settings;
         let value = AiContinuation {
+            example_card_id: match &intent.kind {
+                AiKind::Examples(card_id) => Some(card_id.clone()),
+                _ => None,
+            },
             ai_configuration_generation: settings.ai_configuration_generation,
             id: uuid::Uuid::new_v4().to_string(),
             media_id: media.id.clone(),
@@ -2149,12 +2163,7 @@ fn render_activity_row(
                 .and_then(|snapshot| snapshot.media.iter().find(|m| m.id == value.media_id))
                 .map(|media| media.title.as_str())
                 .unwrap_or(value.media_id.as_str());
-            let purpose = match value.kind.as_str() {
-                "transcribe" => ui_text(cx, "文字起こし", "Transcription"),
-                "translate" => ui_text(cx, "翻訳", "Translation"),
-                "vocabulary" => ui_text(cx, "語彙・解説", "Vocabulary and explanation"),
-                other => other,
-            };
+            let purpose = job_kind_label(&value.kind, cx);
             let resume_view = view.clone();
             let discard_view = view.clone();
             column()
@@ -2974,6 +2983,9 @@ fn paid_action(kind: &str, focus: Option<&str>, cx: &gpui_kit::App) -> String {
     match kind {
         "transcribe" => ui_text(cx, "有料で字幕を作る", "Create subtitles (paid)"),
         "translate" => ui_text(cx, "有料で翻訳する", "Translate (paid)"),
+        "recommend" => ui_text(cx, "有料で場面を探す", "Find scenes (paid)"),
+        "examples" => ui_text(cx, "有料で用例を探す", "Find examples (paid)"),
+        "study" => ui_text(cx, "有料で訳と使い方を生成", "Generate notes (paid)"),
         _ if focus.is_some_and(|term| !term.trim().is_empty()) => {
             ui_text(cx, "有料で解説する", "Explain phrase (paid)")
         }
@@ -3180,13 +3192,28 @@ pub(super) fn quote_content(quote: &AiQuote, cx: &gpui_kit::App) -> gpui_kit::Di
         .unwrap_or_else(|| text("元の教材が見つかりません", "Source media is unavailable"));
     let payload_label = match quote.kind.as_str() {
         "transcribe" => text("音声", "Audio"),
-        "translate" | "vocabulary" | "explanation" => text("字幕の本文", "Subtitle text"),
+        "translate" | "vocabulary" | "explanation" | "recommend" | "study" => {
+            text("字幕の本文", "Subtitle text")
+        }
+        "examples" => text("字幕とカードの内容", "Subtitles and card details"),
         other => other.into(),
     };
     let apply_label = match (quote.kind.as_str(), quote.apply_policy) {
         ("translate", _) => text(
             "元の字幕に翻訳を反映",
             "Apply translations to the matching subtitles",
+        ),
+        ("recommend", _) => text(
+            "判定後に学ぶ場面を選択",
+            "Choose scenes after classification",
+        ),
+        ("examples", _) => text(
+            "確認した用例だけカードに追加",
+            "Add only examples you confirm",
+        ),
+        ("study", _) => text(
+            "訳と使い方を確認して学習ノートに保存",
+            "Check the translation and usage, then save to your notebook",
         ),
         ("vocabulary" | "explanation", _) => text(
             "届いた提案を確認して候補に保存",
@@ -3242,7 +3269,14 @@ pub(super) fn quote_content(quote: &AiQuote, cx: &gpui_kit::App) -> gpui_kit::Di
     if quote.subtitles.targets.is_some() {
         summary_list = summary_list.child(subtitle_scope(
             "ai-request-blocks",
-            text("今回送信する字幕と時刻", "Subtitle text and timing to send"),
+            if matches!(quote.kind.as_str(), "recommend" | "examples" | "study") {
+                text(
+                    "送信する原文と出典の時刻",
+                    "Text to send and source timestamps",
+                )
+            } else {
+                text("今回送信する字幕と時刻", "Subtitle text and timing to send")
+            },
             quote,
             &quote.subtitles,
             quote.request_count,
@@ -3379,6 +3413,7 @@ mod navigation_tests {
             .block_on(commands::ai::create_quote(
                 &state,
                 QuoteRequest {
+                    example_card_id: None,
                     source_cue_ids: vec!["e2e-ai-recovery-1".into()],
                     ai_configuration_generation: None,
                     media_id: "e2e-ai-recovery".into(),

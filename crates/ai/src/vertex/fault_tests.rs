@@ -16,6 +16,7 @@ use std::{
 #[cfg(feature = "e2e-fixtures")]
 mod mock_provider;
 mod model_boundary_replay;
+mod scene_protocol;
 
 const FAKE_TOKEN: &str = "test-only-bearer-secret-never-persist";
 const FAKE_PROVIDER_SECRET: &str = "test-only-provider-detail-never-expose";
@@ -1641,6 +1642,7 @@ async fn translation_and_explanation_preserve_validated_results_in_both_response
                 ResponseMode::StreamGenerateContent => {
                     FakeResponse::bytes(200, format!("data: {response}\n\n").into_bytes())
                 }
+                ResponseMode::Decisions => unreachable!(),
             };
             let h = Harness::with_response_mode(vec![request], vec![Ok(reply)], true, mode);
             let result = h.execute().await.unwrap().unwrap();
@@ -1664,6 +1666,7 @@ async fn translation_and_explanation_preserve_validated_results_in_both_response
             let endpoint = match mode {
                 ResponseMode::GenerateContent => ":generateContent",
                 ResponseMode::StreamGenerateContent => ":streamGenerateContent?alt=sse",
+                ResponseMode::Decisions => unreachable!(),
             };
             assert!(requests[0].url.ends_with(endpoint));
         }

@@ -7,6 +7,14 @@ use crate::application::ai::QuoteRequest;
 use crate::application::ai::SavedAiResult;
 use crate::application::ai::VocabularyCandidate;
 
+pub(crate) fn study_panel(
+    state: &AppState,
+    media_id: &str,
+    card: Option<&str>,
+) -> Result<crate::application::ai::scenes::StudyPanel, String> {
+    crate::application::ai::scenes::panel(state, media_id, card).map_err(crate::application::err)
+}
+
 pub fn get_ai_runtime(
     state: &AppState,
     job_id: String,
@@ -325,13 +333,6 @@ pub fn list_job_vocabulary_candidates(
     job_id: &str,
 ) -> std::result::Result<Vec<VocabularyCandidate>, String> {
     crate::application::ai::results::vocabulary_candidates(state.clone(), media_id, Some(job_id))
-}
-
-pub fn list_vocabulary_candidates(
-    state: &AppState,
-    media_id: String,
-) -> std::result::Result<Vec<VocabularyCandidate>, String> {
-    crate::application::ai::results::list_vocabulary_candidates(state.clone(), media_id)
 }
 
 #[allow(clippy::too_many_arguments)] // Keep the existing flat IPC argument contract.

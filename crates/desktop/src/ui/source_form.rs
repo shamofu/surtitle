@@ -450,8 +450,7 @@ impl SourceForm {
                     meaning: get("meaning"),
                     example: get("example"),
                     explanation: nonempty(get("explanation")),
-                    // The store derives a complete translation from every bound cue.
-                    translation: None,
+                    translation: nonempty(get("translation")),
                 },
                 destination,
             ))
@@ -1120,7 +1119,9 @@ impl Render for SourceForm {
                     .label(if self.edit_context { t("例文とメモを閉じる", "Hide example and notes") } else { t("例文とメモを編集", "Edit example and notes") })
                     .on_click(cx.listener(|this,_,_,cx|{this.edit_context = !this.edit_context; cx.notify();}))))
                 .when(!self.inline || self.edit_context, |body|body.child(field("example", t("説明用の例文", "Example sentence"), 96.))
-                .child(field("explanation", t("解説・メモ（任意）", "Explanation or notes (optional)"), 72.))))
+                .when(self.inputs.contains_key("translation"), |form| form
+                    .child(field("translation", t("場面の訳", "Scene translation"), 72.)))
+                .child(field("explanation", t("使い方・メモ（任意）", "Usage or notes (optional)"), 72.))))
             .when_some(picker, |body, picker| body.child(picker))
             .when(saved_silence, |body| body.child(muted(t("発話なしと記録", "Marked as no speech"))))
             .when(stale && source.is_empty(), |body| body.child(muted(t("この下書きは教材に保存されています。本文と時刻を引き続き編集できます。", "This draft is saved with the media. You can keep editing its text and times."))))

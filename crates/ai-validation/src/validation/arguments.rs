@@ -68,7 +68,8 @@ pub(super) fn parse_execution(args: &mut Arguments) -> Result<ExecutionConfig> {
         None => ResponseMode::GenerateContent,
         Some(value) if value == "buffered" => ResponseMode::GenerateContent,
         Some(value) if value == "stream" => ResponseMode::StreamGenerateContent,
-        Some(_) => return Err("Response mode must be buffered or stream".into()),
+        Some(value) if value == "decisions" => ResponseMode::Decisions,
+        Some(_) => return Err("Response mode must be buffered, stream or decisions".into()),
     };
     let level = args.take("--thinking-level");
     let budget = args.take("--thinking-budget");

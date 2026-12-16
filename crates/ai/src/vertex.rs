@@ -3,7 +3,7 @@ use crate::{
     ReservedRequest, ResponseMode, Result,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::{future::Future, sync::Arc, time::Duration};
 use zeroize::Zeroizing;
 
@@ -168,17 +168,16 @@ impl Transport for reqwest::Client {
 
     async fn send(
         &self,
-        _: &ReservedRequest,
+        request: &ReservedRequest,
         url: &str,
         token: &str,
         body: &Value,
     ) -> std::result::Result<Self::Response, ()> {
-        self.post(url)
-            .bearer_auth(token)
-            .json(body)
-            .send()
-            .await
-            .map_err(|_| ())
+        let mut builder = self.post(url).bearer_auth(token).json(body);
+        if request.execution.response_mode == ResponseMode::Decisions {
+            builder = builder.header("x-goog-user-project", &request.project_id);
+        }
+        builder.send().await.map_err(|_| ())
     }
 }
 
@@ -346,13 +345,7 @@ async fn execute_observed_with_io(
         None,
     );
     if reservation.execution.response_mode == ResponseMode::StreamGenerateContent
-        && !matches!(
-            reservation.task,
-            RequestTask::Vocabulary { .. }
-                | RequestTask::Explanation { .. }
-                | RequestTask::Translation { .. }
-                | RequestTask::AudioTranscription { .. }
-        )
+        && !reservation.task.supports_streaming()
     {
         store.release_unsent(&reservation.attempt_id, "unsupported_stream_task")?;
         return Err(AiError::Invalid(
@@ -560,7 +553,28 @@ async fn execute_observed_with_io(
         store.mark_unknown(&reservation.attempt_id)?;
         return Err(AiError::UnknownOutcome);
     }
-    let usage = value.get("usageMetadata").filter(|value| !value.is_null());
+    let decision_usage = if reservation.execution.response_mode == ResponseMode::Decisions {
+        match value
+            .get("usage")
+            .filter(|usage| !usage.is_null())
+            .map(normalize_decision_usage)
+            .transpose()
+        {
+            Ok(usage) => usage,
+            Err(_) => {
+                store.mark_unknown_usage(&reservation.attempt_id, &json!({}))?;
+                observe(observer, &reservation, ExecutionStage::Unknown, None, None);
+                return Err(AiError::UnknownOutcome);
+            }
+        }
+    } else {
+        None
+    };
+    let usage = if reservation.execution.response_mode == ResponseMode::Decisions {
+        decision_usage.as_ref()
+    } else {
+        value.get("usageMetadata").filter(|value| !value.is_null())
+    };
     let token_counts = usage.and_then(|report| usage_counts(report).ok());
     if let Some(report) = usage {
         if token_counts.is_none() {
@@ -577,6 +591,8 @@ async fn execute_observed_with_io(
         RequestTask::Vocabulary { .. }
             | RequestTask::Explanation { .. }
             | RequestTask::Translation { .. }
+            | RequestTask::SceneStudy { .. }
+            | RequestTask::Decision { .. }
     );
     let thought_tokens = usage
         .as_ref()
@@ -588,11 +604,13 @@ async fn execute_observed_with_io(
         thought_tokens,
         elapsed_ms: Some(started_at.elapsed().as_millis().min(u64::MAX as u128) as u64),
     };
-    let parsed = if text_task {
-        parse_text_response(&reservation.task, &value)
-    } else {
-        parse_response(&reservation.task, &value)
-            .map_err(|_| crate::OutputFailureReason::InvalidFields)
+    let parsed = match &reservation.task {
+        RequestTask::Decision { scenes, card, .. } => {
+            crate::models::parse_decision_choices(scenes, card.as_ref(), &value)
+        }
+        _ if text_task => parse_text_response(&reservation.task, &value),
+        _ => parse_response(&reservation.task, &value)
+            .map_err(|_| crate::OutputFailureReason::InvalidFields),
     };
     match parsed {
         Ok(output) => {
@@ -704,6 +722,21 @@ fn prepare_body(r: &ReservedRequest) -> Result<Value> {
     Ok(body)
 }
 
+fn normalize_decision_usage(usage: &Value) -> Result<Value> {
+    let input = usage
+        .get("total_input_tokens")
+        .and_then(Value::as_u64)
+        .ok_or(AiError::UnknownOutcome)?;
+    if usage.get("total_output_tokens").and_then(Value::as_u64) != Some(0)
+        || usage
+            .get("total_tokens")
+            .is_some_and(|total| total.as_u64() != Some(input))
+    {
+        return Err(AiError::UnknownOutcome);
+    }
+    Ok(json!({"promptTokenCount":input,"candidatesTokenCount":0,"totalTokenCount":input}))
+}
+
 pub(crate) fn usage_counts(usage: &Value) -> Result<(u64, u64)> {
     let input = usage
         .get("promptTokenCount")
@@ -795,6 +828,10 @@ pub(crate) fn parse_response_version(
     response: &Value,
     version: crate::transcribe::ParserVersion,
 ) -> Result<ParsedOutput> {
+    if let RequestTask::Decision { scenes, card, .. } = task {
+        return crate::models::parse_decision_choices(scenes, card.as_ref(), response)
+            .map_err(|reason| AiError::Invalid(reason.to_string()));
+    }
     let candidates = response
         .get("candidates")
         .and_then(Value::as_array)

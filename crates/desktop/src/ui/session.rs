@@ -119,9 +119,20 @@ pub(crate) enum Route {
 }
 
 #[derive(Debug, Clone)]
+pub(crate) enum SceneDestination {
+    Recommendations,
+    Examples(String),
+    Notes(Vec<String>),
+}
+
+#[derive(Debug, Clone)]
 #[allow(dead_code)]
 pub(crate) enum UiEvent {
     CloseStudyAi,
+    ShowScenes {
+        media_id: String,
+        destination: SceneDestination,
+    },
     PrepareCandidate(CandidateRequest),
     Changed(DataChange),
     Snapshot,

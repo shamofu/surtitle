@@ -655,7 +655,7 @@ fn companion_tabs_present_real_content_and_keep_the_transcript_query(cx: &mut Te
         1,
         "selecting a rail destination must not launch a dialog"
     );
-    click_rail(&harness, "AI suggestions", cx);
+    click_rail(&harness, "Scenes to study", cx);
     harness.wait_window(
         cx,
         harness.window,
@@ -686,48 +686,94 @@ fn study_suggestion_saves_to_notebook_without_leaving_the_list(cx: &mut TestAppC
     let harness = Harness::open(cx);
     let cues = commands::subtitles::list_segments(&harness.state, "ui-media".into()).unwrap();
     let cue = &cues[0];
-    let candidate = crate::application::ai::VocabularyCandidate {
-        id: "one".into(),
-        media_id: cue.media_id.clone(),
-        segment_id: cue.id.clone(),
-        source_cue_ids: vec![cue.id.clone()],
-        start_ms: cue.start_ms,
-        end_ms: cue.end_ms,
-        term: "suggested term".into(),
-        meaning: "its definition".into(),
-        example: cue.text.clone(),
-        explanation: "learner note".into(),
-        translation: cue.translation.clone(),
-    };
+    let snapshot = commands::ai::get_app_snapshot(&harness.state).unwrap();
+    let media = snapshot
+        .media
+        .iter()
+        .find(|m| m.id == cue.media_id)
+        .unwrap();
+    let ledger =
+        surtitle_ai::AiStore::open(harness.root.path().join("data-v1/vertex-usage.sqlite"))
+            .unwrap();
+    let plan = surtitle_ai::PreparedJob::new(
+        "Test study".into(),
+        "offline".into(),
+        "fixture".into(),
+        surtitle_ai::PreparationBinding {
+            media_id: cue.media_id.clone(),
+            transcript_revision: "fixture".into(),
+            source_sha256: crate::application::ai::scenes::media_signature(media).unwrap(),
+            settings_sha256: surtitle_ai::sha256_bytes(b"settings"),
+        },
+        vec![surtitle_ai::RequestTask::SceneStudy {
+            learning_language: media.learning_language.clone(),
+            explanation_language: media.explanation_language.clone(),
+            proficiency: snapshot.settings.proficiency.clone(),
+            focus: None,
+            scenes: vec![surtitle_ai::StudyScene {
+                before: vec![],
+                after: vec![],
+                cues: vec![surtitle_ai::SourceCue {
+                    id: cue.id.clone(),
+                    start_ms: cue.start_ms,
+                    end_ms: cue.end_ms,
+                    text: cue.text.clone(),
+                }],
+            }],
+        }],
+        crate::application::models::fixture_execution(),
+    )
+    .unwrap();
+    let quote = ledger.prepare(plan).unwrap();
+    ledger.approve(&quote.id, &quote.digest).unwrap();
+    let request = ledger.reserve_next(&quote.id).unwrap().unwrap();
+    ledger.validate_dispatch(&request).unwrap();
+    ledger
+        .settle(
+            &request.attempt_id,
+            &serde_json::json!({"promptTokenCount":2,"candidatesTokenCount":1}),
+            Some(&surtitle_ai::ParsedOutput::SceneStudy {
+                notes: vec![surtitle_ai::SceneNote {
+                    term: "suggested term".into(),
+                    quote: "Make yourself".into(),
+                    meaning: "its definition".into(),
+                    tip: "learner note".into(),
+                    translation: "A study translation".into(),
+                }],
+            }),
+            None,
+        )
+        .unwrap();
+    let save = format!("save-suggestion-{}-0-0", quote.id);
     cx.update_window(harness.window, |_, window, app| {
         window.click(("study", 0usize), app)
     })
     .unwrap();
-    click_rail(&harness, "AI suggestions", cx);
-    harness.drain_callbacks(cx);
-    harness.update(cx, |root, _, cx| {
-        root.study.as_ref().unwrap().update(cx, |study, cx| {
-            study.show_suggestion_fixture(candidate, vec![cue.clone()], cx);
-        });
+    click_rail(&harness, "Scenes to study", cx);
+    harness.wait_window(cx, harness.window, "saved scene is available", |window| {
+        window
+            .try_find(save.clone())
+            .is_some_and(|button| button.visible())
     });
     cx.update_window(harness.window, |_, window, app| {
         window.render_frame(app);
-        window.click("save-suggestion-one", app);
+        window.click(save.clone(), app);
     })
     .unwrap();
     harness.wait_window(cx, harness.window, "suggestion saved in place", |window| {
-        window.find("save-suggestion-one").label() == Some("Saved")
+        window.find(save.clone()).label() == Some("Saved")
             && window.find("study-page-suggestions").visible()
     });
     let db = Store::open(harness.root.path().join("data-v1/learning.sqlite")).unwrap();
     let drafts = db.study_candidates().unwrap();
     assert_eq!(drafts.len(), 1);
     assert_eq!(drafts[0].draft.fields["term"], "suggested term");
+    assert_eq!(drafts[0].draft.fields["translation"], "A study translation");
     assert_eq!(drafts[0].draft.fields["meaning"], "its definition");
     assert_eq!(drafts[0].draft.source_cues[0].id, cue.id);
     assert_eq!(cx.read(|app| app.windows().len()), 1);
     cx.update_window(harness.window, |_, window, app| {
-        window.click("save-suggestion-one", app)
+        window.click(save.clone(), app)
     })
     .unwrap();
     harness.wait_window(cx, harness.window, "saved suggestion actions", |window| {

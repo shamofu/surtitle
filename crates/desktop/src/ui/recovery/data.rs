@@ -284,6 +284,9 @@ fn format_ai_continuation(value: &AiContinuation, ja: bool) -> String {
         "transcribe" => t("文字起こし", "Transcription"),
         "translate" => t("翻訳", "Translation"),
         "vocabulary" => t("語彙・解説", "Vocabulary & explanation"),
+        "study" => t("選んだ場面を学ぶ", "Study selected scenes"),
+        "recommend" => t("学ぶ場面を探す", "Find scenes to study"),
+        "examples" => t("別の用例を探す", "Find other examples"),
         other => other,
     };
     let mut lines = vec![

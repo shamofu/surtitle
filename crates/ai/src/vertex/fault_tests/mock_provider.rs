@@ -1,3 +1,4 @@
+use super::scene_protocol::{decision_task, study_task};
 use super::*;
 use crate::{MockProvider, MockScenario};
 
@@ -33,6 +34,9 @@ async fn mock_all_purposes_follow_selected_wire_mode_and_record_provider_usage()
         unreachable!()
     };
     let mut cases = vec![
+        (ResponseMode::GenerateContent, study_task(None)),
+        (ResponseMode::Decisions, decision_task(false)),
+        (ResponseMode::Decisions, decision_task(true)),
         (ResponseMode::GenerateContent, audio.clone()),
         (ResponseMode::StreamGenerateContent, audio),
         (
@@ -55,6 +59,11 @@ async fn mock_all_purposes_follow_selected_wire_mode_and_record_provider_usage()
         );
     }
     for (mode, request) in cases {
+        let expected_choice = if matches!(request, RequestTask::Decision { card: Some(_), .. }) {
+            "match"
+        } else {
+            "b1"
+        };
         let h = fixture(vec![request], mode);
         let approval = approve(&h);
         let output = run(&h, MockScenario::Success, &approval)
@@ -66,6 +75,10 @@ async fn mock_all_purposes_follow_selected_wire_mode_and_record_provider_usage()
             ParsedOutput::Transcript { cues } => assert_eq!(cues[0].text, "Mock subtitle 1."),
             ParsedOutput::Translation { translations } => assert_eq!(translations[0].id, "cue-one"),
             ParsedOutput::Vocabulary { items } => assert_eq!(items[0].source_cue_ids, ["cue-one"]),
+            ParsedOutput::SceneStudy { notes } => {
+                assert_eq!(notes[0].quote, "We ended up having to walk home.")
+            }
+            ParsedOutput::Decision { choices } => assert_eq!(choices[0].choice, expected_choice),
             #[cfg(feature = "development-validation")]
             ParsedOutput::UntimedTranscript { .. } => unreachable!(),
         }

@@ -252,7 +252,7 @@ impl ReviewDialog {
                     .map_err(|error| error.to_string())?;
                     let source =
                         commands::subtitles::list_segments(&state, quote.media_id.clone())?;
-                    let candidates = if quote.kind == "vocabulary" {
+                    let candidates = if matches!(quote.kind.as_str(), "vocabulary" | "study") {
                         commands::ai::list_job_vocabulary_candidates(
                             &state,
                             quote.media_id.clone(),
@@ -1733,9 +1733,53 @@ impl Render for ReviewDialog {
         }
         let mut review_blocked = None;
         if stage == WorkStage::Results {
+            if let Some(quote) = &self.quote
+                && matches!(quote.kind.as_str(), "recommend" | "examples" | "study")
+                && job.is_some_and(|j| j.request_counts.succeeded > 0)
+            {
+                let media_id = quote.media_id.clone();
+                use crate::ui::session::SceneDestination;
+                let destination = if quote.kind == "study" {
+                    SceneDestination::Notes(
+                        quote
+                            .approved_scope
+                            .iter()
+                            .flat_map(|scope| scope.plan_subtitles.blocks.iter())
+                            .flat_map(|block| block.targets.iter().map(|cue| cue.id.clone()))
+                            .collect(),
+                    )
+                } else if let Some(card) = &quote.example_card_id {
+                    SceneDestination::Examples(card.clone())
+                } else {
+                    SceneDestination::Recommendations
+                };
+                let label = match quote.kind.as_str() {
+                    "examples" => localized(cx, "別の用例を確認する / Check other examples"),
+                    "study" => localized(cx, "原文と音声を確認する / Review with audio"),
+                    _ => localized(cx, "学ぶ場面を選ぶ / Choose scenes to study"),
+                };
+                content = content.child(
+                    Button::new("show-study-scenes")
+                        .accessibility_id("show-study-scenes")
+                        .primary()
+                        .self_start()
+                        .label(label)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.session.update(cx, |_, cx| {
+                                cx.emit(UiEvent::ShowScenes {
+                                    media_id: media_id.clone(),
+                                    destination: destination.clone(),
+                                })
+                            });
+                        })),
+                );
+            }
             if !self.loading
                 && self.candidates.is_empty()
-                && job.is_some_and(|j| j.kind == "vocabulary" && j.request_counts.succeeded > 0)
+                && job.is_some_and(|j| {
+                    matches!(j.kind.as_str(), "vocabulary" | "study")
+                        && j.request_counts.succeeded > 0
+                })
             {
                 content = content.child(super::readable_text("ai-review-empty-suggestions", localized(cx,
                     "この範囲で保存できる提案はありません。 / There are no suggestions to save for this range.")));
@@ -1785,7 +1829,11 @@ impl Render for ReviewDialog {
                 content = content.child(
                     super::keyboard_list(
                         "ai-review-candidates-scroll",
-                        localized(cx, "語彙の提案 / Vocabulary suggestions"),
+                        if self.candidates.iter().any(|candidate| candidate.scene.is_some()) {
+                            localized(cx, "学習内容 / Study notes")
+                        } else {
+                            localized(cx, "語彙の提案 / Vocabulary suggestions")
+                        },
                         &self.candidates_list,
                         window,
                         cx,
@@ -1828,6 +1876,7 @@ impl Render for ReviewDialog {
                                 let undo_view = view.clone();
                                 let card = column()
                                     .p_3()
+                                    .gap_2()
                                     .border_1()
                                     .border_color(surface.card_border)
                                     .bg(surface.card)
@@ -1849,10 +1898,6 @@ impl Render for ReviewDialog {
                                         format!("ai-suggestion-{}-example", candidate.id),
                                         candidate.example.clone(),
                                     ))
-                                    .child(super::readable_text(
-                                        format!("ai-suggestion-{}-explanation", candidate.id),
-                                        candidate.explanation.clone(),
-                                    ))
                                     .when_some(
                                         candidate.translation.clone(),
                                         |row, translation| {
@@ -1865,6 +1910,17 @@ impl Render for ReviewDialog {
                                             ))
                                         },
                                     )
+                                    .when_some(
+                                        candidate.scene.as_ref().map(|source| source.quote.clone())
+                                            .filter(|q| !q.is_empty() && q != &candidate.term),
+                                        |body, quote| body.child(super::readable_text(
+                                            format!("ai-suggestion-{}-quote", candidate.id), quote,
+                                        )),
+                                    )
+                                    .child(super::readable_text(
+                                        format!("ai-suggestion-{}-explanation", candidate.id),
+                                        candidate.explanation.clone(),
+                                    ))
                                     .child(locale_format!(
                                         cx,
                                         "元の字幕 {}件 · {}–{}",

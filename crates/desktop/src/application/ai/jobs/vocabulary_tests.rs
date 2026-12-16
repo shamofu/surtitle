@@ -1,5 +1,6 @@
 //! The actual native loop with deterministic, independently settled text requests.
 use super::*;
+mod scenes;
 use std::sync::{Arc, Mutex};
 use surtitle_core::{Media, SubtitleSegment};
 
@@ -73,6 +74,7 @@ impl Fixture {
         let quote = create_quote(
             state.clone(),
             QuoteRequest {
+                example_card_id: None,
                 source_cue_ids: vec![],
                 ai_configuration_generation: None,
                 media_id: "vocabulary".into(),
@@ -255,6 +257,7 @@ async fn translation_quote_ignores_focus_term_skips_unusable_and_unblocks_via_re
     let translation_quote = create_quote(
         fixture.state.clone(),
         QuoteRequest {
+            example_card_id: None,
             source_cue_ids: vec![],
             ai_configuration_generation: None,
             media_id: "vocabulary".into(),
@@ -313,6 +316,7 @@ async fn selecting_one_untimed_passage_targets_only_its_row() {
     let quote = create_quote(
         fixture.state.clone(),
         QuoteRequest {
+            example_card_id: None,
             source_cue_ids: vec!["cue-1".into()],
             ai_configuration_generation: None,
             media_id: "vocabulary".into(),

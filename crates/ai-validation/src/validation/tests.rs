@@ -512,3 +512,48 @@ async fn commands_reject_unknown_options_before_opening_any_data() {
         assert!(!directory.path().join("input.json").exists());
     }
 }
+
+#[test]
+fn scene_examples_prepare_separate_decision_and_generation_plans_without_network() {
+    const DECISION: &str = include_str!("../../../../docs/examples/vertex-decision.json");
+    const STUDY: &str = include_str!("../../../../docs/examples/vertex-scene-study.json");
+    for (input, mode, model, tokens, count) in [
+        (DECISION, "decisions", surtitle_ai::DECISION_MODEL, "0", 2),
+        (STUDY, "stream", "gemini-4-neon", "4096", 1),
+        (STUDY, "buffered", "gemini-future", "4096", 1),
+    ] {
+        let mut options = vec![
+            "--model-id",
+            model,
+            "--location",
+            "global",
+            "--response-mode",
+            mode,
+            "--max-output-tokens",
+            tokens,
+        ];
+        if mode == "stream" {
+            options.extend(["--thinking-level", "MEDIUM"]);
+        }
+        let mut args = Arguments::parse(options.into_iter().map(OsString::from).collect()).unwrap();
+        let execution = parse_execution(&mut args).unwrap();
+        args.finish().unwrap();
+        let task = serde_json::from_str(input).unwrap();
+        let (targets, audio) = super::preparation::source_metadata(&task);
+        assert_eq!(targets.len(), count);
+        assert_eq!(targets[0].id, "lesson-1");
+        assert!(audio.is_none());
+        let plan = make_plan(
+            "study-case".into(),
+            "offline-study".into(),
+            "fixture".into(),
+            task,
+            execution,
+            None,
+        )
+        .unwrap();
+        assert_eq!(plan.requests.len(), 1);
+        let body = plan.request_body_snapshot(0).unwrap();
+        assert_eq!(body.get("questions").is_some(), mode == "decisions");
+    }
+}

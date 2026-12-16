@@ -50,6 +50,7 @@ impl Fixture {
             })
             .collect::<Vec<_>>();
         let candidate = VocabularyCandidate {
+            scene: None,
             id: "candidate".into(),
             media_id: media.id.clone(),
             segment_id: cues[0].id.clone(),

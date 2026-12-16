@@ -41,6 +41,10 @@ pub(super) fn report(context: &Context) -> Result<Value> {
             RequestTask::Explanation {
                 term, proficiency, ..
             } => (Some(term), Some(proficiency)),
+            RequestTask::SceneStudy {
+                focus, proficiency, ..
+            } => (focus.as_ref(), Some(proficiency)),
+            RequestTask::Decision { card, .. } => (card.as_ref().map(|c| &c.term), None),
             _ => (None, None),
         };
         let request_body_sha256 = sha256_bytes(

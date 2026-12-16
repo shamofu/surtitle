@@ -166,6 +166,20 @@ fn structured_answer(task: &RequestTask, subtitle: &str) -> Value {
                 .collect::<String>();
             vocabulary_item(&term, vec!["S1".into()])
         }
+        RequestTask::SceneStudy {
+            scenes,
+            learning_language,
+            focus,
+            ..
+        } => {
+            let notes = scenes.iter().enumerate().map(|(index, scene)| {
+                let target = scene.text(learning_language);
+                let term = focus.as_deref().unwrap_or_else(|| target.split_whitespace().next().unwrap_or_default());
+                json!({"id":format!("S{}",index + 1),"translation":format!("模擬訳：{target}"),"quote":target,"term":term,
+                    "meaning":"模擬の語義","tip":"Offline mock study tip."})
+            }).collect::<Vec<_>>();
+            json!({"notes":notes})
+        }
         RequestTask::AudioTranscription { audio, .. } => {
             // This endpoint expects JSON cues. Use a fixed authored fixture cue
             // only when it fits in the submitted interval.
@@ -180,6 +194,30 @@ fn structured_answer(task: &RequestTask, subtitle: &str) -> Value {
 }
 
 fn wire_response(request: &ReservedRequest, report_usage: bool) -> Vec<u8> {
+    if let RequestTask::Decision { scenes, card, .. } = &request.task {
+        let (choice, probabilities) = if card.is_some() {
+            (
+                "match",
+                json!({"match":0.90,"different":0.05,"unclear":0.05}),
+            )
+        } else {
+            ("b1", json!({"a2":0.05,"b1":0.85,"c1":0.05,"other":0.05}))
+        };
+        let answers: std::collections::BTreeMap<_, _> = (1..=scenes.len())
+            .map(|index| {
+                (
+                    format!("S{index}"),
+                    json!({"type":"choice","choice":choice,"probabilities":probabilities}),
+                )
+            })
+            .collect();
+        let mut raw = json!({"answers":answers});
+        if report_usage {
+            raw["usage"] =
+                json!({"total_input_tokens":12,"total_output_tokens":0,"total_tokens":12});
+        }
+        return raw.to_string().into_bytes();
+    }
     let number = request.ordinal + 1;
     let subtitle = format!("Mock subtitle {number}.");
     let part = if let RequestTask::TranscribePreview { audio, .. } = &request.task {
@@ -201,5 +239,6 @@ fn wire_response(request: &ReservedRequest, report_usage: bool) -> Vec<u8> {
     match request.execution.response_mode {
         ResponseMode::StreamGenerateContent => format!("data: {raw}\n\n").into_bytes(),
         ResponseMode::GenerateContent => raw.to_string().into_bytes(),
+        ResponseMode::Decisions => unreachable!("Decisions response handled above"),
     }
 }

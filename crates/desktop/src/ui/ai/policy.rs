@@ -293,6 +293,7 @@ mod approval_tests {
     use super::*;
     fn quote() -> crate::application::ai::AiQuote {
         crate::application::ai::AiQuote {
+            example_card_id: None,
             approved_scope: None,
             translation_target: None,
             ai_configuration_generation: 3,

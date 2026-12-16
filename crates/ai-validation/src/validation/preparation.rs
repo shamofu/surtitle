@@ -115,15 +115,9 @@ pub(super) fn make_plan(
 ) -> Result<PreparedJob> {
     task.validate().map_err(ai_error)?;
     if execution.response_mode == surtitle_ai::ResponseMode::StreamGenerateContent
-        && !matches!(
-            task,
-            RequestTask::Vocabulary { .. }
-                | RequestTask::Explanation { .. }
-                | RequestTask::Translation { .. }
-                | RequestTask::AudioTranscription { .. }
-        )
+        && !task.supports_streaming()
     {
-        return Err("This transcription adapter requires the synchronous API".into());
+        return Err("The selected task does not support streaming".into());
     }
     let source = source_metadata(&task);
     let source_hash = source
@@ -181,6 +175,10 @@ pub(super) fn settings_digest(
 
 pub(super) fn source_metadata(task: &RequestTask) -> (Vec<surtitle_ai::SourceCue>, Option<String>) {
     match task {
+        RequestTask::SceneStudy { scenes, .. } | RequestTask::Decision { scenes, .. } => (
+            scenes.iter().flat_map(|s| s.cues.iter().cloned()).collect(),
+            None,
+        ),
         RequestTask::Vocabulary { cues, .. }
         | RequestTask::Explanation { cues, .. }
         | RequestTask::Translation { cues, .. } => (cues.clone(), None),

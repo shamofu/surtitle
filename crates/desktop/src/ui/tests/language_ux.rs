@@ -871,6 +871,7 @@ fn review_intervals_undo_scope_card_audio_and_autoplay_setting(cx: &mut TestAppC
             .unwrap();
         store
             .put_card(&StudyCard {
+                translation_example_id: Some("example-fr".into()),
                 id: "card-fr".into(),
                 examples: vec![surtitle_core::CardExample {
                     id: "example-fr".into(),
@@ -879,6 +880,7 @@ fn review_intervals_undo_scope_card_audio_and_autoplay_setting(cx: &mut TestAppC
                     media_id: "ui-media-fr".into(),
                     segment_id: fr_cue.id.clone(),
                     source_cues: vec![fr_cue.clone()],
+                    translation: fr_cue.translation.clone(),
                     audio_path: Some(clip_file.to_string_lossy().into_owned()),
                     audio_clip_range: Some(surtitle_core::AudioClipRange {
                         start_ms: 0,

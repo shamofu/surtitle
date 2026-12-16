@@ -112,7 +112,7 @@ fn ai_snapshot(state: &AppState) -> Result<AiActivity> {
                     // Each saved translation has a matching committed learning-store receipt.
                     JobResultState::Applied
                 } else if q.request_counts.succeeded > 0 && plan.requests.iter().any(|task|
-                    matches!(task, RequestTask::Vocabulary { .. } | RequestTask::Explanation { .. })) {
+                    matches!(task, RequestTask::Vocabulary { .. } | RequestTask::Explanation { .. } | RequestTask::Decision { .. } | RequestTask::SceneStudy { .. })) {
                     JobResultState::Received
                 } else {
                     JobResultState::None

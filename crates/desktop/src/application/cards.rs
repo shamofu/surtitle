@@ -1,6 +1,15 @@
 use super::*;
 use surtitle_core::SaveCard;
 type IpcResult<T> = std::result::Result<T, String>;
+pub(crate) async fn add_reviewed_example(
+    state: AppState,
+    example: super::ai::scenes::ReviewedExample,
+) -> IpcResult<()> {
+    let request = example.request(&state).map_err(err)?;
+    let destination = surtitle_core::CardDestination::Existing(example.card.card_id.clone());
+    save_card_with_audio(state, request, None, destination, None, Some(example)).await
+}
+
 pub async fn save_card_with_editor_draft(
     state: AppState,
     request: SaveCard,
@@ -8,9 +17,19 @@ pub async fn save_card_with_editor_draft(
     destination: surtitle_core::CardDestination,
     operation_id: Option<String>,
 ) -> IpcResult<()> {
-    let state = state.clone();
+    save_card_with_audio(state, request, draft, destination, operation_id, None).await
+}
+
+async fn save_card_with_audio(
+    state: AppState,
+    request: SaveCard,
+    draft: Option<surtitle_core::EditorDraftVersion>,
+    destination: surtitle_core::CardDestination,
+    operation_id: Option<String>,
+    example: Option<super::ai::scenes::ReviewedExample>,
+) -> IpcResult<()> {
     async {
-        crate::application::media_tools::ensure_audio_stream_with_context(
+        let stream = crate::application::media_tools::ensure_audio_stream_with_context(
             &state,
             &request.media_id,
             &surtitle_tools::CancellationToken::new(),
@@ -41,6 +60,9 @@ pub async fn save_card_with_editor_draft(
         audio
             .commit_with(|path| {
                 let db = lock(&state.db)?;
+                if let Some(example) = &example {
+                    example.verify(&db, Some(stream))?;
+                }
                 let saved = db.promote_card_with_source_snapshot(
                     &request,
                     &source,

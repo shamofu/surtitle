@@ -952,13 +952,14 @@ impl SelectionEditor {
             .map(|s| s.settings.ai_configuration_generation)
             .unwrap_or_default();
         let model_continuation = crate::application::continuations::AiContinuation {
+            example_card_id: None,
             ai_configuration_generation: configuration,
             id: format!(
                 "draft-models-{}-{}",
                 bookmark.data.id, bookmark.data.version
             ),
             media_id: bookmark.data.media_id.clone(),
-            kind: "vocabulary".into(),
+            kind: "study".into(),
             start: policy::timestamp(bookmark.data.start_ms),
             end: policy::timestamp(bookmark.data.end_ms),
             whole_media: false,
@@ -1799,10 +1800,7 @@ impl Render for SelectionEditor {
             .is_some_and(|view| view.ready);
         for (name, input) in &self.card_fields {
             let label = match *name {
-                "term" => localized(
-                    cx,
-                    "覚える・解説する表現（空欄なら語彙提案） / Phrase to learn or explain",
-                ),
+                "term" => localized(cx, "学びたい表現（任意） / Expression to study (optional)"),
                 "meaning" => localized(cx, "意味 / Meaning"),
                 "translation" => localized(cx, "訳 / Translation"),
                 _ => localized(cx, "解説・メモ / Explanation or notes"),
@@ -1902,16 +1900,13 @@ impl Render for SelectionEditor {
                 )
                 .child(
                     Button::new("estimate-bookmark-ai")
-                        .label(localized(cx, "AIに送る内容を確認 / Review AI request"))
+                        .label(localized(cx, "この場面を学ぶ / Study this scene"))
                         .disabled(frozen || !confirmed)
                         .on_click(cx.listener(|this, _, _, cx| this.estimate(cx))),
                 )
                 .child(
                     Button::new("refresh-bookmark-candidates")
-                        .label(localized(
-                            cx,
-                            "保存済み提案を再読込 / Refresh received suggestions",
-                        ))
+                        .label(localized(cx, "学習内容を再読込 / Refresh study notes"))
                         .disabled(frozen || !confirmed)
                         .on_click(cx.listener(|this, _, _, cx| this.load_candidates(cx))),
                 ),
@@ -1920,6 +1915,7 @@ impl Render for SelectionEditor {
             content = content.child(
                 column()
                     .child(format!("{} · {}", candidate.term, candidate.meaning))
+                    .when_some(candidate.translation.clone(), |body, text| body.child(text))
                     .child(candidate.explanation.clone().unwrap_or_default())
                     .child(
                         Button::new(("use-bookmark-candidate", index))
@@ -1979,7 +1975,10 @@ impl Render for SelectionEditor {
                 Button::new("bookmark-approve-ai")
                     .self_start()
                     .primary()
-                    .label(localized(cx, "有料で表現を調べる / Look up phrases (paid)"))
+                    .label(localized(
+                        cx,
+                        "有料で訳と使い方を生成 / Generate notes (paid)",
+                    ))
                     .disabled(frozen || !confirmed || block.is_some())
                     .on_click(cx.listener(|this, _, _, cx| this.approve(cx))),
             );

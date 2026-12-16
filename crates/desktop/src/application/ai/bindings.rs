@@ -29,6 +29,14 @@ pub(super) fn source_matches(
 pub(super) fn verify_task_sources(db: &surtitle_core::Store, plan: &PreparedJob) -> Result<()> {
     let media = db.media(&plan.binding.media_id)?;
     let draft_study = crate::application::transcript::study::verify_quote_cues(db, plan)?;
+    if !draft_study
+        && matches!(
+            plan.requests.first(),
+            Some(RequestTask::SceneStudy { .. } | RequestTask::Decision { .. })
+        )
+    {
+        return scenes::verify_sources(db, &media, plan);
+    }
     if plan.apply_policy != TranscriptApplyPolicy::Auto
         && plan.requests.iter().any(|task| {
             matches!(
@@ -45,6 +53,18 @@ pub(super) fn verify_task_sources(db: &surtitle_core::Store, plan: &PreparedJob)
     }
     for task in &plan.requests {
         let cues = match task {
+            RequestTask::SceneStudy {
+                learning_language,
+                explanation_language,
+                ..
+            } if draft_study => {
+                ensure!(
+                    *learning_language == media.learning_language
+                        && *explanation_language == media.explanation_language,
+                    "languages changed; create a new quote"
+                );
+                continue;
+            }
             RequestTask::Vocabulary {
                 learning_language,
                 explanation_language,
@@ -110,7 +130,8 @@ pub(super) fn verify_current_binding(state: &AppState, plan: &PreparedJob) -> Re
     );
     for task in &plan.requests {
         match task {
-            RequestTask::Explanation { proficiency, .. }
+            RequestTask::SceneStudy { proficiency, .. }
+            | RequestTask::Explanation { proficiency, .. }
             | RequestTask::Vocabulary {
                 proficiency: Some(proficiency),
                 ..
@@ -143,7 +164,8 @@ pub(crate) fn verify_application_binding(state: &AppState, plan: &PreparedJob) -
     let p = state.preferences.read()?;
     for task in &plan.requests {
         match task {
-            RequestTask::Explanation { proficiency, .. }
+            RequestTask::SceneStudy { proficiency, .. }
+            | RequestTask::Explanation { proficiency, .. }
             | RequestTask::Vocabulary {
                 proficiency: Some(proficiency),
                 ..

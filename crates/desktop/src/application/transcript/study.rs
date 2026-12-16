@@ -133,7 +133,7 @@ fn selection_view(state: &AppState, selected: DraftStudySelection) -> Result<Sel
     })
 }
 
-fn source_metadata(path: &Path) -> Result<(u64, u128)> {
+pub(crate) fn source_metadata(path: &Path) -> Result<(u64, u128)> {
     let metadata = std::fs::metadata(path)?;
     Ok((
         metadata.len(),
@@ -535,6 +535,11 @@ pub(crate) fn verify_quote_cues(db: &surtitle_core::Store, plan: &PreparedJob) -
         "Draft study quote changed"
     );
     let sources = match &plan.requests[0] {
+        RequestTask::SceneStudy { scenes, .. }
+            if scenes.len() == 1 && scenes[0].before.is_empty() && scenes[0].after.is_empty() =>
+        {
+            &scenes[0].cues
+        }
         RequestTask::Explanation { cues, .. } | RequestTask::Vocabulary { cues, .. } => cues,
         _ => bail!("Unsupported draft study task"),
     };
@@ -588,25 +593,29 @@ pub async fn create_draft_selection_quote(
                 .as_deref()
                 .map(str::trim)
                 .filter(|term| !term.is_empty());
-            let task = if let Some(term) = term {
-                RequestTask::Explanation {
-                    term: term.into(),
-                    learning_language: media.learning_language,
-                    explanation_language: media.explanation_language,
-                    proficiency: p.settings.proficiency.clone(),
+            let task = RequestTask::SceneStudy {
+                learning_language: media.learning_language,
+                explanation_language: media.explanation_language,
+                proficiency: p.settings.proficiency.clone(),
+                scenes: vec![StudyScene {
                     cues: cues.clone(),
-                    context_cues: Vec::new(),
-                }
-            } else {
-                RequestTask::Vocabulary {
-                    learning_language: media.learning_language,
-                    explanation_language: media.explanation_language,
-                    proficiency: Some(p.settings.proficiency.clone()),
-                    cues: cues.clone(),
-                    context_cues: Vec::new(),
-                    max_items: 8,
-                }
+                    before: Vec::new(),
+                    after: Vec::new(),
+                }],
+                focus: term.map(str::to_owned),
             };
+            let binding = format!("{QUOTE_PREFIX}{}:{}", selected.id, selected.version);
+            ensure!(
+                !state
+                    .ai
+                    .study_history(&media.id)?
+                    .iter()
+                    .any(|(_, plan, _)| {
+                        plan.binding.transcript_revision == binding
+                            && plan.requests.as_slice() == std::slice::from_ref(&task)
+                    }),
+                "この場面の学習内容は受信済みです。 / These notes are already available."
+            );
             let execution = crate::application::models::execution_for(
                 &p.settings,
                 if term.is_some() {
@@ -623,10 +632,7 @@ pub async fn create_draft_selection_quote(
                     credential,
                     PreparationBinding {
                         media_id: media.id.clone(),
-                        transcript_revision: format!(
-                            "{QUOTE_PREFIX}{}:{}",
-                            selected.id, selected.version
-                        ),
+                        transcript_revision: binding,
                         source_sha256: sha256_bytes(&serde_json::to_vec(&cues)?),
                         settings_sha256: crate::application::ai::bindings::settings_fingerprint(
                             &p.settings,
@@ -644,7 +650,7 @@ pub async fn create_draft_selection_quote(
                         quote.id.clone(),
                         QuoteContext {
                             media_id: media.id,
-                            kind: "vocabulary".into(),
+                            kind: "study".into(),
                             start_ms: selected.start_ms,
                             end_ms: selected.end_ms,
                         },
@@ -676,14 +682,19 @@ pub async fn list_draft_selection_candidates(
         let _guard = lock(&state.ai_session.transcript_review)?;
         let (selected, cue) = confirmed_selection(&state, &request.id, request.version, false)?;
         let mut results = Vec::new();
-        for job in state.ai.list_jobs()? {
-            if job.binding.transcript_revision != format!("{QUOTE_PREFIX}{}:{}", selected.id, selected.version) { continue; }
-            let plan = state.ai.prepared_job(&job.id)?;
-            crate::application::ai::bindings::verify_application_binding(&state, &plan)?;
-            if let Some(ParsedOutput::Vocabulary { items }) = state.ai.response(&job.id, 0)? {
+        for (id, plan, responses) in state.ai.study_history(&selected.media_id)? {
+            if plan.binding.transcript_revision != format!("{QUOTE_PREFIX}{}:{}", selected.id, selected.version)
+                || crate::application::ai::bindings::verify_application_binding(&state, &plan).is_err() {
+                continue;
+            }
+            if let Some((0, ParsedOutput::SceneStudy {notes})) = responses.first() {
+                for (index,note) in notes.iter().enumerate() {
+                    results.push(json!({ "id": format!("{id}-0-{index}"), "mediaId":selected.media_id, "segmentId":cue.id, "term": if note.term.is_empty() { &selected.text } else { &note.term }, "meaning":note.meaning, "example":selected.text, "explanation":note.tip, "translation":note.translation, "sourceCueIds":[cue.id], "startMs":selected.start_ms, "endMs":selected.end_ms }));
+                }
+            } else if let Some((0, ParsedOutput::Vocabulary { items })) = responses.into_iter().next() {
                 for (index, item) in items.into_iter().enumerate() {
                     let explanation = if item.example.trim() == selected.text.trim() { item.explanation } else { format!("{}\n\nAdditional generated example: {}", item.explanation, item.example) };
-                    results.push(json!({ "id": format!("{}-0-{index}", job.id), "mediaId":selected.media_id, "segmentId":cue.id, "term":item.term, "meaning":item.meaning, "example":selected.text, "explanation":explanation, "translation":null, "sourceCueIds":[cue.id], "startMs":selected.start_ms, "endMs":selected.end_ms }));
+                    results.push(json!({ "id": format!("{id}-0-{index}"), "mediaId":selected.media_id, "segmentId":cue.id, "term":item.term, "meaning":item.meaning, "example":selected.text, "explanation":explanation, "translation":null, "sourceCueIds":[cue.id], "startMs":selected.start_ms, "endMs":selected.end_ms }));
                 }
             }
         }

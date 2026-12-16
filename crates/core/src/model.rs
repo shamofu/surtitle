@@ -136,6 +136,8 @@ pub struct SentenceRange {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StudyCard {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub translation_example_id: Option<String>,
     pub id: String,
     pub examples: Vec<CardExample>,
     pub last_reviewed_example_id: Option<String>,
@@ -157,6 +159,30 @@ pub struct StudyCard {
     pub last_review: Option<String>,
 }
 
+impl StudyCard {
+    pub(crate) fn translated_example_id(&self) -> Option<&str> {
+        // Older cards stamped the original example at creation time. Resolve
+        // one ID even when two examples share the same clock tick.
+        self.translation_example_id.as_deref().or_else(|| {
+            self.examples
+                .iter()
+                .find(|e| e.saved_at == self.created_at)
+                .map(|e| e.id.as_str())
+        })
+    }
+
+    pub fn example_translation<'a>(&'a self, example: &'a CardExample) -> Option<&'a str> {
+        let translation = if self.translated_example_id() == Some(example.id.as_str()) {
+            &self.translation
+        } else {
+            &example.translation
+        };
+        translation
+            .as_deref()
+            .filter(|text| !text.trim().is_empty())
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CardExample {
@@ -166,6 +192,8 @@ pub struct CardExample {
     pub media_id: String,
     pub segment_id: String,
     pub source_cues: Vec<SubtitleSegment>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub translation: Option<String>,
     pub audio_path: Option<String>,
     pub audio_clip_range: Option<AudioClipRange>,
     pub audio_stream_index: Option<u32>,

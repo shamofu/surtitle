@@ -25,8 +25,12 @@ pub fn prepare_candidate_editor_draft(
         // Keep source verification and creation under the same lock. A relink,
         // audio change or subtitle edit must not replace the reviewed source
         // between these checks and the durable draft write.
+        let settings = state.settings()?;
         let db = lock(&state.db)?;
         let media = db.media(&candidate.media_id)?;
+        if let Some(note) = &candidate.scene {
+            super::ai::scenes::check_note(&db, &media, note, &settings.proficiency)?;
+        }
         let signature = serde_json::to_string(&(
             &media.path,
             media.audio_stream_index,
@@ -72,13 +76,25 @@ pub fn prepare_candidate_editor_draft(
                 && candidate.end_ms == end,
             "The candidate source subtitles changed; refresh the candidates before continuing"
         );
+        // If a scene has a translation but no useful expression, keep the
+        // original excerpt editable exactly as in a manual capture.
+        let term = if candidate.scene.is_some() && candidate.term.is_empty() {
+            candidate.example.clone()
+        } else {
+            candidate.term.clone()
+        };
         let mut fields: std::collections::BTreeMap<String, String> = [
-            ("term".into(), candidate.term.clone()),
+            ("term".into(), term),
             ("meaning".into(), candidate.meaning.clone()),
             ("example".into(), candidate.example.clone()),
             ("explanation".into(), candidate.explanation.clone()),
         ]
         .into();
+        if candidate.scene.is_some()
+            && let Some(translation) = &candidate.translation
+        {
+            fields.insert("translation".into(), translation.clone());
+        }
         if current.len() == 1 && current[0].timing_precision == "source_block" {
             // Preserve the reviewed replay range for later promotion in the notebook.
             let [start, end] = current[0].listen_range();

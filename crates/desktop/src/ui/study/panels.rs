@@ -2,7 +2,9 @@
 //! Retained companion panels. A tab always presents its corresponding content;
 //! an intentional edit/review action may open the existing owned dialog.
 use super::*;
+#[cfg(test)]
 use crate::application::ai::VocabularyCandidate;
+pub(super) use crate::application::ai::scenes::BoundCandidate;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum CompanionTab {
@@ -42,12 +44,6 @@ impl CompanionTab {
             Self::Meaning => "meaning",
         }
     }
-}
-
-pub(super) struct BoundCandidate {
-    value: VocabularyCandidate,
-    cues: Vec<SubtitleSegment>,
-    media_signature: String,
 }
 
 impl StudyView {
@@ -184,6 +180,21 @@ impl StudyView {
                     })),
             )
             .child(
+                button("ai-translate")
+                    .self_start()
+                    .icon(IconName::Languages)
+                    .label(if self.selected.is_empty() {
+                        t("字幕を全文翻訳", "Translate all subtitles")
+                    } else {
+                        t("選択した字幕を翻訳", "Translate selected subtitles")
+                    })
+                    .accessibility_id("ai-translate")
+                    .disabled(frozen || self.segments.is_empty())
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.request_ai(super::super::ai::AiKind::Translation, window, cx)
+                    })),
+            )
+            .child(
                 button("study-export")
                     .self_start()
                     .icon(IconName::Download)
@@ -237,7 +248,9 @@ impl StudyView {
                 let kind = match job.kind.as_str() {
                     "transcribe" => t("文字起こし", "Transcription").to_owned(),
                     "translate" => t("翻訳", "Translation").to_owned(),
-                    "vocabulary" => t("語彙・解説", "Vocabulary / explanation").to_owned(),
+                    "vocabulary" | "study" | "recommend" | "examples" => {
+                        super::super::ai::job_kind_label(&job.kind, cx)
+                    }
                     other => other.to_owned(),
                 };
                 let status = match job.status.as_str() {
@@ -335,19 +348,49 @@ impl StudyView {
                 .collect::<Vec<_>>()
                 .join(" ")
         });
-        self.candidates.iter().position(|candidate| {
-            candidate_matches(
-                candidate,
-                &self.meaning_cues,
-                &term,
-                &self.meaning_signature,
-            )
-        })
+        self.candidates
+            .iter()
+            .enumerate()
+            .filter(|(_, candidate)| {
+                candidate
+                    .value
+                    .scene
+                    .as_ref()
+                    .is_none_or(|source| source.focus == self.meaning_term)
+                    && candidate_matches(
+                        candidate,
+                        &self.meaning_cues,
+                        &term,
+                        &self.meaning_signature,
+                    )
+            })
+            .min_by_key(|(_, candidate)| candidate.value.scene.is_none())
+            .map(|(i, _)| i)
     }
+
+    fn batch_notes(&self) -> Vec<usize> {
+        if self.meaning_scenes.len() < 2 {
+            return vec![];
+        }
+        self.meaning_scenes
+            .iter()
+            .filter_map(|scene| {
+                self.candidates.iter().position(|candidate| {
+                    candidate
+                        .value
+                        .scene
+                        .as_ref()
+                        .is_some_and(|source| source.focus.is_none() && source.scene == *scene)
+                })
+            })
+            .collect()
+    }
+
     pub(super) fn refresh_meaning_projection(&mut self, cx: &gpui_kit::App) {
         if self.meaning_waiting
             && !self.meaning_stale(cx)
             && (self.meaning_candidate(cx).is_some()
+                || !self.batch_notes().is_empty()
                 || self.meaning_cues.iter().any(|saved| {
                     self.cue_by_id(&saved.id).is_some_and(|cue| {
                         cue.translation
@@ -369,6 +412,15 @@ impl StudyView {
             return;
         }
         self.meaning_signature = self.current_media_signature(cx).unwrap_or_default();
+        self.meaning_scenes = if term.is_none() && cues.len() > 1 {
+            crate::application::ai::scenes::selected_scenes(
+                &self.segments,
+                cues.iter().map(|cue| cue.id.as_str()),
+            )
+            .unwrap_or_default()
+        } else {
+            vec![]
+        };
         self.meaning_cues = cues;
         self.meaning_term = term;
         let player = &self.session.read(cx).player;
@@ -395,29 +447,18 @@ impl StudyView {
         })
     }
 
-    fn meaning_ai(&mut self, kind: super::super::ai::AiKind, cx: &mut Context<Self>) {
+    fn meaning_ai(&mut self, cx: &mut Context<Self>) {
         if self.meaning_stale(cx) || self.meaning_cues.is_empty() || self.sources.read(cx).frozen()
         {
             return;
         }
         let cues = self.meaning_cues.clone();
-        let focus_term = if kind == super::super::ai::AiKind::Explanation {
-            Some(self.meaning_term.clone().unwrap_or_else(|| {
-                self.meaning_cues
-                    .iter()
-                    .map(|cue| cue.text.as_str())
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            }))
-        } else {
-            None
-        };
         let intent = super::super::ai::AiIntent {
             media_id: self.media_id.clone(),
-            kind,
-            start_ms: cues.first().unwrap().start_ms,
-            end_ms: cues.last().unwrap().end_ms,
-            focus_term,
+            kind: super::super::ai::AiKind::Study,
+            start_ms: cues.iter().map(|s| s.start_ms).min().unwrap(),
+            end_ms: cues.iter().map(|s| s.end_ms).max().unwrap(),
+            focus_term: self.meaning_term.clone(),
         };
         self.meaning_waiting = true;
         self.session
@@ -429,6 +470,10 @@ impl StudyView {
             return;
         }
         if kind == "phrase" {
+            if let Some(index) = self.meaning_candidate(cx) {
+                self.prepare_suggestion(index, cx);
+                return;
+            }
             let cues = self
                 .meaning_cues
                 .iter()
@@ -477,6 +522,15 @@ impl StudyView {
         let candidate = self
             .meaning_candidate(cx)
             .map(|index| &self.candidates[index].value);
+        let batch = if stale { vec![] } else { self.batch_notes() };
+        let remaining = self.meaning_scenes.len().saturating_sub(batch.len());
+        let translation = candidate
+            .and_then(|c| c.translation.clone())
+            .unwrap_or(translation);
+        let display_term = candidate
+            .map(|c| c.term.clone())
+            .filter(|s| !s.is_empty())
+            .or_else(|| self.meaning_term.clone());
         let meaning = candidate
             .map(|candidate| candidate.meaning.clone())
             .unwrap_or_default();
@@ -497,7 +551,7 @@ impl StudyView {
                 snapshot.jobs.iter().find(|job| {
                     job.media_id.as_deref() == Some(self.media_id.as_str())
                         && matches!(job.status.as_str(), "running" | "queued")
-                        && matches!(job.kind.as_str(), "translate" | "vocabulary")
+                        && matches!(job.kind.as_str(), "translate" | "vocabulary" | "study")
                 })
             })
             .map(|job| job.id.clone());
@@ -516,7 +570,13 @@ impl StudyView {
             })
             .unwrap_or((None, None));
         let ai_waiting = self.meaning_waiting || matching_running_job;
-        column().id("study-meaning-panel").flex_1().min_h(px(0.)).overflow_y_scroll().p_5().gap_4()
+        column()
+            .id("study-meaning-panel")
+            .flex_1()
+            .min_h(px(0.))
+            .overflow_y_scroll()
+            .p_5()
+            .gap_4()
             .when(stale, |body| {
                 body.child(
                     Alert::warning(
@@ -529,10 +589,41 @@ impl StudyView {
                     .small(),
                 )
             })
-            .child(div().text_size(px(TEXT_HEADING)).line_height(gpui_kit::relative(1.55)).child(gpui_kit::base::SelectableText::new("meaning-source", source)))
-            .when_some(self.meaning_term.clone(), |body, term| body.child(div().text_size(px(TEXT_SUBHEADING)).font_weight(gpui_kit::FontWeight::SEMIBOLD).pl_3().border_l_2().border_color(cx.theme().primary).text_color(cx.theme().primary).child(term)))
-            .child(compact_button("toggle-meaning").self_start().ghost().label(if self.meaning_visible {t("意味を閉じる", "Hide meaning")} else {t("意味を見る", "Show meaning")})
-                .on_click(cx.listener(|this, _, _, cx| {this.meaning_visible = !this.meaning_visible; cx.notify();})))
+            .child(
+                div()
+                    .text_size(px(TEXT_HEADING))
+                    .line_height(gpui_kit::relative(1.55))
+                    .child(gpui_kit::base::SelectableText::new(
+                        "meaning-source",
+                        source,
+                    )),
+            )
+            .when_some(display_term.clone(), |body, term| {
+                body.child(
+                    div()
+                        .text_size(px(TEXT_SUBHEADING))
+                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                        .pl_3()
+                        .border_l_2()
+                        .border_color(cx.theme().primary)
+                        .text_color(cx.theme().primary)
+                        .child(term),
+                )
+            })
+            .child(
+                compact_button("toggle-meaning")
+                    .self_start()
+                    .ghost()
+                    .label(if self.meaning_visible {
+                        t("意味を閉じる", "Hide meaning")
+                    } else {
+                        t("意味を見る", "Show meaning")
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.meaning_visible = !this.meaning_visible;
+                        cx.notify();
+                    })),
+            )
             .when(ai_waiting, |body| {
                 use gpui_kit::component::{Icon, Sizable, spinner::Spinner};
                 body.child(
@@ -582,50 +673,175 @@ impl StudyView {
                         }),
                 )
             })
-            .when(self.meaning_visible, |body| body.child(column().gap_3().text_size(px(15.)).line_height(gpui_kit::relative(1.8))
-                .when(!meaning.is_empty(),|body|body.child(div().id("meaning-definition").test_support().role(gpui_kit::Role::Paragraph).aria_label(meaning.clone()).child(meaning)))
-                .when(!translation.is_empty(),|body|body.child(div().id("meaning-translation").test_support().role(gpui_kit::Role::Paragraph).aria_label(translation.clone()).child(translation)))
-                .when(!explanation.is_empty(),|body|body.child(div().id("meaning-explanation").test_support().role(gpui_kit::Role::Paragraph).aria_label(explanation.clone()).child(explanation)))
-                .when(candidate.is_none() && self.meaning_cues.iter().all(|saved|self.segments.iter().find(|cue|cue.id==saved.id).is_none_or(|cue|cue.translation.as_ref().is_none_or(|text|text.is_empty()))), |body|body.child(div().child(t("訳や解説はまだありません。候補に残して意味を入力するか、AIに解説を依頼できます。", "No explanation yet. Save a candidate to add your own meaning, or ask AI to explain it."))))))
-            .child(row().flex_wrap().gap_2()
-                .child(compact_button("meaning-play-range").icon(IconName::Play).label(t("この区間を再生", "Play this passage")).disabled(playback_disabled)
-                    .on_click(cx.listener(|this, _, _, cx| this.play_cues(this.meaning_cues.iter().map(|cue| cue.id.clone()).collect(), cx))))
-                .when_some(range, |body, (start,end)| body.child(muted(format!("{}.{:03}–{}.{:03}", timestamp(start), start % 1000, timestamp(end), end % 1000)).font_features(tabular_numbers())))
-                .child({
-                    let looping = self.looping.is_some();
-                    let loop_label = if looping {
-                        t("リピート解除", "Stop repeat")
-                    } else {
-                        t("区間リピート", "Repeat passage")
-                    };
-                    compact_button("meaning-loop-range")
-                        .icon(IconName::Repeat)
-                        .toggled(looping)
-                        .accessibility_label(loop_label)
-                        .child(state_label(
-                            loop_label,
-                            &[
-                                t("リピート解除", "Stop repeat"),
-                                t("区間リピート", "Repeat passage"),
-                            ],
-                        ))
-                        .disabled(playback_disabled)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if this.looping.is_some() {
-                                this.set_loop(None, cx);
-                            } else {
-                                this.loop_source = Some(this.meaning_cues.clone());
-                                this.set_loop(range, cx);
-                            }
-                        }))
-                }))
-            .child(row().flex_wrap().gap_2()
-                .child(compact_button("ai-explanation").ghost().icon(IconName::Sparkles).label(t("意味を調べる", "Explain this phrase")).disabled(disabled)
-                    .on_click(cx.listener(|this, _, _, cx| this.meaning_ai(super::super::ai::AiKind::Explanation, cx))))
-                .child(compact_button("ai-translate").ghost().icon(IconName::Languages).label(t("翻訳する", "Translate")).disabled(disabled)
-                    .on_click(cx.listener(|this, _, _, cx| this.meaning_ai(super::super::ai::AiKind::Translation, cx))))
-                .child(compact_button("edit-subtitle").ghost().icon(IconName::Pencil).label(t("字幕を編集", "Edit subtitle")).disabled(disabled || self.meaning_cues.len()!=1)
-                    .on_click(cx.listener(|this, _, _, cx| this.edit_meaning("subtitle", cx)))))
+            .when(self.meaning_visible, |body| {
+                body.child(
+                    column()
+                        .gap_3()
+                        .text_size(px(15.))
+                        .line_height(gpui_kit::relative(1.8))
+                        .when(!meaning.is_empty(), |body| {
+                            body.child(
+                                div()
+                                    .id("meaning-definition")
+                                    .test_support()
+                                    .role(gpui_kit::Role::Paragraph)
+                                    .aria_label(meaning.clone())
+                                    .child(meaning),
+                            )
+                        })
+                        .when(batch.is_empty() && !translation.is_empty(), |body| {
+                            body.child(
+                                div()
+                                    .id("meaning-translation")
+                                    .test_support()
+                                    .role(gpui_kit::Role::Paragraph)
+                                    .aria_label(translation.clone())
+                                    .child(translation),
+                            )
+                        })
+                        .when(!explanation.is_empty(), |body| {
+                            body.child(
+                                div()
+                                    .id("meaning-explanation")
+                                    .test_support()
+                                    .role(gpui_kit::Role::Paragraph)
+                                    .aria_label(explanation.clone())
+                                    .child(explanation),
+                            )
+                        })
+                        .when(
+                            candidate.is_none()
+                                && batch.is_empty()
+                                && self.meaning_cues.iter().all(|saved| {
+                                    self.segments
+                                        .iter()
+                                        .find(|cue| cue.id == saved.id)
+                                        .is_none_or(|cue| {
+                                            cue.translation
+                                                .as_ref()
+                                                .is_none_or(|text| text.is_empty())
+                                        })
+                                }),
+                            |body| {
+                                body.child(div().child(t(
+                                    "場面の訳と表現の使い方をまとめて確認できます。",
+                                    "Get the translation and usage together.",
+                                )))
+                            },
+                        ),
+                )
+            })
+            .child(
+                row()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(
+                        compact_button("meaning-play-range")
+                            .icon(IconName::Play)
+                            .label(t("この区間を再生", "Play this passage"))
+                            .disabled(playback_disabled)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.play_cues(
+                                    this.meaning_cues.iter().map(|cue| cue.id.clone()).collect(),
+                                    cx,
+                                )
+                            })),
+                    )
+                    .when_some(range, |body, (start, end)| {
+                        body.child(
+                            muted(format!(
+                                "{}.{:03}–{}.{:03}",
+                                timestamp(start),
+                                start % 1000,
+                                timestamp(end),
+                                end % 1000
+                            ))
+                            .font_features(tabular_numbers()),
+                        )
+                    })
+                    .child({
+                        let looping = self.looping.is_some();
+                        let loop_label = if looping {
+                            t("リピート解除", "Stop repeat")
+                        } else {
+                            t("区間リピート", "Repeat passage")
+                        };
+                        compact_button("meaning-loop-range")
+                            .icon(IconName::Repeat)
+                            .toggled(looping)
+                            .accessibility_label(loop_label)
+                            .child(state_label(
+                                loop_label,
+                                &[
+                                    t("リピート解除", "Stop repeat"),
+                                    t("区間リピート", "Repeat passage"),
+                                ],
+                            ))
+                            .disabled(playback_disabled)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if this.looping.is_some() {
+                                    this.set_loop(None, cx);
+                                } else {
+                                    this.loop_source = Some(this.meaning_cues.clone());
+                                    this.set_loop(range, cx);
+                                }
+                            }))
+                    }),
+            )
+            .child(
+                row()
+                    .flex_wrap()
+                    .gap_2()
+                    .when(self.meaning_scenes.len() > 4, |row| {
+                        row.child(muted(t(
+                            "一度に学べるのは4場面までです。",
+                            "Select up to four scenes at a time.",
+                        )))
+                    })
+                    .when(
+                        self.meaning_scenes.len() <= 4
+                            && (batch.is_empty() || remaining > 0)
+                            && candidate.and_then(|c| c.scene.as_ref()).is_none(),
+                        |row| {
+                            row.child(
+                                compact_button("ai-explanation")
+                                    .icon(IconName::Sparkles)
+                                    .label(if self.meaning_scenes.len() > 1 {
+                                        if ja {
+                                            format!("残りの{remaining}場面を学ぶ")
+                                        } else if remaining == 1 {
+                                            "Study the remaining scene".into()
+                                        } else {
+                                            format!("Study {remaining} scenes")
+                                        }
+                                    } else {
+                                        t("この場面を学ぶ", "Study this scene").to_owned()
+                                    })
+                                    .accessibility_id("ai-explanation")
+                                    .disabled(disabled || self.candidates_loading)
+                                    .on_click(cx.listener(|this, _, _, cx| this.meaning_ai(cx))),
+                            )
+                        },
+                    )
+                    .child(
+                        compact_button("edit-subtitle")
+                            .ghost()
+                            .icon(IconName::Pencil)
+                            .label(t("字幕を編集", "Edit subtitle"))
+                            .disabled(disabled || self.meaning_cues.len() != 1)
+                            .on_click(
+                                cx.listener(|this, _, _, cx| this.edit_meaning("subtitle", cx)),
+                            ),
+                    ),
+            )
+            .when(self.meaning_visible && !batch.is_empty(), |body| {
+                body.child(
+                    column()
+                        .id("meaning-batch")
+                        .test_support()
+                        .children(batch.iter().map(|&index| self.study_note(index, cx))),
+                )
+            })
             .child(
                 row()
                     .flex_wrap()
@@ -633,11 +849,16 @@ impl StudyView {
                     .mt_4()
                     .child(
                         self.captures.button(
-                            button("save-meaning-phrase")
-                                .primary()
-                                .on_click(cx.listener(|this, _, _, cx| this.edit_meaning("phrase", cx))),
-                            self.captures.target(&self.meaning_cues, self.meaning_term.as_deref()).as_ref(),
-                            SaveStyle::Meaning, cx.weak_entity(), ja, disabled,
+                            button("save-meaning-phrase").primary().on_click(
+                                cx.listener(|this, _, _, cx| this.edit_meaning("phrase", cx)),
+                            ),
+                            self.captures
+                                .target(&self.meaning_cues, display_term.as_deref())
+                                .as_ref(),
+                            SaveStyle::Meaning,
+                            cx.weak_entity(),
+                            ja,
+                            disabled,
                         ),
                     )
                     .child(
@@ -660,9 +881,11 @@ impl StudyView {
 
     pub(super) fn refresh_candidates(&mut self, cx: &mut Context<Self>) {
         if self.candidates_loading {
+            self.scene_browser.refresh_pending = true;
             return;
         }
         self.candidates_loading = true;
+        let example_card_id = self.scene_browser.card_id.clone();
         let ja = self.session.read(cx).text("ja", "en") == "ja";
         let backend = self.session.read(cx).backend.clone();
         let state = backend.state.clone();
@@ -672,30 +895,8 @@ impl StudyView {
             cx,
             async move {
                 let before = commands::synchronization::get_change_checkpoint(&state)?;
-                let snapshot = commands::ai::get_app_snapshot(&state)?;
-                let media = snapshot
-                    .media
-                    .iter()
-                    .find(|media| media.id == media_id)
-                    .ok_or_else(|| {
-                        if ja {
-                            "元の教材が見つかりません。"
-                        } else {
-                            "The source media is missing."
-                        }
-                        .to_string()
-                    })?;
-                let media_signature = serde_json::to_string(&(
-                    &media.path,
-                    media.audio_stream_index,
-                    &media.learning_language,
-                    &media.explanation_language,
-                ))
-                .map_err(|error| error.to_string())?;
-                // Capture source before reading candidates, then require one stable
-                // checkpoint. Never bind an earlier candidate to replacement cues.
-                let source = commands::subtitles::list_segments(&state, media_id.clone())?;
-                let candidates = commands::ai::list_vocabulary_candidates(&state, media_id)?;
+                let panel =
+                    commands::ai::study_panel(&state, &media_id, example_card_id.as_deref())?;
                 if before != commands::synchronization::get_change_checkpoint(&state)? {
                     return Err(if ja {
                         "元のデータが更新されました。保存する前に候補を更新してください。"
@@ -704,45 +905,30 @@ impl StudyView {
                     }
                     .into());
                 }
-                candidates
-                    .into_iter()
-                    .map(|value| {
-                        let ids = if value.source_cue_ids.is_empty() {
-                            vec![value.segment_id.clone()]
-                        } else {
-                            value.source_cue_ids.clone()
-                        };
-                        let cues = ids
-                            .iter()
-                            .map(|id| {
-                                source.iter().find(|cue| &cue.id == id).cloned().ok_or_else(
-                                    || {
-                                        if ja {
-                                            "候補の元になる字幕が見つかりません。候補を更新してください。"
-                                        } else {
-                                            "Candidate source is missing; refresh suggestions."
-                                        }
-                                        .to_string()
-                                    },
-                                )
-                            })
-                            .collect::<Result<Vec<_>, String>>()?;
-                        Ok(BoundCandidate {
-                            value,
-                            cues,
-                            media_signature: media_signature.clone(),
-                        })
-                    })
-                    .collect::<Result<Vec<_>, String>>()
+                Ok(panel)
             },
             |this, result, cx| {
                 this.candidates_loading = false;
+                if std::mem::take(&mut this.scene_browser.refresh_pending) {
+                    this.refresh_candidates(cx);
+                    return;
+                }
                 match result {
-                    Ok(candidates) => {
-                        this.candidates = candidates;
-                        this.candidates_error = None;
+                    Ok(panel) => {
+                        this.candidates = panel.candidates;
+                        match panel.scenes {
+                            Ok(scenes) => {
+                                this.scene_browser.sync(scenes);
+                                this.candidates_error = None;
+                            }
+                            Err(error) => {
+                                this.scene_browser.sync(Default::default());
+                                this.candidates_error = Some(error);
+                            }
+                        }
                     }
                     Err(error) => {
+                        this.scene_browser.sync(Default::default());
                         this.candidates.clear();
                         this.candidates_error = Some(error);
                     }
@@ -750,21 +936,6 @@ impl StudyView {
                 this.refresh_meaning_projection(cx);
             },
         );
-    }
-
-    #[cfg(test)]
-    pub(in crate::ui) fn show_suggestion_fixture(
-        &mut self,
-        value: VocabularyCandidate,
-        cues: Vec<SubtitleSegment>,
-        cx: &mut Context<Self>,
-    ) {
-        self.candidates = vec![BoundCandidate {
-            value,
-            cues,
-            media_signature: self.current_media_signature(cx).unwrap(),
-        }];
-        cx.notify();
     }
 
     fn prepare_suggestion(&mut self, index: usize, cx: &mut Context<Self>) {
@@ -835,7 +1006,7 @@ impl StudyView {
                         .text_size(px(14.))
                         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                         .whitespace_normal()
-                        .child(t("意味・解説", "Meaning")),
+                        .child(t("場面の理解", "Study this scene")),
                 )
         } else {
             let (icon, heading) = if self.ai_visible() {
@@ -847,7 +1018,7 @@ impl StudyView {
                         (IconName::AudioLines, t("文字起こし", "Transcription"))
                     }
                     CompanionTab::Suggestions => {
-                        (IconName::Sparkles, t("AI の提案", "AI suggestions"))
+                        (IconName::Sparkles, t("学ぶ場面", "Scenes to study"))
                     }
                     CompanionTab::Tools => (
                         IconName::SlidersHorizontal,
@@ -1027,7 +1198,7 @@ impl StudyView {
                 "study-rail-suggestions",
                 CompanionTab::Suggestions,
                 IconName::Sparkles,
-                t("AI の提案", "AI suggestions"),
+                t("学ぶ場面", "Scenes to study"),
                 subtitle_panel && self.companion_tab == CompanionTab::Suggestions,
                 None,
             ),
@@ -1161,9 +1332,9 @@ impl StudyView {
                                     }
                                     CompanionTab::Transcription => t("文字起こし", "Transcribe"),
                                     CompanionTab::Suggestions if outer_width < RAIL_OUTER_WIDTH => {
-                                        t("AIの提案", "AI ideas")
+                                        t("学ぶ場面", "Scenes")
                                     }
-                                    CompanionTab::Suggestions => t("AIの提案", "Suggestions"),
+                                    CompanionTab::Suggestions => t("学ぶ場面", "Scenes"),
                                     CompanionTab::Tools => t("教材管理", "Tools"),
                                 }),
                             ))
@@ -1347,19 +1518,94 @@ impl StudyView {
             }))
     }
 
+    fn study_note(&self, index: usize, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
+        let ja = self.session.read(cx).text("ja", "en") == "ja";
+        let t = |ja_text, en_text| if ja { ja_text } else { en_text };
+        let playback_disabled = !self.playback_ready(cx) || self.sources.read(cx).frozen();
+        let candidate = &self.candidates[index];
+        let value = &candidate.value;
+        let cue_ids: Vec<String> = candidate.cues.iter().map(|cue| cue.id.clone()).collect();
+        column()
+            .p_5()
+            .gap_2()
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .child(
+                div()
+                    .text_size(px(20.))
+                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                    .child(value.term.clone()),
+            )
+            .child(div().text_size(px(15.)).child(value.meaning.clone()))
+            .child(
+                div()
+                    .pl_3()
+                    .my_2()
+                    .border_l_2()
+                    .border_color(cx.theme().border)
+                    .child(gpui_kit::base::SelectableText::new(
+                        format!("suggestion-example-{}", value.id),
+                        value.example.clone(),
+                    )),
+            )
+            .when_some(value.translation.clone(), |body, text| {
+                body.child(div().text_size(px(15.)).child(text))
+            })
+            .when_some(
+                value
+                    .scene
+                    .as_ref()
+                    .map(|n| n.quote.clone())
+                    .filter(|s| !s.is_empty() && s != &value.term),
+                |body, quote| body.child(muted(format!("「{quote}」"))),
+            )
+            .when(!value.explanation.is_empty(), |body| {
+                body.child(muted(value.explanation.clone()))
+            })
+            .child(
+                row()
+                    .gap_2()
+                    .flex_wrap()
+                    .child(
+                        compact_button(format!("play-suggestion-{}", value.id))
+                            .ghost()
+                            .icon(IconName::Play)
+                            .label(t("音声を確認", "Play clip"))
+                            .disabled(playback_disabled || cue_ids.is_empty())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.play_cues(cue_ids.clone(), cx);
+                            })),
+                    )
+                    .child(
+                        self.captures.button(
+                            compact_button(format!("save-suggestion-{}", value.id)).on_click(
+                                cx.listener(move |this, _, _, cx| {
+                                    this.prepare_suggestion(index, cx)
+                                }),
+                            ),
+                            self.captures
+                                .target(&candidate.cues, Some(&value.term))
+                                .as_ref(),
+                            SaveStyle::Suggestion(index),
+                            cx.weak_entity(),
+                            ja,
+                            self.sources.read(cx).frozen(),
+                        ),
+                    ),
+            )
+            .into_any_element()
+    }
+
     pub(super) fn suggestions_panel(
         &self,
         cx: &mut Context<Self>,
     ) -> gpui_kit::Stateful<gpui_kit::Div> {
-        let ja = self.session.read(cx).text("ja", "en") == "ja";
-        let t = |ja_text, en_text| if ja { ja_text } else { en_text };
-        let playback_disabled = !self.playback_ready(cx) || self.sources.read(cx).frozen();
-        column().id("study-suggestions-panel").flex_1().min_h(px(0.)).gap_0()
-            .child(row().p_3().gap_2().flex_wrap()
-                .child(compact_button("ai-vocabulary").ghost().icon(IconName::Sparkles).label(t("語彙の提案を依頼", "Request suggestions"))
-                    .disabled(self.sources.read(cx).frozen()).on_click(cx.listener(|this, _, window, cx| this.request_ai(super::super::ai::AiKind::Vocabulary, window, cx))))
-                .child(icon_button("refresh-suggestions", IconName::RefreshCw, t("候補を更新", "Refresh suggestions"))
-                    .disabled(self.candidates_loading).on_click(cx.listener(|this, _, _, cx| this.refresh_candidates(cx)))))
+        column()
+            .id("study-suggestions-panel")
+            .flex_1()
+            .min_h(px(0.))
+            .gap_0()
+            .child(self.scene_header(cx))
             .when_some(self.candidates_error.clone(), |body, error| {
                 body.child(
                     div()
@@ -1375,63 +1621,15 @@ impl StudyView {
                     .min_h(px(0.))
                     .overflow_y_scroll()
                     .gap_0()
-                    .when(self.candidates.is_empty(), |body| {
-                        body.child(
-                            Empty::new().p_5().header(
-                                EmptyHeader::new()
-                                    .media(
-                                        EmptyMedia::new()
-                                            .with_variant(EmptyMediaVariant::Icon)
-                                            .child(Icon::new(IconName::Sparkles)),
-                                    )
-                                    .title(EmptyTitle::new().text_size(px(16.)).child(
-                                        if self.candidates_loading {
-                                            t("読み込み中…", "Loading…")
-                                        } else {
-                                            t("候補はまだありません", "No suggestions yet")
-                                        },
-                                    ))
-                                    .description(EmptyDescription::new().child(t(
-                                        "字幕から学びたい言葉やフレーズの候補を作成できます。",
-                                        "Request vocabulary and phrase suggestions for these subtitles.",
-                                    ))),
-                            ),
-                        )
-                    })
-                .children(self.candidates.iter().enumerate().map(|(index, candidate)| {
-                    let value = &candidate.value;
-                    let cue_ids: Vec<String> =
-                        candidate.cues.iter().map(|cue| cue.id.clone()).collect();
-                    column().p_5().gap_2().border_b_1().border_color(cx.theme().border)
-                        .child(div().text_size(px(20.)).font_weight(gpui_kit::FontWeight::MEDIUM).child(value.term.clone()))
-                        .child(div().text_size(px(15.)).child(value.meaning.clone()))
-                        .child(div().pl_3().my_2().border_l_2().border_color(cx.theme().border)
-                            .child(gpui_kit::base::SelectableText::new(format!("suggestion-example-{}", value.id), value.example.clone())))
-                        .when(!value.explanation.is_empty(), |body| body.child(muted(value.explanation.clone())))
-                        .child(
-                            row()
-                                .gap_2()
-                                .flex_wrap()
-                                .child(
-                                    compact_button(format!("play-suggestion-{}", value.id))
-                                        .ghost()
-                                        .icon(IconName::Play)
-                                        .label(t("音声を確認", "Play clip"))
-                                        .disabled(playback_disabled || cue_ids.is_empty())
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.play_cues(cue_ids.clone(), cx);
-                                        })),
-                                )
-                                .child(
-                                    self.captures.button(
-                                        compact_button(format!("save-suggestion-{}", value.id))
-                                            .on_click(cx.listener(move |this, _, _, cx| this.prepare_suggestion(index, cx))),
-                                        self.captures.target(&candidate.cues, Some(&value.term)).as_ref(),
-                                        SaveStyle::Suggestion(index), cx.weak_entity(), ja, self.sources.read(cx).frozen(),
-                                    ),
-                                ),
-                        )
-                })))
+                    .child(self.scene_picks(cx))
+                    .children(
+                        self.candidates
+                            .iter()
+                            .enumerate()
+                            .filter(|_| self.scene_browser.card_id.is_none())
+                            .map(|(index, _)| self.study_note(index, cx)),
+                    ),
+            )
     }
 }
 
@@ -1445,7 +1643,7 @@ fn candidate_matches(
         return false;
     };
     candidate.media_signature == signature
-        && candidate.value.term == term
+        && (candidate.value.scene.is_some() || candidate.value.term == term)
         && candidate.value.media_id == first.media_id
         && candidate.value.segment_id == first.id
         && candidate.cues.len() == cues.len()
@@ -1478,6 +1676,7 @@ mod projection_tests {
             review_issues: vec![],
         };
         let value = VocabularyCandidate {
+            scene: None,
             id: "candidate".into(),
             media_id: cue.media_id.clone(),
             segment_id: cue.id.clone(),

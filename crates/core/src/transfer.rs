@@ -1242,6 +1242,7 @@ mod tests {
         std::fs::write(&second_clip, b"second audio").unwrap();
         let mut card = db.list_cards().unwrap().remove(0);
         card.example = "Edited example.".into();
+        card.translation = Some("Edited first translation.".into());
         card.examples[0].audio_path = Some(first_clip.to_string_lossy().into_owned());
         db.put_card(&card).unwrap();
 
@@ -1263,7 +1264,7 @@ mod tests {
             term: card.term.clone(),
             meaning: card.meaning.clone(),
             example: String::new(),
-            translation: None,
+            translation: Some("Translation of the second scene.".into()),
             explanation: None,
         };
         db.promote_card_with_source_snapshot(
@@ -1300,6 +1301,10 @@ mod tests {
             card.last_reviewed_example_id
         );
         assert_eq!(restored.reviews[0].card_id, card.id);
+        assert_eq!(
+            restored.cards[0].examples[1].translation.as_deref(),
+            Some("Translation of the second scene.")
+        );
         let zip = dir.path().join("portable.zip");
         export_zip(&archive, &audio, &zip).unwrap();
         let mut restored = read_archive(&zip).unwrap();
@@ -1308,6 +1313,14 @@ mod tests {
             .unwrap();
         let restored = db.card(&card.id).unwrap();
         assert_eq!(restored.review_count, 1);
+        assert_eq!(
+            restored.example_translation(&restored.examples[0]),
+            Some("Edited first translation.")
+        );
+        assert_eq!(
+            restored.example_translation(&restored.examples[1]),
+            Some("Translation of the second scene.")
+        );
         assert_eq!(
             restored.last_reviewed_example_id,
             card.last_reviewed_example_id

@@ -167,6 +167,19 @@ impl DesktopView {
                 if let UiEvent::Navigate(route) = event {
                     this.navigate(route.clone(), window, cx);
                 }
+                if let UiEvent::ShowScenes {
+                    media_id,
+                    destination,
+                } = event
+                    && !this.editors.read(cx).frozen()
+                {
+                    this.navigate(Route::Study(media_id.clone()), window, cx);
+                    if let Some(study) = &this.study {
+                        study.update(cx, |study, cx| {
+                            study.show_scenes(destination.clone(), window, cx)
+                        });
+                    }
+                }
                 if let UiEvent::OpenSettings(_category) = event {
                     this.navigate(Route::Settings, window, cx);
                 }

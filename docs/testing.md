@@ -24,6 +24,7 @@ $env:SURTITLE_NATIVE_HOST = (Resolve-Path work/target/debug/examples/native_host
 $env:SURTITLE_RESOURCE_DIR = (Resolve-Path work/resources).Path
 cargo test -p surtitle --lib --features e2e-test --locked player::native::composition_tests -- --ignored --test-threads=1
 cargo test -p surtitle --test native_host_pixels --locked -- --ignored --nocapture
+cargo test -p surtitle --lib --features e2e-test --locked ui::tests::notebook_flow -- --ignored --test-threads=1
 pwsh -NoProfile -File native/windows/ui-e2e.ps1 -Affected -ListOnly
 pwsh -NoProfile -STA -File native/windows/ui-e2e.ps1 -Affected
 ```
@@ -32,6 +33,7 @@ pwsh -NoProfile -STA -File native/windows/ui-e2e.ps1 -Affected
 
 | 確認したい変更 | 実行の指定 |
 |---|---|
+| 場面推薦と学習 | `-Scenario 15-text-ai`。外部送信のない模擬 AI で翻訳、直接選択、推薦、原音の再生、一括生成、学習ノートへの保存を行い、承認前後の送信回数を確認します。 |
 | タイトルバーの通知・ドラッグ | `-Scenario caption`。幅840pxと1120pxでタブ、通知履歴、処理状況、テーマ切替を操作し、各ボタン上からドラッグしても誤操作が起きないことを確認します。1120pxが画面に収まらない場合のみ1000pxで検査し、1000pxでも収まらなければテストは失敗します。 |
 | 字幕の切替と通知履歴 | `-Scenario 20-media`。840×443pxで字幕切替の結果と「閉じる」の位置を確認し、ダイアログを閉じてから履歴を開きます。 |
 | 設定の修正 | `-Scenario 40-settings`。空のライブラリで設定を変更し、再起動後の値も検査します。複数指定は `-Scenario 40-settings,caption` です。 |

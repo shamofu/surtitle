@@ -23,12 +23,17 @@ pub enum ResponseMode {
     #[default]
     GenerateContent,
     StreamGenerateContent,
+    Decisions,
 }
+pub const DECISION_MODEL: &str = "gemini-decision-2";
 pub(crate) const TRANSCRIBE_OUTPUT_TOKENS: u32 = 32_768;
 pub(crate) const GEMINI_4_STREAM_OUTPUT_TOKENS: u32 = 65_536;
 
 /// Single foreground request recommendation. Unknown models retain the conservative default.
 pub fn recommended_output_tokens(model_id: &str, response_mode: ResponseMode) -> u32 {
+    if response_mode == ResponseMode::Decisions {
+        return 0;
+    }
     match model_id.trim() {
         "gemini-3.5-transcribe" | "gemini-3.5-transcribe-preview" => TRANSCRIBE_OUTPUT_TOKENS,
         "gemini-4-argon" | "gemini-4-carbon" if response_mode == ResponseMode::GenerateContent => {
@@ -126,6 +131,9 @@ pub struct ExecutionConfig {
 
 impl ExecutionConfig {
     pub fn for_task(task: &RequestTask) -> Self {
+        if matches!(task, RequestTask::Decision { .. }) {
+            return Self::decisions("global".into());
+        }
         Self {
             model_id: String::new(),
             location: "global".into(),
@@ -135,12 +143,35 @@ impl ExecutionConfig {
             vertex_audio_policy: None,
         }
     }
+    pub fn decisions(location: String) -> Self {
+        Self {
+            model_id: DECISION_MODEL.to_owned(),
+            location,
+            max_output_tokens: 0,
+            thinking: ThinkingConfig::Omit,
+            response_mode: ResponseMode::Decisions,
+            vertex_audio_policy: None,
+        }
+    }
+
     pub fn audio_limits(&self) -> AudioRequestLimits {
         self.vertex_audio_policy
             .map(VertexAudioPolicy::limits)
             .unwrap_or_else(AudioRequestLimits::legacy)
     }
     pub fn validate(&self) -> Result<()> {
+        if self.response_mode == ResponseMode::Decisions {
+            return if self.model_id == DECISION_MODEL
+                && matches!(self.location.as_str(), "global" | "us" | "eu")
+                && self.max_output_tokens == 0
+                && self.thinking == ThinkingConfig::Omit
+                && self.vertex_audio_policy.is_none()
+            {
+                Ok(())
+            } else {
+                Err(AiError::Invalid("Decisions require Gemini Decision 2, the global, us, or eu endpoint, and no generation settings".into()))
+            };
+        }
         // Model IDs are endpoint path segments.
         if !valid_model_id(&self.model_id)
             || !(1..=63).contains(&self.location.len())
@@ -178,6 +209,16 @@ impl ExecutionConfig {
     }
     pub(crate) fn apply(&self, body: &mut Value) -> Result<()> {
         self.validate()?;
+        if self.response_mode == ResponseMode::Decisions {
+            if body.as_object().is_none_or(|fields| fields.len() != 3)
+                || body.get("model").and_then(Value::as_str) != Some(DECISION_MODEL)
+                || body.get("input").and_then(Value::as_str).is_none()
+                || body.get("questions").and_then(Value::as_object).is_none()
+            {
+                return Err(AiError::PreparationChanged);
+            }
+            return Ok(());
+        }
         let config = body["generationConfig"]
             .as_object_mut()
             .ok_or_else(|| AiError::Invalid("Missing generation settings".into()))?;
@@ -200,6 +241,17 @@ impl ExecutionConfig {
         if !crate::models::valid_project_id(project) {
             return Err(AiError::PreparationChanged);
         }
+        if self.response_mode == ResponseMode::Decisions {
+            let host = if self.location == "global" {
+                "aiplatform.googleapis.com".to_owned()
+            } else {
+                format!("aiplatform.{}.rep.googleapis.com", self.location)
+            };
+            return Ok(format!(
+                "https://{host}/v1beta1/projects/{project}/locations/{}/decisions",
+                self.location
+            ));
+        }
         let host = if self.location == "global" {
             "aiplatform.googleapis.com".into()
         } else {
@@ -208,6 +260,7 @@ impl ExecutionConfig {
         let method = match self.response_mode {
             ResponseMode::GenerateContent => "generateContent",
             ResponseMode::StreamGenerateContent => "streamGenerateContent?alt=sse",
+            ResponseMode::Decisions => unreachable!("Decisions endpoint handled above"),
         };
         Ok(format!(
             "https://{host}/v1/projects/{project}/locations/{}/publishers/google/models/{}:{method}",

@@ -27,6 +27,7 @@ async fn mock_desktop_dispatch_publishes_text_results_and_keeps_profile_settings
         let quote = create_quote(
             state.clone(),
             QuoteRequest {
+                example_card_id: None,
                 source_cue_ids: vec![],
                 ai_configuration_generation: None,
                 media_id: "e2e-ai-recovery".into(),
@@ -183,6 +184,7 @@ impl Fixture {
         let quote = create_quote(
             state.clone(),
             QuoteRequest {
+                example_card_id: None,
                 source_cue_ids: vec![],
                 ai_configuration_generation: None,
                 media_id: "offline-app-media".into(),
@@ -458,6 +460,7 @@ async fn selected_subtitle_quotes_disclose_the_frozen_context_outside_the_range(
         let quote = create_quote(
             state.clone(),
             QuoteRequest {
+                example_card_id: None,
                 source_cue_ids: vec!["fixture-cue-15".into()],
                 ai_configuration_generation: None,
                 media_id: "offline-app-media".into(),
@@ -565,6 +568,7 @@ async fn another_job_can_start_during_a_request_and_gets_the_next_dispatch_turn(
     let quote = create_quote(
         fixture.state.clone(),
         QuoteRequest {
+            example_card_id: None,
             source_cue_ids: vec![],
             ai_configuration_generation: None,
             media_id: "offline-app-media".into(),
@@ -633,6 +637,7 @@ async fn queued_pause_cancel_or_new_unknown_outcome_never_dispatches_waiting_wor
         let quote = create_quote(
             fixture.state.clone(),
             QuoteRequest {
+                example_card_id: None,
                 source_cue_ids: vec![],
                 ai_configuration_generation: None,
                 media_id: "offline-app-media".into(),
@@ -1007,6 +1012,7 @@ async fn model_round_trip_requires_reviewing_an_unapproved_quote_again() {
     let stale_request = create_quote(
         fixture.state.clone(),
         QuoteRequest {
+            example_card_id: None,
             source_cue_ids: vec![],
             ai_configuration_generation: Some(0),
             media_id: "offline-app-media".into(),
@@ -1033,6 +1039,7 @@ async fn model_round_trip_requires_reviewing_an_unapproved_quote_again() {
     let renewed = create_quote(
         fixture.state.clone(),
         QuoteRequest {
+            example_card_id: None,
             source_cue_ids: vec![],
             ai_configuration_generation: None,
             media_id: "offline-app-media".into(),

@@ -449,23 +449,26 @@ impl CardsView {
                     .child(card.meaning.clone())
                     .test_support(),
             )
-            .when_some(card.translation.clone(), |body, text| {
-                body.child(
-                    column()
-                        .gap_1()
-                        .child(muted(t("例文の訳", "Example translation")))
-                        .child(
-                            div()
-                                .id("review-translation")
-                                .role(gpui_kit::accesskit::Role::Label)
-                                .aria_value(text.clone())
-                                .text_size(px(15.))
-                                .line_height(relative(1.8))
-                                .child(text)
-                                .test_support(),
-                        ),
-                )
-            })
+            .when_some(
+                card.example_translation(example).map(str::to_owned),
+                |body, text| {
+                    body.child(
+                        column()
+                            .gap_1()
+                            .child(muted(t("用例の訳", "Example translation")))
+                            .child(
+                                div()
+                                    .id("review-translation")
+                                    .role(gpui_kit::accesskit::Role::Label)
+                                    .aria_value(text.clone())
+                                    .text_size(px(15.))
+                                    .line_height(relative(1.8))
+                                    .child(text)
+                                    .test_support(),
+                            ),
+                    )
+                },
+            )
             .when_some(card.explanation.clone(), |body, text| {
                 body.child(
                     column()
@@ -2753,7 +2756,8 @@ impl Render for CardsView {
                                     .border_color(cx.theme().primary)
                                     .bg(cx.theme().secondary);
                                 for (label, text) in [
-                                    (t("翻訳", "Translation"), card.translation.as_ref()),
+                                    (t("翻訳", "Translation"), card.translation.as_ref().filter(|text|
+                                        !card.examples.iter().any(|ex| card.example_translation(ex) == Some(text.as_str())))),
                                     (
                                         t("解説・メモ", "Explanation or notes"),
                                         card.explanation.as_ref(),
@@ -2770,6 +2774,61 @@ impl Render for CardsView {
                                                     .child(text.clone()),
                                             ),
                                         );
+                                    }
+                                }
+                                let available_sources: Vec<_> = snapshot
+                                    .media
+                                    .iter()
+                                    .filter(|m| {
+                                        m.learning_language == card.language && m.segment_count > 0
+                                    })
+                                    .map(|m| (m.id.clone(), m.title.clone()))
+                                    .collect();
+                                if !available_sources.is_empty()
+                                    && !card.meaning.trim().is_empty()
+                                    && !card.example.trim().is_empty()
+                                {
+                                    let card_id = card.id.clone();
+                                    let session = model.clone();
+                                    let find = compact_button(("find-examples", index))
+                                        .self_start()
+                                        .accessibility_id(format!("find-examples-{}", card.id))
+                                        .icon(IconName::Search)
+                                        .label(t("別の用例を探す", "Find other examples"))
+                                        .disabled(disabled);
+                                    if available_sources.len() == 1 {
+                                        let media_id = available_sources[0].0.clone();
+                                        details = details.child(find.on_click(move |_, _, cx| {
+                                            session.update(cx, |_, cx| {
+                                                cx.emit(UiEvent::ShowScenes {
+                                                    media_id: media_id.clone(),
+                                                    destination: crate::ui::session::SceneDestination::Examples(card_id.clone()),
+                                                })
+                                            });
+                                        }));
+                                    } else {
+                                        details = details.child(find.dropdown_menu(
+                                            move |mut menu, _, _| {
+                                                for (source_id, title) in &available_sources {
+                                                    let media_id = source_id.clone();
+                                                    let card_id = card_id.clone();
+                                                    let session = session.clone();
+                                                    menu = menu.item(
+                                                        PopupMenuItem::new(title.clone()).on_click(
+                                                            move |_, _, cx| {
+                                                                session.update(cx, |_, cx| {
+                                                                    cx.emit(UiEvent::ShowScenes {
+                                                                        media_id: media_id.clone(),
+                                                                        destination: crate::ui::session::SceneDestination::Examples(card_id.clone()),
+                                                                    })
+                                                                });
+                                                            },
+                                                        ),
+                                                    );
+                                                }
+                                                menu
+                                            },
+                                        ));
                                     }
                                 }
                                 for (example_ix, example) in card.examples.iter().enumerate() {
@@ -2801,6 +2860,12 @@ impl Render for CardsView {
                                                     .into()
                                                 }),
                                             ))
+                                            .when_some(
+                                                card.example_translation(example),
+                                                |body, translation| {
+                                                    body.child(muted(translation.to_owned()))
+                                                },
+                                            )
                                             .child(
                                                 row()
                                                     .flex_wrap()

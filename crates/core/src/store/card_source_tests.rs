@@ -90,6 +90,7 @@ fn explicit_destinations_preserve_examples_across_recapture_move_rating_and_undo
     };
     request.source_cue_ids = vec!["a".into()];
     request.term = "edited headword".into();
+    request.translation = Some("First natural translation.".into());
     let first = db
         .promote_card_with_source_snapshot(
             &request,
@@ -100,10 +101,20 @@ fn explicit_destinations_preserve_examples_across_recapture_move_rating_and_undo
             &CardDestination::New,
         )
         .unwrap();
+    let first_card = db
+        .edit_card(&EditCard {
+            id: first.card.id.clone(),
+            term: first.card.term.clone(),
+            meaning: first.card.meaning.clone(),
+            example: "Edited first example.".into(),
+            translation: Some("Edited first translation.".into()),
+            explanation: None,
+        })
+        .unwrap();
     let generation = db.learning_generation().unwrap();
     let receipt = db
         .rate_card_example_with_receipt(
-            &first.card,
+            &first_card,
             &first.example_id,
             &generation,
             "good",
@@ -114,6 +125,7 @@ fn explicit_destinations_preserve_examples_across_recapture_move_rating_and_undo
 
     request.segment_id = "c".into();
     request.source_cue_ids = vec!["c".into()];
+    request.translation = Some("Second natural translation.".into());
     let source = other.card_source_snapshot(&request).unwrap();
     let attached = other
         .promote_card_with_source_snapshot(
@@ -126,6 +138,18 @@ fn explicit_destinations_preserve_examples_across_recapture_move_rating_and_undo
         )
         .unwrap();
     assert_eq!(attached.card.examples.len(), 2);
+    assert_eq!(
+        attached
+            .card
+            .example_translation(&attached.card.examples[0]),
+        Some("Edited first translation.")
+    );
+    assert_eq!(
+        attached
+            .card
+            .example_translation(&attached.card.examples[1]),
+        Some("Second natural translation.")
+    );
     assert_eq!(attached.card.due_at, receipt.card.due_at);
     assert_eq!(attached.card.review_count, 1);
     assert_eq!(
@@ -191,6 +215,10 @@ fn explicit_destinations_preserve_examples_across_recapture_move_rating_and_undo
     assert_ne!(split.id, first.card.id);
     assert_eq!(split.review_count, 0);
     assert_eq!(split.examples[0].id, first.example_id);
+    assert_eq!(
+        split.example_translation(&split.examples[0]),
+        Some("Edited first translation.")
+    );
     let CaptureResult::AlreadySaved {
         card_id,
         example_id,
@@ -244,7 +272,23 @@ fn explicit_destinations_preserve_examples_across_recapture_move_rating_and_undo
         )
         .is_err()
     );
-    assert_eq!(db.card(&split.id).unwrap().examples.len(), 2);
+    let split = db.card(&split.id).unwrap();
+    assert_eq!(split.examples.len(), 2);
+    assert_eq!(
+        split.example_translation(&split.examples[1]),
+        Some("Second natural translation.")
+    );
+    let deleted = db.delete_card(&split.id).unwrap();
+    assert_eq!(
+        deleted.example_translation(&deleted.examples[1]),
+        Some("Second natural translation.")
+    );
+    let history = db.card(&first.card.id).unwrap();
+    assert_eq!(
+        history.translation.as_deref(),
+        Some("Edited first translation.")
+    );
+    assert_eq!(history.review_count, 1);
 }
 
 #[test]
@@ -431,6 +475,121 @@ fn extraction_snapshot_rejects_changed_cues_and_does_not_restrict_unrelated_cues
         (card.examples[0].start_ms, card.examples[0].end_ms),
         (1000, 3000)
     );
+}
+
+#[test]
+fn phrase_candidate_saves_whole_sentence_translation_and_leaves_subtitles_unchanged() {
+    let (_directory, mut db, mut request) = fixture();
+    let mut cues = db.list_segments("media").unwrap();
+    cues[0].translation = Some("first translation".into());
+    db.set_segments("media", &cues).unwrap();
+    let fields = [
+        ("term", "a"),
+        ("meaning", "a phrase meaning"),
+        ("example", "a c"),
+        (
+            "translation",
+            "A natural translation of the whole sentence.",
+        ),
+        ("explanation", ""),
+    ]
+    .into_iter()
+    .map(|(key, value)| (key.into(), value.into()))
+    .collect();
+    let CaptureResult::Candidate { view, .. } = db.save_study_candidate(&cues, fields).unwrap()
+    else {
+        panic!("expected a new candidate")
+    };
+    let reopened = db.editor_draft(&view.draft.id).unwrap();
+    request.term = reopened.fields["term"].clone();
+    request.translation = Some(reopened.fields["translation"].clone());
+    let saved = db
+        .save_card_from_editor_draft(
+            &EditorDraftVersion {
+                id: reopened.id,
+                version: reopened.version,
+            },
+            &request,
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        saved.example_translation(&saved.examples[0]),
+        Some("A natural translation of the whole sentence.")
+    );
+    assert_eq!(
+        saved.examples[0].translation.as_deref(),
+        Some("A natural translation of the whole sentence.")
+    );
+    let current = db.list_segments("media").unwrap();
+    assert_eq!(
+        serde_json::to_value(&current).unwrap(),
+        serde_json::to_value(&cues).unwrap()
+    );
+    assert_eq!(
+        serde_json::to_value(&saved.examples[0].source_cues).unwrap(),
+        serde_json::to_value(&cues).unwrap()
+    );
+
+    request.term = "another term".into();
+    request.translation = None;
+    let fallback = db.save_card(&request, None).unwrap();
+    assert_eq!(
+        fallback.examples[0].translation.as_deref(),
+        Some("first translation\nsecond translation")
+    );
+}
+
+#[test]
+fn legacy_secondary_examples_leave_card_translation_with_its_original_example() {
+    let (_directory, db, mut request) = fixture();
+    request.source_cue_ids = vec!["a".into()];
+    request.translation = Some("Legacy card translation.".into());
+    let first = db.save_card(&request, None).unwrap();
+    request.segment_id = "c".into();
+    request.source_cue_ids = vec!["c".into()];
+    let other = db.save_card(&request, None).unwrap();
+    let generation = db.learning_generation().unwrap();
+    let attached = db
+        .move_card_example(
+            &other.id,
+            &other.examples[0].id,
+            &CardDestination::Existing(first.id.clone()),
+            &generation,
+        )
+        .unwrap();
+
+    let mut older_data = serde_json::to_value(attached).unwrap();
+    older_data
+        .as_object_mut()
+        .unwrap()
+        .remove("translation_example_id");
+    for example in older_data["examples"].as_array_mut().unwrap() {
+        example.as_object_mut().unwrap().remove("translation");
+    }
+    let legacy: StudyCard = serde_json::from_value(older_data).unwrap();
+    db.put_card(&legacy).unwrap();
+    assert_eq!(
+        legacy.example_translation(&legacy.examples[0]),
+        Some("Legacy card translation.")
+    );
+    assert_eq!(legacy.example_translation(&legacy.examples[1]), None);
+
+    let moved = db
+        .move_card_example(
+            &legacy.id,
+            &legacy.examples[0].id,
+            &CardDestination::New,
+            &generation,
+        )
+        .unwrap();
+    assert_eq!(
+        moved.example_translation(&moved.examples[0]),
+        Some("Legacy card translation.")
+    );
+    let remaining = db.card(&legacy.id).unwrap();
+    assert_eq!(remaining.example_translation(&remaining.examples[0]), None);
 }
 
 #[test]

@@ -241,15 +241,7 @@ impl PreparedJob {
     pub fn validate(&self) -> Result<()> {
         self.execution.validate()?;
         if self.execution.response_mode == crate::ResponseMode::StreamGenerateContent
-            && self.requests.iter().any(|task| {
-                !matches!(
-                    task,
-                    RequestTask::Vocabulary { .. }
-                        | RequestTask::Explanation { .. }
-                        | RequestTask::Translation { .. }
-                        | RequestTask::AudioTranscription { .. }
-                )
-            })
+            && self.requests.iter().any(|task| !task.supports_streaming())
         {
             return Err(AiError::Invalid(
                 "This transcription adapter does not support streaming responses".into(),
@@ -262,6 +254,8 @@ impl PreparedJob {
                     RequestTask::Vocabulary { .. }
                         | RequestTask::Explanation { .. }
                         | RequestTask::Translation { .. }
+                        | RequestTask::SceneStudy { .. }
+                        | RequestTask::Decision { .. }
                 )
             })
         {
@@ -314,12 +308,18 @@ impl PreparedJob {
             // Preserve prompts/schema from preparation across binary updates.
             let mut checked = body.clone();
             self.execution.apply(&mut checked)?;
-            if checked != *body
-                || body.as_object().is_none_or(|o| {
-                    o.keys().any(|k| {
-                        !["contents", "systemInstruction", "generationConfig"].contains(&k.as_str())
+            let valid_envelope = match task {
+                RequestTask::Decision { scenes, card, .. } => {
+                    super::scene::valid_frozen_questions(scenes, card.as_ref(), body)
+                }
+                _ => body.as_object().is_some_and(|fields| {
+                    fields.keys().all(|k| {
+                        ["contents", "systemInstruction", "generationConfig"].contains(&k.as_str())
                     })
-                })
+                }),
+            };
+            if checked != *body
+                || !valid_envelope
                 || serde_json::to_vec(body)?.len() > 2 * 1024 * 1024
             {
                 return Err(AiError::PreparationChanged);

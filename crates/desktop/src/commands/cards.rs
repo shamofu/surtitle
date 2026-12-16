@@ -1,5 +1,16 @@
 use crate::application::AppState;
 type IpcResult<T> = std::result::Result<T, String>;
+pub(crate) async fn add_reviewed_example(
+    state: &AppState,
+    example: crate::application::ai::scenes::ReviewedExample,
+) -> IpcResult<()> {
+    let id = example.card.card_id.clone();
+    crate::application::cards::add_reviewed_example(state.clone(), example).await?;
+    state
+        .changes
+        .publish(crate::application::changes::ChangeDomain::Cards, Some(id));
+    Ok(())
+}
 pub fn rate_card_with_receipt(
     state: &AppState,
     expected: surtitle_core::StudyCard,

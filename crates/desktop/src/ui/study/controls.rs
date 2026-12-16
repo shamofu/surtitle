@@ -1261,8 +1261,8 @@ fn render_shortcut_help_popover(
                         (
                             ShortcutLegend::Keys(&["m", "s"]),
                             t(
-                                "意味を調べる / 候補に保存",
-                                "Explore meaning / save candidate",
+                                "この場面を学ぶ / 候補に保存",
+                                "Study this scene / save candidate",
                             ),
                         ),
                         (

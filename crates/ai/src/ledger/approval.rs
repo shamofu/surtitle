@@ -242,6 +242,7 @@ impl AiStore {
         )? {
             return Err(AiError::WorkerBusy);
         }
+        super::study::check_overlap(&tx, job_id, &plan)?;
         if let Some(until) = super::retries::retry_floor(&tx, job_id, at)? {
             return Err(AiError::RetryWaiting(until));
         }

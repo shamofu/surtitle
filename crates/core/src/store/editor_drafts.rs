@@ -67,6 +67,7 @@ pub(crate) fn validate(draft: &EditorDraft) -> Result<()> {
                             .get("confirmedNoSpeech")
                             .is_some_and(|v| v == "true")
                 )
+                + usize::from(draft.kind == "phrase" && draft.fields.contains_key("translation"),)
             && keys.iter().all(|key| draft.fields.contains_key(*key))
             && draft.fields.iter().all(|(key, value)| value.len()
                 <= if detached_review && key == "text" {

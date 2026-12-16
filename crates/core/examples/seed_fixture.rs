@@ -53,11 +53,13 @@ fn main() -> Result<()> {
         })
         .collect();
     db.set_segments(&media.id, &segments)?;
+    let saved_at = now();
     let card = StudyCard {
+        translation_example_id: None,
         last_reviewed_example_id: None,
         examples: vec![surtitle_core::CardExample {
             id: "fixture-example".into(),
-            saved_at: now(),
+            saved_at: saved_at.clone(),
             capture_key: store::subtitle_capture_key(
                 &media.id,
                 media.audio_stream_index,
@@ -67,6 +69,7 @@ fn main() -> Result<()> {
             media_id: media.id.clone(),
             segment_id: "fixture-0".into(),
             source_cues: vec![segments[0].clone()],
+            translation: segments[0].translation.clone(),
             audio_path: None,
             audio_clip_range: None,
             audio_stream_index: None,
@@ -80,7 +83,7 @@ fn main() -> Result<()> {
         example: segments[0].text.clone(),
         language: "en".into(),
         due_at: "2000-01-01T00:00:00Z".into(),
-        created_at: now(),
+        created_at: saved_at,
         review_count: 0,
         suspended: false,
         translation: segments[0].translation.clone(),

@@ -206,6 +206,14 @@ fn block_meta(
         .requests
         .get(ordinal as usize)
         .and_then(|task| match task {
+            surtitle_ai::RequestTask::Decision { scenes, .. }
+            | surtitle_ai::RequestTask::SceneStudy { scenes, .. } => {
+                let cues = scenes.iter().flat_map(|s| &s.cues);
+                Some((
+                    cues.clone().map(|c| c.start_ms).min()?,
+                    cues.map(|c| c.end_ms).max()?,
+                ))
+            }
             surtitle_ai::RequestTask::Vocabulary { cues, .. }
             | surtitle_ai::RequestTask::Explanation { cues, .. }
             | surtitle_ai::RequestTask::Translation { cues, .. } => {

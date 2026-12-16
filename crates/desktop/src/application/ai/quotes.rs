@@ -133,7 +133,7 @@ pub(super) fn quote_for_ui_with_policy(
             )
         })
     };
-    let warnings = if context.kind == "transcribe" {
+    let mut warnings = if context.kind == "transcribe" {
         Vec::new()
     } else {
         vec![tr(
@@ -142,17 +142,48 @@ pub(super) fn quote_for_ui_with_policy(
         )]
     };
     let prepared = state.ai.prepared_job(&quote.id)?;
-    let focus_term = prepared.requests.iter().find_map(|task| {
-        if let RequestTask::Explanation { term, .. } = task {
-            Some(term.clone())
-        } else {
-            None
+    if let Some(RequestTask::Decision { card, .. }) = prepared.requests.first() {
+        warnings.push(tr(
+            "Decision 2 に原文を送って判定します。判定後の生成は別途確認します。",
+            "Decision 2 will classify the source text. Generating notes requires separate approval.",
+        ));
+        if let Some(query) = card {
+            warnings.push(format!(
+                "{}
+{}
+{}
+{}",
+                tr("送信するカード内容", "Card content to send"),
+                query.term,
+                query.meaning,
+                query.example
+            ));
         }
+    } else if context.kind == "study" {
+        warnings.push(tr(
+            "場面の訳と使い方をまとめて生成します。元字幕は変更しません。",
+            "Generate translations and usage notes together. Source subtitles will stay unchanged.",
+        ));
+    }
+    let focus_term = prepared.requests.iter().find_map(|task| match task {
+        RequestTask::Explanation { term, .. } => Some(term.clone()),
+        RequestTask::SceneStudy { focus, .. } => focus.clone(),
+        _ => None,
     });
     let translation_target = prepared.requests.iter().find_map(|request| match request {
         RequestTask::Translation {
             target_language, ..
         } => Some(target_language.clone()),
+        RequestTask::SceneStudy {
+            explanation_language,
+            ..
+        } => Some(explanation_language.clone()),
+        _ => None,
+    });
+    let example_card_id = prepared.requests.first().and_then(|task| match task {
+        RequestTask::Decision {
+            card: Some(card), ..
+        } => Some(card.card_id.clone()),
         _ => None,
     });
     let blocks: Vec<_> = prepared
@@ -160,6 +191,20 @@ pub(super) fn quote_for_ui_with_policy(
         .into_iter()
         .enumerate()
         .map(|(ordinal, task)| match task {
+            RequestTask::Decision { scenes, .. } => Some(Arc::new(SubtitleBlock {
+                ordinal: ordinal as u32,
+                targets: scenes.into_iter().flat_map(|s| s.cues).collect(),
+                surrounding: Vec::new(),
+            })),
+            RequestTask::SceneStudy { scenes, .. } => Some(Arc::new(SubtitleBlock {
+                ordinal: ordinal as u32,
+                surrounding: scenes
+                    .iter()
+                    .flat_map(|s| s.before.iter().chain(&s.after))
+                    .cloned()
+                    .collect(),
+                targets: scenes.into_iter().flat_map(|s| s.cues).collect(),
+            })),
             RequestTask::Vocabulary {
                 cues, context_cues, ..
             }
@@ -216,6 +261,7 @@ pub(super) fn quote_for_ui_with_policy(
         });
     let apply_policy = prepared.apply_policy;
     Ok(AiQuote {
+        example_card_id,
         approved_scope,
         translation_target,
         ai_configuration_generation,
@@ -323,7 +369,8 @@ pub async fn create_quote(
         let credential = p.credential_id.clone().context(
             "設定でこのサービスの認証情報を登録してください / Configure this service in Settings",
         )?;
-        let focus_term = if request.kind == "vocabulary" {
+        let scene_flow = matches!(request.kind.as_str(), "recommend" | "examples" | "study");
+        let focus_term = if matches!(request.kind.as_str(), "vocabulary" | "study") {
             request
                 .focus_term
                 .as_deref()
@@ -333,7 +380,17 @@ pub async fn create_quote(
             None
         };
         let mut requests = Vec::new();
-        if let Some(term) = focus_term {
+        if scene_flow {
+            requests = scenes::requests(
+                &state,
+                &media,
+                &all,
+                &cues,
+                &request,
+                &p.settings.proficiency,
+                focus_term,
+            )?;
+        } else if let Some(term) = focus_term {
             let block = surtitle_ai::plan_explanation_block(&all_usable, &cues, term);
             requests.push(RequestTask::Explanation {
                 term: term.into(),
@@ -380,11 +437,24 @@ pub async fn create_quote(
         } else {
             "vocabulary"
         };
-        let execution =
-            crate::application::models::execution_for(&p.settings, purpose, request.model)?;
+        let execution = if matches!(request.kind.as_str(), "recommend" | "examples") {
+            let execution = ExecutionConfig::decisions(p.settings.vertex_location.clone());
+            ensure!(execution.validate().is_ok(), if p.settings.locale == "ja" {
+                "Decision 2 は global、us、eu で利用できます。現在の地域でも字幕を直接選んで学べます。"
+            } else {
+                "Decision 2 requires global, us or eu. You can still select subtitles directly in this region."
+            });
+            execution
+        } else {
+            crate::application::models::execution_for(&p.settings, purpose, request.model)?
+        };
         let settings_hash = settings_fingerprint(&p.settings)?;
         // Text jobs bind to the exact selected textual input, not an expensive video hash.
-        let source_hash = sha256_bytes(&serde_json::to_vec(&cues)?);
+        let source_hash = if scene_flow {
+            scenes::media_signature(&media)?
+        } else {
+            sha256_bytes(&serde_json::to_vec(&cues)?)
+        };
         let plan = PreparedJob::new(
             format!("{} · {}", media.title, request.kind),
             p.settings.vertex_project.to_owned(),

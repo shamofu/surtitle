@@ -77,6 +77,7 @@ fn candidate_creation_waits_for_unsaved_source_input_and_preserves_it(cx: &mut T
     .unwrap();
     let cue = cues[0].clone();
     let candidate = crate::application::ai::VocabularyCandidate {
+        scene: None,
         id: "candidate-with-unfinished-source".into(),
         media_id: media.id.clone(),
         segment_id: cue.id.clone(),
@@ -509,16 +510,19 @@ fn seed(root: &std::path::Path) {
         "cueIds":[cue.id], "ordinal":null, "origin":"manual", "timing":"cue",
         "confirmed":true, "createdAt":"", "updatedAt":"", "sourceSnapshot":{"isolatedFixture":true}
     })).unwrap()).unwrap();
+    let saved_at = surtitle_core::now();
     store
         .put_card(&StudyCard {
+            translation_example_id: Some("ui-example".into()),
             id: "ui-card".into(),
             examples: vec![surtitle_core::CardExample {
                 id: "ui-example".into(),
                 capture_key: "test:ui-example".into(),
-                saved_at: surtitle_core::now(),
+                saved_at: saved_at.clone(),
                 media_id: media.id,
                 segment_id: cue.id.clone(),
                 source_cues: vec![cue.clone()],
+                translation: None,
                 source_title: media.title,
                 start_ms: 0,
                 end_ms: 900,
@@ -532,7 +536,7 @@ fn seed(root: &std::path::Path) {
             example: cue.text,
             language: "en".into(),
             due_at: "2000-01-01T00:00:00Z".into(),
-            created_at: surtitle_core::now(),
+            created_at: saved_at,
             review_count: 0,
             suspended: false,
             translation: cue.translation,

@@ -61,6 +61,7 @@ async fn seed_device_state(state: &AppState) -> Result<Vec<(&'static str, String
     let job = ai::quotes::create_quote(
         state.clone(),
         ai::QuoteRequest {
+            example_card_id: None,
             media_id: "video".into(),
             kind: "translate".into(),
             start_ms: 0,

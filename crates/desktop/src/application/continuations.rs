@@ -8,6 +8,8 @@ use surtitle_core::AiModelPreference;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct AiContinuation {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub example_card_id: Option<String>,
     #[serde(default)]
     pub ai_configuration_generation: u64,
     pub id: String,
@@ -40,8 +42,23 @@ impl AiContinuation {
             "Invalid continuation ID"
         );
         ensure!(
-            ["transcribe", "translate", "vocabulary"].contains(&self.kind.as_str()),
+            [
+                "transcribe",
+                "translate",
+                "vocabulary",
+                "study",
+                "recommend",
+                "examples"
+            ]
+            .contains(&self.kind.as_str()),
             "Invalid AI purpose"
+        );
+        ensure!(
+            match &self.example_card_id {
+                Some(id) => self.kind == "examples" && !id.trim().is_empty() && id.len() <= 128,
+                None => self.kind != "examples",
+            },
+            "Invalid example search"
         );
         ensure!(
             self.start.len() <= 64 && self.end.len() <= 64 && self.focus_term.len() <= 64 * 1024,
@@ -163,6 +180,7 @@ mod tests {
         let path = d.path().join("preferences.json");
         let p = super::super::PreferencesStore::open(path.clone()).unwrap();
         let mut item = AiContinuation {
+            example_card_id: None,
             ai_configuration_generation: 0,
             id: "resume".into(),
             media_id: "media".into(),
@@ -240,6 +258,28 @@ mod tests {
                 .source_media_signature
                 .is_none()
         );
+        assert!(serialized.get("exampleCardId").is_none());
+        let mut restored: AiContinuation = serde_json::from_value(serialized.clone()).unwrap();
+        for kind in ["vocabulary", "study", "recommend"] {
+            restored.kind = kind.into();
+            restored.validate().unwrap();
+        }
+        restored.kind = "examples".into();
+        assert!(restored.validate().is_err());
+        restored.example_card_id = Some("chosen-card".into());
+        restored.validate().unwrap();
+        p.update(|value| {
+            value.ai_continuations.insert(restored.id.clone(), restored);
+            Ok(())
+        })
+        .unwrap();
+        let reopened =
+            super::super::PreferencesStore::open(d.path().join("preferences.json")).unwrap();
+        let search =
+            serde_json::to_value(&reopened.read().unwrap().ai_continuations["resume"]).unwrap();
+        assert_eq!(search["kind"], "examples");
+        assert_eq!(search["exampleCardId"], "chosen-card");
+        assert!(search.get("approved").is_none() && search.get("credentialId").is_none());
         assert!(serialized.get("approved").is_none());
         assert!(serialized.get("credentialId").is_none());
     }

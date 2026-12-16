@@ -534,3 +534,94 @@ fn study_quote_binds_confirmed_version_exact_text_timing_media_and_current_sourc
     assert!(verify_quote(&state, &old_quote, true).is_err());
     assert!(verify_quote_cues(&lock(&state.db).unwrap(), &old_quote).is_err());
 }
+
+#[tokio::test]
+async fn scene_study_uses_only_the_confirmed_excerpt_and_reopens_its_translation() {
+    use crate::application::models;
+    let (_directory, state) = fixture();
+    state
+        .preferences
+        .update(|p| {
+            p.credential_id = Some("offline-key".into());
+            p.settings.credential_configured = true;
+            p.settings.vertex_project = "offline-excerpts".into();
+            p.settings.vertex_location = "global".into();
+            Ok(())
+        })
+        .unwrap();
+    let job = job(&state, COMPLETE);
+    let initial = stored(&state, &prepare_cue(&state, &job, "Hello."));
+    let request = |selected: &DraftStudySelection| SelectionQuote {
+        selection_id: selected.id.clone(),
+        version: selected.version,
+        model: models::preference_for(&models::fixture_execution(), false),
+        focus_term: Some("Hello".into()),
+        ai_configuration_generation: None,
+    };
+    let before = state.ai.summary().unwrap().totals.started_sends;
+    assert!(
+        create_draft_selection_quote(state.clone(), request(&initial))
+            .await
+            .is_err()
+    );
+    let selected = stored(
+        &state,
+        &update_selection(&state, update(&initial, "Hello.", 500, 1000, true)).unwrap(),
+    );
+    let quote = create_draft_selection_quote(state.clone(), request(&selected))
+        .await
+        .unwrap();
+    let mut plan = state.ai.prepared_job(&quote.id).unwrap();
+    assert!(verify_quote_cues(&lock(&state.db).unwrap(), &plan).unwrap());
+    let RequestTask::SceneStudy { scenes, focus, .. } = &mut plan.requests[0] else {
+        panic!()
+    };
+    assert_eq!(focus.as_deref(), Some("Hello"));
+    assert_eq!(scenes.len(), 1);
+    let target = &mut scenes[0];
+    assert_eq!(target.cues.len(), 1);
+    assert_eq!(target.cues[0].text, "Hello.");
+    assert!(target.before.is_empty() && target.after.is_empty());
+    target.after.push(target.cues[0].clone());
+    assert!(verify_quote_cues(&lock(&state.db).unwrap(), &plan).is_err());
+    assert_eq!(state.ai.summary().unwrap().totals.started_sends, before);
+    state.ai.approve(&quote.id, &quote.digest).unwrap();
+    let r = state.ai.reserve_next(&quote.id).unwrap().unwrap();
+    state.ai.validate_dispatch(&r).unwrap();
+    state
+        .ai
+        .settle(
+            &r.attempt_id,
+            &json!({"promptTokenCount":20,"candidatesTokenCount":12}),
+            Some(&ParsedOutput::SceneStudy {
+                notes: vec![surtitle_ai::SceneNote {
+                    translation: "こんにちは。".into(),
+                    quote: "Hello".into(),
+                    term: "Hello".into(),
+                    meaning: "こんにちは".into(),
+                    tip: "人に会った時のあいさつ。".into(),
+                }],
+            }),
+            None,
+        )
+        .unwrap();
+    let notes = list_draft_selection_candidates(
+        state.clone(),
+        SelectionVersion {
+            id: selected.id.clone(),
+            version: selected.version,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(notes.len(), 1);
+    assert_eq!(notes[0]["translation"], "こんにちは。");
+    assert_eq!(notes[0]["example"], "Hello.");
+    assert!(
+        create_draft_selection_quote(state.clone(), request(&selected))
+            .await
+            .is_err()
+    );
+    assert_eq!(state.ai.summary().unwrap().totals.started_sends, before + 1);
+    assert!(!view(&state, &job).unwrap().applied);
+}

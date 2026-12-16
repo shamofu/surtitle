@@ -1,7 +1,7 @@
 //! Validated provider output tied to the original source cues.
 use super::{
     task::{contains_term, normalized_term, trim_term_punctuation},
-    RequestTask, SourceCue,
+    RequestTask, SceneChoice, SceneNote, SourceCue,
 };
 use crate::{AiError, Result};
 use serde::{Deserialize, Serialize};
@@ -163,6 +163,12 @@ pub enum ParsedOutput {
     Transcript {
         cues: Vec<GeneratedCue>,
     },
+    SceneStudy {
+        notes: Vec<SceneNote>,
+    },
+    Decision {
+        choices: Vec<SceneChoice>,
+    },
 }
 
 pub(crate) fn parse_output(task: &RequestTask, text: &str) -> Result<ParsedOutput> {
@@ -171,6 +177,7 @@ pub(crate) fn parse_output(task: &RequestTask, text: &str) -> Result<ParsedOutpu
         RequestTask::Explanation { .. }
             | RequestTask::Vocabulary { .. }
             | RequestTask::Translation { .. }
+            | RequestTask::SceneStudy { .. }
     ) {
         return parse_text_output(task, text)
             .map_err(|reason| AiError::Invalid(reason.to_string()));
@@ -183,7 +190,11 @@ pub(crate) fn parse_output(task: &RequestTask, text: &str) -> Result<ParsedOutpu
         )),
         RequestTask::Explanation { .. }
         | RequestTask::Vocabulary { .. }
-        | RequestTask::Translation { .. } => unreachable!("text tasks were parsed above"),
+        | RequestTask::Translation { .. }
+        | RequestTask::SceneStudy { .. } => unreachable!("text tasks were parsed above"),
+        RequestTask::Decision { .. } => Err(AiError::Invalid(
+            "Decisions require structured choice responses".into(),
+        )),
         RequestTask::AudioTranscription { audio, .. }
         | RequestTask::TranscribePreview { audio, .. } => {
             let mut cues: Vec<GeneratedCue> = serde_json::from_value(
@@ -364,6 +375,12 @@ pub(crate) fn parse_text_output(
             }
             Ok(ParsedOutput::Vocabulary { items: accepted })
         }
+        RequestTask::SceneStudy {
+            learning_language,
+            scenes,
+            focus,
+            ..
+        } => super::scene::parse_study_notes(learning_language, scenes, focus.as_deref(), &value),
         RequestTask::Translation { cues, .. } => {
             let mut translations: Vec<CueTranslation> =
                 serde_json::from_value(value.get("translations").cloned().ok_or(InvalidFields)?)
