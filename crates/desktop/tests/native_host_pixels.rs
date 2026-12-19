@@ -173,6 +173,7 @@ fn native_host_player_keeps_video_and_ui_markers_together() {
     let log = File::create(artifact_dir.join("host.log")).unwrap();
     let mut host = Host(
         Command::new(std::env::var_os("SURTITLE_NATIVE_HOST").expect("native_host executable"))
+            .env_remove("SURTITLE_E2E_CHILD_VIDEO")
             .arg(std::env::var_os("SURTITLE_RESOURCE_DIR").expect("native resource directory"))
             .arg(&clip)
             .arg("--composition-fixture")

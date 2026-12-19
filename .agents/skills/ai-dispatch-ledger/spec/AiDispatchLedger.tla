@@ -4,15 +4,9 @@
  * bounded HTTP 429 retry, crash-recovery, retirement, and once-only
  * settlement protocol.
  *
- * Covered Rust modules (sync record: ../../../../docs/testing.md#%E6%9C%89%E6%96%99%E9%80%81%E4%BF%A1%E3%81%AE%E5%8F%B0%E5%B8%B3):
- *   - crates/ai/src/ledger/approval.rs    (approve_retry_scoped_at, pause, cancel)
- *   - crates/ai/src/ledger/dispatch.rs    (reserve_next_inner, defer_unsent_for_pacing, validate_dispatch)
- *   - crates/ai/src/ledger/retries.rs     (handle_429_at, check_generation)
- *   - crates/ai/src/ledger/settlement.rs  (finish_attempt, recover_interrupted, acknowledge_unknown)
- *   - crates/ai/src/ledger/accounting.rs  (validate_scope, has_blocking_attempt, has_unknown_attempt)
- *   - crates/ai/src/ledger/deletion.rs    (retire_jobs)
- *   - crates/ai/src/ledger/transcript_evidence.rs (record_transcript_evidence_inner)
- *   - crates/ai/src/vertex.rs             (execute_observed_with_io, check_current_reservation)
+ * Rust entry point: crates/ai/src/vertex.rs:execute_observed_with_io.
+ * Ledger actions refer to crates/ai/src/ledger. For the last manual comparison,
+ * see ../../../../docs/testing.md#%E6%9C%89%E6%96%99%E9%80%81%E4%BF%A1%E3%81%AE%E5%8F%B0%E5%B8%B3.
  *)
 EXTENDS Naturals, FiniteSets, TLC
 
@@ -65,7 +59,7 @@ vars == <<
     unapprovedSendError, staleCommitError, doubleSettleError
 >>
 
-(* Helper predicates matching crates/ai/src/ledger/accounting.rs *)
+(* See accounting.rs:has_blocking_attempt and accounting.rs:has_unknown_attempt. *)
 
 HasAnyReserved ==
     \E k \in Jobs : reservedAttempt[k] # "none"
@@ -171,7 +165,7 @@ ReserveJob(j) ==
 Reserve == \E j \in Jobs : ReserveJob(j)
 
 (*
- * Action: DeferForPacing (vertex.rs:437-439, dispatch.rs:defer_unsent_for_pacing)
+ * Action: DeferForPacing (dispatch.rs:defer_unsent_for_pacing)
  * Yields an unsent reservation back to pending when final pacing requires a wait.
  *)
 DeferForPacingJob(j) ==
@@ -199,7 +193,7 @@ DeferForPacingJob(j) ==
 DeferForPacing == \E j \in Jobs : DeferForPacingJob(j)
 
 (*
- * Action: ReleaseUnsent (vertex.rs:423,432,442, settlement.rs:release_unsent)
+ * Action: ReleaseUnsent (settlement.rs:release_unsent)
  * Releases an unsent reservation after preflight/guard/dispatch-validation failure.
  *)
 ReleaseUnsentJob(j) ==
@@ -224,7 +218,7 @@ ReleaseUnsentJob(j) ==
 ReleaseUnsent == \E j \in Jobs : ReleaseUnsentJob(j)
 
 (*
- * Action: ValidateDispatch (vertex.rs:435, dispatch.rs:validate_dispatch)
+ * Action: ValidateDispatch (dispatch.rs:validate_dispatch, accounting.rs:validate_scope)
  * Final authorization immediately before HTTP; durably sets dispatched_at_ms.
  *)
 ValidateDispatchJob(j) ==
@@ -249,8 +243,8 @@ ValidateDispatchJob(j) ==
 ValidateDispatch == \E j \in Jobs : ValidateDispatchJob(j)
 
 (*
- * Action: TransportSend (vertex.rs:449)
- * Sends the paid HTTP request after validate_dispatch committed.
+ * Action: TransportSend (vertex.rs:execute_observed_with_io)
+ * Calls transport.send after validate_dispatch commits.
  *)
 TransportSendJob(j) ==
     /\ workerPc[j] = "authorized"
@@ -267,7 +261,7 @@ TransportSendJob(j) ==
 TransportSend == \E j \in Jobs : TransportSendJob(j)
 
 (*
- * Action: Handle429 (vertex.rs:500, retries.rs:handle_429_at)
+ * Action: Handle429 (retries.rs:handle_429_at, retries.rs:check_generation)
  * Records an observed HTTP 429 and transitions to waiting, deferred, or exhausted.
  *)
 Handle429Job(j, tooLongDelay) ==
@@ -298,7 +292,7 @@ Handle429Job(j, tooLongDelay) ==
 Handle429 == \E j \in Jobs : \E tooLong \in {FALSE, TRUE} : Handle429Job(j, tooLong)
 
 (*
- * Action: RejectHttp (vertex.rs:511-512, settlement.rs:release_rejected_http)
+ * Action: RejectHttp (settlement.rs:release_rejected_http)
  * Definite pre-generation HTTP 400/401/403/404/409/422 rejection.
  *)
 RejectHttpJob(j) ==
@@ -323,7 +317,7 @@ RejectHttpJob(j) ==
 RejectHttp == \E j \in Jobs : RejectHttpJob(j)
 
 (*
- * Action: MarkUnknownFromHttp (vertex.rs:455,524,634,671,712, settlement.rs:mark_unknown)
+ * Action: MarkUnknownFromHttp (settlement.rs:mark_unknown, settlement.rs:mark_unknown_usage)
  * Transport failure, HTTP 3xx/5xx, malformed JSON, or invalid usage report.
  *)
 MarkUnknownFromHttpJob(j) ==
@@ -349,7 +343,7 @@ MarkUnknownFromHttpJob(j) ==
 MarkUnknownFromHttp == \E j \in Jobs : MarkUnknownFromHttpJob(j)
 
 (*
- * Action: SaveEvidence (vertex.rs:685, transcript_evidence.rs:record_transcript_evidence_inner)
+ * Action: SaveEvidence (transcript_evidence.rs:record_transcript_evidence_inner)
  * Persists bounded transcript evidence before settlement.
  *)
 SaveEvidenceJob(j) ==
@@ -369,7 +363,7 @@ SaveEvidenceJob(j) ==
 SaveEvidence == \E j \in Jobs : SaveEvidenceJob(j)
 
 (*
- * Action: SettleValid (vertex.rs:745, settlement.rs:settle_valid_output -> finish_attempt)
+ * Action: SettleValid (settlement.rs:settle_valid_output)
  * Settles a valid provider response once; preserves paused/cancelled job states.
  *)
 SettleValidJob(j) ==
@@ -395,7 +389,7 @@ SettleValidJob(j) ==
 SettleValid == \E j \in Jobs : SettleValidJob(j)
 
 (*
- * Action: SettleRejected (vertex.rs:782,792, settlement.rs:settle_rejected -> finish_attempt)
+ * Action: SettleRejected (settlement.rs:settle_rejected, settlement.rs:settle)
  * Settles usage for a complete response that failed output validation.
  *)
 SettleRejectedJob(j) ==
@@ -535,7 +529,8 @@ CrashAndRecover ==
        >>
 
 (*
- * Action: ExternalMarkUnknown + StaleWorkerReturn (vertex.rs:451, model_boundary_replay.rs:317)
+ * Action: ExternalMarkUnknown + StaleWorkerReturn (vertex.rs:check_current_reservation)
+ * Test: model_boundary_replay.rs:renewed_approval_fences_old_worker_completion_before_evidence_or_settlement
  * Models an in-flight attempt externally marked unknown while the old worker is still
  * inside transport.send, followed by the old worker returning after possible acknowledge/reapprove.
  *)
@@ -566,7 +561,7 @@ StaleWorkerReturnJob(j) ==
     /\ EnableFaults
     /\ staleWorkerGen[j] > 0
     /\ IF staleWorkerGen[j] # jobGen[j] THEN
-          \* check_current_reservation (vertex.rs:451) rejects the stale generation before any DB write.
+          \* Reject a stale generation before writing evidence or settling.
           /\ staleWorkerGen' = [staleWorkerGen EXCEPT ![j] = 0]
           /\ UNCHANGED <<
                 jobState, jobDeleted, jobGen, jobMaxRetries, reqState,
@@ -576,7 +571,7 @@ StaleWorkerReturnJob(j) ==
                 workerGen, unapprovedSendError, staleCommitError, doubleSettleError
              >>
        ELSE IF lastAttemptState[j] = "unknown" /\ unknownCount[j] > 0 THEN
-          \* Same generation, not yet acknowledged: finish_attempt accepts unknown once (settlement.rs:132).
+          \* Same generation, not yet acknowledged: settlement.rs:finish_attempt accepts unknown once.
           /\ doubleSettleError' = (doubleSettleError \/ attemptSettled[j])
           /\ staleWorkerGen' = [staleWorkerGen EXCEPT ![j] = 0]
           /\ unknownCount' = [unknownCount EXCEPT ![j] = @ - 1]
@@ -591,7 +586,7 @@ StaleWorkerReturnJob(j) ==
                 unapprovedSendError, staleCommitError
              >>
        ELSE
-          \* Same generation after acknowledge_unknown: accepted_unknown is final (settlement.rs:132).
+          \* After settlement.rs:acknowledge_unknown, accepted_unknown is final.
           /\ staleWorkerGen' = [staleWorkerGen EXCEPT ![j] = 0]
           /\ UNCHANGED <<
                 jobState, jobDeleted, jobGen, jobMaxRetries, reqState,

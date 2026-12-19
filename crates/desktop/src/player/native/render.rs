@@ -12,7 +12,7 @@ use windows::{
     Win32::{
         Foundation::HMODULE,
         Graphics::{
-            Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP},
+            Direct3D::{D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP},
             Direct3D11::*,
             Dxgi::Common::*,
         },
@@ -123,7 +123,7 @@ struct State {
     stop: bool,
     recovery: Recovery,
     failure: Option<String>,
-    #[cfg(test)]
+    #[cfg(all(test, feature = "e2e-test"))]
     simulate_removal: bool,
 }
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -261,7 +261,7 @@ impl Host {
         state.published.retire();
         self.shared.changed.notify_one();
     }
-    #[cfg(test)]
+    #[cfg(all(test, feature = "e2e-test"))]
     pub(super) fn simulate_device_removal(&self) {
         self.shared.state.lock().unwrap().simulate_removal = true;
         self.shared.wake();
@@ -278,6 +278,40 @@ impl Drop for Host {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum DriverMode {
+    Auto,
+    Hardware,
+    Warp,
+}
+
+impl DriverMode {
+    pub(super) fn current() -> Self {
+        if !cfg!(feature = "e2e-test") {
+            return Self::Auto;
+        }
+        Self::for_test(std::env::var("SURTITLE_E2E_REAL_RENDERER").as_deref().ok())
+    }
+
+    fn for_test(setting: Option<&str>) -> Self {
+        match setting {
+            Some("1") => Self::Hardware,
+            Some("auto") => Self::Auto,
+            _ => Self::Warp,
+        }
+    }
+
+    fn create<T>(self, create_device: impl Fn(D3D_DRIVER_TYPE) -> Result<T>) -> Result<T> {
+        match self {
+            Self::Warp => create_device(D3D_DRIVER_TYPE_WARP),
+            Self::Hardware => create_device(D3D_DRIVER_TYPE_HARDWARE)
+                .context("SURTITLE_E2E_REAL_RENDERER=1 requires a hardware D3D11 device"),
+            Self::Auto => create_device(D3D_DRIVER_TYPE_HARDWARE)
+                .or_else(|_| create_device(D3D_DRIVER_TYPE_WARP)),
+        }
+    }
+}
+
 struct Renderer<'a> {
     api: &'a Api,
     ctx: Handle,
@@ -286,10 +320,6 @@ struct Renderer<'a> {
 }
 impl<'a> Renderer<'a> {
     fn new(handle: Handle, api: &'a Api, shared: &Arc<Shared>) -> Result<Self> {
-        #[cfg(feature = "e2e-test")]
-        let warp = std::env::var("SURTITLE_E2E_REAL_RENDERER").as_deref() != Ok("1");
-        #[cfg(not(feature = "e2e-test"))]
-        let warp = false;
         // SAFETY: all out parameters are initialized; device and render context
         // are created, used and released on this worker.
         unsafe {
@@ -308,12 +338,22 @@ impl<'a> Renderer<'a> {
                 )?;
                 device.context("D3D11CreateDevice returned no device")
             };
-            let device = if warp {
-                create_device(D3D_DRIVER_TYPE_WARP)?
-            } else {
-                create_device(D3D_DRIVER_TYPE_HARDWARE)
-                    .or_else(|_| create_device(D3D_DRIVER_TYPE_WARP))?
-            };
+            let mode = DriverMode::current();
+            let device = mode.create(create_device)?;
+            #[cfg(feature = "e2e-test")]
+            if mode == DriverMode::Hardware {
+                use windows::Win32::Graphics::Dxgi::{
+                    DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIAdapter1, IDXGIDevice,
+                };
+                let adapter: IDXGIAdapter1 = device.cast::<IDXGIDevice>()?.GetAdapter()?.cast()?;
+                let desc = adapter.GetDesc1()?;
+                ensure!(
+                    desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 == 0,
+                    "SURTITLE_E2E_REAL_RENDERER=1 selected a software adapter"
+                );
+                let name = String::from_utf16_lossy(&desc.Description);
+                eprintln!("D3D11 hardware adapter: {}", name.trim_end_matches('\0'));
+            }
             let context = device.GetImmediateContext()?;
             // mpv_d3d11_init_params contains a single ID3D11Device* field.
             let mut device_ptr = device.as_raw();
@@ -462,7 +502,7 @@ fn run(
                 return Ok(());
             }
             s.wake = false;
-            #[cfg(test)]
+            #[cfg(all(test, feature = "e2e-test"))]
             if std::mem::take(&mut s.simulate_removal) {
                 s.published.retire();
                 s.recovery = Recovery::Detach;
@@ -530,6 +570,24 @@ fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_automatic_rendering_can_fall_back_to_warp() {
+        let no_gpu = |driver| {
+            ensure!(driver != D3D_DRIVER_TYPE_HARDWARE, "no hardware adapter");
+            Ok(driver)
+        };
+        let hardware = DriverMode::for_test(Some("1"));
+        assert_eq!(hardware.create(Ok).unwrap(), D3D_DRIVER_TYPE_HARDWARE);
+        assert!(hardware.create(no_gpu).is_err());
+        let automatic = DriverMode::for_test(Some("auto"));
+        assert_eq!(automatic.create(Ok).unwrap(), D3D_DRIVER_TYPE_HARDWARE);
+        assert_eq!(automatic.create(no_gpu).unwrap(), D3D_DRIVER_TYPE_WARP);
+        assert_eq!(
+            DriverMode::for_test(None).create(Ok).unwrap(),
+            D3D_DRIVER_TYPE_WARP
+        );
+    }
 
     #[test]
     fn backing_covers_the_viewport_and_is_stable_during_small_resizes() {

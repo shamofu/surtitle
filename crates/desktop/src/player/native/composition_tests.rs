@@ -63,7 +63,7 @@ fn snapshot_player() -> Mpv {
             ("pause", "yes"),
             ("force-window", "no"),
         ] {
-            if key == "hwdec" && std::env::var("SURTITLE_E2E_REAL_RENDERER").as_deref() == Ok("1") {
+            if key == "hwdec" && render::DriverMode::current() != render::DriverMode::Warp {
                 value = "auto-safe";
             }
             assert!(

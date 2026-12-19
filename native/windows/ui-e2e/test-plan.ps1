@@ -61,6 +61,16 @@ if ($sharedSettings.Profile -ne 'learning') { throw 'Combined Settings must reus
 
 $listed = @(& $runner -Scenario ' 40-settings,caption ' -ListOnly -ResourceDir (Join-Path $PSScriptRoot 'no-resources'))
 Assert-Sequence 'Headless runner list' $listed @('40-settings', 'caption')
+$ime = @(& $runner -Scenario 50-management -JapaneseIme -ListOnly)
+if ('50-management' -notin $ime) { throw 'The IME plan must include the card editor.' }
+foreach ($selection in @(@(), @('caption'))) {
+    try {
+        $null = & $runner -Scenario $selection -JapaneseIme -ListOnly
+        throw "The runner accepted an IME check that would never run for [$selection]."
+    } catch {
+        if ($_.Exception.Message -notlike '*-Scenario 50-management -JapaneseIme*') { throw }
+    }
+}
 try {
     & $runner -Scenario caption -Affected -ListOnly
     throw 'The runner accepted mutually exclusive arguments.'

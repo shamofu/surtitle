@@ -36,7 +36,7 @@
       "term": "look forward to",
       "sourceCueIds": ["T02-en-19", "T02-en-20"],
       "proficiency": "C1",
-      "requiredSemanticFeatures": ["Context-relevant nuance and register or collocation", "A precise contrast, such as positive anticipation versus neutral expect, illustrated naturally"],
+      "requiredSemanticFeatures": ["Positive anticipation despite the delay, with relevant nuance about register or collocation", "A natural example using the same sense and construction"],
       "insufficient": ["The A2 gerund rule rewritten in longer prose", "An invented nuance or a generic advanced-sounding explanation"]
     }
   ],

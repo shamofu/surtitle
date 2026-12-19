@@ -22,6 +22,9 @@ if ($Affected) {
 }
 . (Join-Path $PSScriptRoot 'ui-e2e/plan.ps1')
 $plan = @(Get-UiE2ePlan -Scenario $Scenario -ScenarioDirectory (Join-Path $PSScriptRoot 'ui-e2e/scenarios'))
+if ($JapaneseIme -and '50-management' -notin $plan.Name) {
+    throw 'The selected scenarios do not exercise Japanese IME. Run with -Scenario 50-management -JapaneseIme without -Affected.'
+}
 if ($ListOnly) {
     $plan | ForEach-Object Name
     return
@@ -79,8 +82,13 @@ function Start-UiApp {
     foreach ($name in 'SURTITLE_E2E_AI_RECOVERY', 'SURTITLE_E2E_TRANSCRIPT_REVIEW', 'SURTITLE_E2E_REAL_RENDERER', 'SURTITLE_E2E_CHILD_VIDEO') {
         $null = $info.Environment.Remove($name)
     }
-    if ($RealRenderer) { $info.Environment['SURTITLE_E2E_REAL_RENDERER'] = '1' }
-    if ($ChildVideo) { $info.Environment['SURTITLE_E2E_CHILD_VIDEO'] = '1' }
+    if ($ChildVideo) {
+        $info.Environment['SURTITLE_E2E_CHILD_VIDEO'] = '1'
+        $info.Environment['SURTITLE_E2E_REAL_RENDERER'] = 'auto'
+        Write-Host 'Child video checks UI overlap and input. libmpv selects the adapter automatically.'
+    } elseif ($RealRenderer) {
+        $info.Environment['SURTITLE_E2E_REAL_RENDERER'] = if ($env:SURTITLE_E2E_REAL_RENDERER -eq '1') { '1' } else { 'auto' }
+    }
     $script:UiApp = [Diagnostics.Process]::Start($info)
     $window = Wait-UiState { Get-AppWindow } 'the native Surtitle window' 60
     $null = Wait-Ui -Id 'nav-library' -Enabled
@@ -311,7 +319,7 @@ try {
             switch ($currentProfile) {
                 'fault' {} # The fault scenario launches and restarts its own fixture.
                 'dynamic-texture' { Start-UiApp -RealRenderer }
-                'child-video' { Start-UiApp -RealRenderer -ChildVideo }
+                'child-video' { Start-UiApp -ChildVideo }
                 'caption' { Start-UiApp -AiScenario '' }
                 default { Start-UiApp -CandidateTimeline:($currentProfile -eq 'learning' -and $candidateTimeline) }
             }

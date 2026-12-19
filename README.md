@@ -4,7 +4,7 @@
 
 ## 起動
 
-Visual Studio C++ Build Tools、[指定版の Rust](rust-toolchain.toml)、PowerShell 7、7-Zip を用意します。[ネイティブビルドの手順](docs/native-runtime.md)に従って `work/native-ci-artifact` を準備し、リポジトリ直下で実行します。
+Visual Studio C++ Build Tools、[指定版の Rust](rust-toolchain.toml)、PowerShell 7 を用意します。[ネイティブビルドの手順](docs/native-runtime.md)に従って `work/native-ci-artifact` を準備し、リポジトリ直下で実行します。
 
 ```powershell
 pwsh -File native/windows/native-prepare.ps1

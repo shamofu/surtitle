@@ -261,10 +261,7 @@ impl Mpv {
             }
             #[cfg(feature = "e2e-test")]
             for (key, value) in [("hwdec", "no"), ("d3d11-warp", "yes"), ("ao", "null")] {
-                // Opt-in desktop validation uses the shipped graphics path;
-                // automated CI remains deterministic and audio stays muted.
-                if key != "ao" && std::env::var("SURTITLE_E2E_REAL_RENDERER").as_deref() == Ok("1")
-                {
+                if key != "ao" && render::DriverMode::current() != render::DriverMode::Warp {
                     continue;
                 }
                 let result = option(

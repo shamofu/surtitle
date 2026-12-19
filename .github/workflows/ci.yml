@@ -175,10 +175,15 @@ jobs:
           grep -Fq "ffmpeg version ${{ steps.ffmpeg.outputs.version }} " <<< "$actual_version"
           "$ffprobe_bin" -version | head -n 1
           echo "SURTITLE_TEST_FFMPEG=$ffmpeg_bin" >> "$GITHUB_ENV"
+      - &notebook-flow
+        name: Required notebook tests with FFmpeg
+        run: |
+          cargo nextest run -p surtitle --lib --features e2e-test --locked --profile required --run-ignored only --ignore-default-filter --no-tests fail -E 'test(=ui::tests::notebook_flow::watch_capture_promote_review_and_return)'
+          cargo nextest run -p surtitle --lib --features e2e-test --locked --profile required --run-ignored only --ignore-default-filter --no-tests fail -E 'test(=ui::tests::notebook_flow::find_and_confirm_another_example_on_the_same_card_with_audio)'
       - name: Required FFmpeg integration tests
         run: |
           test -x "$SURTITLE_TEST_FFMPEG" && test -x "$(dirname "$SURTITLE_TEST_FFMPEG")/ffprobe"
-          cargo nextest run -p surtitle --lib --features e2e-test --locked --profile required --run-ignored only --ignore-default-filter --no-tests fail -E 'test(=application::media_tools::card_audio::tests::installed_ffmpeg_preserves_native_rate_wav_tail_without_padding) | test(=application::media_tools::card_audio::tests::installed_ffmpeg_preserves_source_clock_and_cleans_failed_outputs) | test(=ui::tests::notebook_flow::watch_capture_promote_review_and_return)'
+          cargo nextest run -p surtitle --lib --features e2e-test --locked --profile required --run-ignored only --ignore-default-filter --no-tests fail -E 'test(=application::media_tools::card_audio::tests::installed_ffmpeg_preserves_native_rate_wav_tail_without_padding) | test(=application::media_tools::card_audio::tests::installed_ffmpeg_preserves_source_clock_and_cleans_failed_outputs)'
           cargo nextest run -p surtitle-tools --lib --locked --profile required --run-ignored only --ignore-default-filter --no-tests fail -E 'test(=command::tests::multitrack_extraction_preserves_selected_stream)'
           cargo nextest run -p surtitle-ai --lib --no-default-features --locked --profile required --run-ignored only --ignore-default-filter --no-tests fail -E 'test(=prepare::encoding::file_tests::vertex_file_encoding_respects_byte_and_duration_limits_and_preserves_pcm)'
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
@@ -264,9 +269,10 @@ jobs:
           $ffprobe = [IO.Path]::GetFullPath((Join-Path $dir "ffmpeg-$version-essentials_build/bin/ffprobe.exe"))
           if (-not (Test-Path -LiteralPath $ffmpeg -PathType Leaf) -or -not (Test-Path -LiteralPath $ffprobe -PathType Leaf)) { throw 'Missing pinned FFmpeg or ffprobe.' }
           "SURTITLE_TEST_FFMPEG=$ffmpeg" | Out-File -LiteralPath $env:GITHUB_ENV -Append -Encoding utf8
+      - *notebook-flow
       - name: Required FFmpeg, libmpv and Silero integration tests
         run: |
-          cargo nextest run -p surtitle --lib --features e2e-test --locked --profile required --run-ignored only --ignore-default-filter --no-tests fail -E 'test(=application::media_tools::card_audio::tests::installed_ffmpeg_preserves_native_rate_wav_tail_without_padding) | test(=application::media_tools::card_audio::tests::installed_ffmpeg_preserves_source_clock_and_cleans_failed_outputs) | test(=ui::tests::notebook_flow::watch_capture_promote_review_and_return) | test(=player::subtitle_tests::real_mpv_load_restores_position_and_maps_audio_stream) | test(/^player::native::composition_tests::/) | test(=application::transfer::restore_tests::real_mpv_restore_reconciles_resume_audio_subtitles_and_stale_ticks) | test(/^ui::tests::study_wheel::applied::/)'
+          cargo nextest run -p surtitle --lib --features e2e-test --locked --profile required --run-ignored only --ignore-default-filter --no-tests fail -E 'test(=application::media_tools::card_audio::tests::installed_ffmpeg_preserves_native_rate_wav_tail_without_padding) | test(=application::media_tools::card_audio::tests::installed_ffmpeg_preserves_source_clock_and_cleans_failed_outputs) | test(=player::subtitle_tests::real_mpv_load_restores_position_and_maps_audio_stream) | test(/^player::native::composition_tests::/) | test(=application::transfer::restore_tests::real_mpv_restore_reconciles_resume_audio_subtitles_and_stale_ticks) | test(/^ui::tests::study_wheel::applied::/)'
           cargo nextest run -p surtitle-tools --lib --locked --profile required --run-ignored only --ignore-default-filter --no-tests fail -E 'test(=command::tests::multitrack_extraction_preserves_selected_stream)'
           cargo nextest run -p surtitle-ai --lib --no-default-features --locked --profile required --run-ignored only --ignore-default-filter --no-tests fail -E 'test(=prepare::encoding::file_tests::vertex_file_encoding_respects_byte_and_duration_limits_and_preserves_pcm) | test(=prepare::tests::real_silero_and_ffmpeg_preserve_selection_time) | test(=prepare::tests::real_preparation_failures_remove_receipts_and_temporary_files)'
       - name: Measure video placement through the real Player and native host
