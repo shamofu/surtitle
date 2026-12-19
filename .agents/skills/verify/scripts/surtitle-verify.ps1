@@ -62,6 +62,15 @@ function Resolve-FfmpegPath {
     return $cmd.Source
 }
 
+function Remove-VerifyScratch([string]$Directory) {
+    $root = [IO.Path]::GetFullPath((Join-Path $repo 'work/verify'))
+    $target = [IO.Path]::GetFullPath($Directory)
+    if ([IO.Path]::GetDirectoryName($target) -ne $root -or (Get-Item -LiteralPath $target).LinkType) {
+        throw "Refusing to remove a directory that is not a run under work/verify: $target"
+    }
+    Remove-Item -LiteralPath $target -Recurse -Force
+}
+
 function Read-SessionFile([string]$Path) {
     if (!$Path) { throw 'Pass -Session <path-to-session.json>.' }
     $resolved = (Resolve-Path -LiteralPath $Path).Path
@@ -350,71 +359,77 @@ switch ($Action) {
         if (!$ffmpeg) { throw 'Missing ffmpeg.exe with sibling ffprobe.exe. Set SURTITLE_TEST_FFMPEG or add it to PATH.' }
 
         $id = if ($RunId) { $RunId } else { [Guid]::NewGuid().ToString('N').Substring(0, 12) }
+        if ($id.IndexOfAny([IO.Path]::GetInvalidFileNameChars()) -ge 0 -or $id -match '[. ]\z') {
+            throw 'RunId must be a single directory name such as study-01.'
+        }
         $runDir = Join-Path $repo "work/verify/$id"
         $profileDir = Join-Path $runDir 'profile'
         $localAppData = Join-Path $runDir 'local-app-data'
         $evidenceDir = Join-Path $repo "work/test-results/verify/$id"
         if (Test-Path -LiteralPath $runDir) { throw "Scratch directory already exists: $runDir. Choose another -RunId." }
-        $null = New-Item -ItemType Directory -Path $runDir, $profileDir, $localAppData, $evidenceDir -Force
-
-        $fixtureVideo = $null
-        if ($GenerateVideo -or $SeedFixture) {
-            $fixtureVideo = New-FixtureVideo $ffmpeg $runDir '日本語 & verify lesson'
-        }
-        if ($SeedFixture) {
-            Push-Location $repo
-            try {
-                & cargo run --locked -p surtitle-core --example seed_fixture -- $profileDir $fixtureVideo | Out-Null
-            } finally {
-                Pop-Location
-            }
-        }
-
-        $isolatedExe = Join-Path $runDir 'surtitle-verify.exe'
-        Copy-Item -LiteralPath $builtExe -Destination $isolatedExe
-
-        $info = [Diagnostics.ProcessStartInfo]::new($isolatedExe)
-        $info.UseShellExecute = $false
-        $info.CreateNoWindow = $true
-        $info.WorkingDirectory = $repo
-        $info.Environment['LOCALAPPDATA'] = $localAppData
-        $info.Environment['SURTITLE_E2E_DATA_DIR'] = $profileDir
-        $info.Environment['SURTITLE_E2E_RESOURCE_DIR'] = $resRoot
-        $info.Environment['SURTITLE_E2E_AI_SCENARIO'] = $AiScenario
-        $info.Environment['SURTITLE_TEST_FFMPEG'] = $ffmpeg
-        foreach ($drop in 'SURTITLE_E2E_AI_RECOVERY', 'SURTITLE_E2E_TRANSCRIPT_REVIEW', 'SURTITLE_E2E_REAL_RENDERER', 'SURTITLE_E2E_CANDIDATE_TIMELINE') {
-            $null = $info.Environment.Remove($drop)
-        }
-
-        $script:UiApp = [Diagnostics.Process]::Start($info)
+        $null = New-Item -ItemType Directory -Path $runDir
+        $script:UiApp = $null
         try {
+            $null = New-Item -ItemType Directory -Path $profileDir, $localAppData, $evidenceDir
+            $fixtureVideo = $null
+            if ($GenerateVideo -or $SeedFixture) {
+                $fixtureVideo = New-FixtureVideo $ffmpeg $runDir '日本語 & verify lesson'
+            }
+            if ($SeedFixture) {
+                Push-Location $repo
+                try {
+                    & cargo run --locked -p surtitle-core --example seed_fixture -- $profileDir $fixtureVideo | Out-Null
+                } finally {
+                    Pop-Location
+                }
+            }
+
+            $isolatedExe = Join-Path $runDir 'surtitle-verify.exe'
+            Copy-Item -LiteralPath $builtExe -Destination $isolatedExe
+
+            $info = [Diagnostics.ProcessStartInfo]::new($isolatedExe)
+            $info.UseShellExecute = $false
+            $info.CreateNoWindow = $true
+            $info.WorkingDirectory = $repo
+            $info.Environment['LOCALAPPDATA'] = $localAppData
+            $info.Environment['SURTITLE_E2E_DATA_DIR'] = $profileDir
+            $info.Environment['SURTITLE_E2E_RESOURCE_DIR'] = $resRoot
+            $info.Environment['SURTITLE_E2E_AI_SCENARIO'] = $AiScenario
+            $info.Environment['SURTITLE_TEST_FFMPEG'] = $ffmpeg
+            foreach ($drop in 'SURTITLE_E2E_AI_RECOVERY', 'SURTITLE_E2E_TRANSCRIPT_REVIEW', 'SURTITLE_E2E_REAL_RENDERER', 'SURTITLE_E2E_CHILD_VIDEO', 'SURTITLE_E2E_CANDIDATE_TIMELINE') {
+                $null = $info.Environment.Remove($drop)
+            }
+
+            $script:UiApp = [Diagnostics.Process]::Start($info)
             $window = Wait-UiState { Get-AppWindow } 'the native Surtitle window' 60
             $null = Wait-Ui -Id 'nav-library' -Enabled -Seconds 60
             $null = [SurtitleUiDesktop]::Activate([IntPtr]$window.Current.NativeWindowHandle)
+
+            $sessionFile = Join-Path $runDir 'session.json'
+            $sessionRecord = [ordered]@{
+                runId = $id
+                pid = $script:UiApp.Id
+                exePath = $isolatedExe
+                runDir = $runDir
+                profileDir = $profileDir
+                evidenceDir = $evidenceDir
+                resourceDir = $resRoot
+                aiScenario = $AiScenario
+                ffmpegPath = $ffmpeg
+                fixtureVideo = $fixtureVideo
+                seeded = $SeedFixture.IsPresent
+                startedUtc = [datetime]::UtcNow.ToString('o')
+            }
+            $sessionRecord | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $sessionFile -Encoding utf8
         } catch {
+            # Until session.json is published, only the launcher can tear this run down.
             if ($script:UiApp -and !$script:UiApp.HasExited) {
                 $script:UiApp.Kill($true)
                 $null = $script:UiApp.WaitForExit(10000)
             }
+            Remove-VerifyScratch $runDir
             throw
         }
-
-        $sessionFile = Join-Path $runDir 'session.json'
-        $sessionRecord = [ordered]@{
-            runId = $id
-            pid = $script:UiApp.Id
-            exePath = $isolatedExe
-            runDir = $runDir
-            profileDir = $profileDir
-            evidenceDir = $evidenceDir
-            resourceDir = $resRoot
-            aiScenario = $AiScenario
-            ffmpegPath = $ffmpeg
-            fixtureVideo = $fixtureVideo
-            seeded = $SeedFixture.IsPresent
-            startedUtc = [datetime]::UtcNow.ToString('o')
-        }
-        $sessionRecord | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $sessionFile -Encoding utf8
         $sessionRecord['sessionFile'] = $sessionFile
         $sessionRecord | ConvertTo-Json -Depth 5
         if ($Hold) {
@@ -577,12 +592,7 @@ switch ($Action) {
         }
         $scratchRemoved = $false
         if (!$KeepScratch -and $s.runDir -and (Test-Path -LiteralPath $s.runDir)) {
-            $expectedRoot = [IO.Path]::GetFullPath((Join-Path $repo 'work/verify')) + [IO.Path]::DirectorySeparatorChar
-            $target = [IO.Path]::GetFullPath($s.runDir)
-            if (!$target.StartsWith($expectedRoot, [StringComparison]::OrdinalIgnoreCase)) {
-                throw "Refusing to remove scratch directory outside work/verify: $target"
-            }
-            Remove-Item -LiteralPath $target -Recurse -Force
+            Remove-VerifyScratch $s.runDir
             $scratchRemoved = $true
         }
         [ordered]@{
