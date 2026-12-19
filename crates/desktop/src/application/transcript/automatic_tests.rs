@@ -1,5 +1,8 @@
 use super::*;
 use serde_json::{Value, json};
+use surtitle_core::workspace::{SaveUiDraft, transcript_review_draft_id};
+
+const REVIEW_INPUT_TEXT: &str = "My unpublished edit";
 
 struct Fixture {
     directory: tempfile::TempDir,
@@ -117,6 +120,28 @@ impl Fixture {
         .1
     }
 
+    fn review_input(&self) -> SaveUiDraft {
+        let id = &self.quote.id;
+        let digest = self.draft().digest;
+        SaveUiDraft {
+            kind: "transcript_review".into(),
+            entity_id: transcript_review_draft_id(id, &digest, "range:0", 0),
+            expected_revision: 0,
+            fields: [
+                ("jobId".into(), id.clone()),
+                ("draftDigest".into(), digest),
+                ("target".into(), "range:0".into()),
+                ("rangeVersion".into(), "0".into()),
+                (
+                    "rows".into(),
+                    json!([{"start": "1.", "end": "unfinished", "text": REVIEW_INPUT_TEXT}])
+                        .to_string(),
+                ),
+            ]
+            .into(),
+        }
+    }
+
     fn rows(&self) -> Vec<surtitle_core::SubtitleSegment> {
         lock(&self.state.db)
             .unwrap()
@@ -179,30 +204,13 @@ fn keep_conflict_alternatives(state: &AppState, job_id: &str) -> TranscriptDraft
 
 #[test]
 fn retired_result_finishes_cleanup_after_restart_and_preserves_editable_local_content() {
-    use surtitle_core::workspace::{SaveUiDraft, transcript_review_draft_id};
     let f = Fixture::new(false);
     let id = f.quote.id.clone();
     let media = f.quote.binding.media_id.clone();
     apply_completed(&f.state, &id).unwrap();
     let published = serde_json::to_value(f.rows()).unwrap();
     let receipt = load_receipt(&f.state, "11111111-1111-4111-8111-111111111111").unwrap();
-    let digest = f.draft().digest;
-    let input = SaveUiDraft {
-        kind: "transcript_review".into(),
-        entity_id: transcript_review_draft_id(&id, &digest, "range:0", 0),
-        expected_revision: 0,
-        fields: [
-            ("jobId".into(), id.clone()),
-            ("draftDigest".into(), digest),
-            ("target".into(), "range:0".into()),
-            ("rangeVersion".into(), "0".into()),
-            (
-                "rows".into(),
-                r#"[{"start":"1.","end":"unfinished","text":"My unpublished edit"}]"#.into(),
-            ),
-        ]
-        .into(),
-    };
+    let input = f.review_input();
     crate::application::ui_drafts::save_ui_draft(f.state.clone(), input.clone()).unwrap();
     let now = surtitle_core::now();
     let selection:surtitle_core::DraftStudySelection=serde_json::from_value(json!({"id":"keep-excerpt","mediaId":media,"jobId":id,
@@ -259,7 +267,7 @@ fn retired_result_finishes_cleanup_after_restart_and_preserves_editable_local_co
             .list_editor_drafts(&media)
             .unwrap()
             .into_iter()
-            .find(|view| view.draft.fields["text"] == "My unpublished edit")
+            .find(|view| view.draft.fields["text"] == REVIEW_INPUT_TEXT)
             .unwrap()
             .draft;
         assert_eq!(draft.fields["end"], "unfinished");
@@ -288,6 +296,119 @@ fn retired_result_finishes_cleanup_after_restart_and_preserves_editable_local_co
             .iter()
             .any(|view| view.draft.fields["text"] == "Edited after deletion")
     );
+}
+
+#[test]
+fn retirement_preserves_review_input_across_cleanup_failures() {
+    use crate::application::ui_drafts::{list_ui_drafts, save_ui_draft};
+
+    let failures = [
+        ("learning.sqlite", "INSERT ON editor_drafts", true, None),
+        (
+            "workspace.sqlite",
+            "DELETE ON ui_drafts",
+            true,
+            Some(REVIEW_INPUT_TEXT),
+        ),
+        (
+            "vertex-usage.sqlite",
+            "DELETE ON ai_job_cleanup",
+            false,
+            Some(REVIEW_INPUT_TEXT),
+        ),
+    ];
+    for (database, event, source_present, detached_text) in failures {
+        let mut f = Fixture::new(false);
+        let saved = save_ui_draft(f.state.clone(), f.review_input()).unwrap();
+        let assert_input = |f: &Fixture, source_present, detached_text: Option<&str>| {
+            let sources = list_ui_drafts(f.state.clone()).unwrap();
+            let expected = if source_present {
+                std::slice::from_ref(&saved)
+            } else {
+                &[]
+            };
+            assert_eq!(sources.as_slice(), expected, "{event}: review inputs");
+
+            let drafts = lock(&f.state.db)
+                .unwrap()
+                .list_editor_drafts(&f.quote.binding.media_id)
+                .unwrap();
+            assert_eq!(
+                drafts.len(),
+                usize::from(detached_text.is_some()),
+                "{event}: detached draft count"
+            );
+            let draft = drafts.into_iter().next().map(|view| view.draft);
+            let fields = draft.as_ref().map(|draft| {
+                (
+                    draft.fields["start"].as_str(),
+                    draft.fields["end"].as_str(),
+                    draft.fields["text"].as_str(),
+                )
+            });
+            assert_eq!(
+                fields,
+                detached_text.map(|text| ("1.", "unfinished", text)),
+                "{event}: detached draft input"
+            );
+            draft
+        };
+        assert_input(&f, true, None);
+
+        let connection =
+            rusqlite::Connection::open(f.directory.path().join("data-v1").join(database)).unwrap();
+        let failure = "forced retirement cleanup failure";
+        connection
+            .execute_batch(&format!(
+                "CREATE TRIGGER block_retirement_cleanup BEFORE {event}
+                 BEGIN SELECT RAISE(ABORT, '{failure}'); END;"
+            ))
+            .unwrap();
+        let id = &f.quote.id;
+        let error = super::super::deletion::delete_job(&f.state, id)
+            .expect_err("the injected failure must prevent successful deletion");
+        assert!(format!("{error:#}").contains(failure), "{event}: {error:#}");
+        assert!(f.state.ai.job_was_deleted(id).unwrap(), "{event}");
+        let pending = f.state.ai.pending_job_cleanup().unwrap();
+        assert_eq!(pending.len(), 1, "{event}: cleanup ticket count");
+        assert_eq!(pending[0].job_id, *id, "{event}: pending job");
+        let detached = assert_input(&f, source_present, detached_text);
+
+        let final_text = if source_present && let Some(draft) = detached {
+            let edited_text = "Edited while cleanup was blocked";
+            let mut fields = draft.fields;
+            fields.insert("text".into(), edited_text.into());
+            lock(&f.state.db)
+                .unwrap()
+                .save_editor_draft(&surtitle_core::SaveEditorDraft {
+                    id: draft.id,
+                    media_id: draft.media_id,
+                    kind: draft.kind,
+                    source_key: draft.source_key,
+                    expected_version: draft.version,
+                    fields,
+                    source_cues: vec![],
+                })
+                .unwrap();
+            assert_input(&f, true, Some(edited_text));
+            edited_text
+        } else {
+            REVIEW_INPUT_TEXT
+        };
+        connection
+            .execute_batch("DROP TRIGGER block_retirement_cleanup")
+            .unwrap();
+        drop(connection);
+
+        for _ in 0..2 {
+            f = f.reopen();
+            assert_input(&f, false, Some(final_text));
+            assert!(
+                f.state.ai.pending_job_cleanup().unwrap().is_empty(),
+                "{event}: cleanup completed on restart"
+            );
+        }
+    }
 }
 
 #[test]

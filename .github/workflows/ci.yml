@@ -31,17 +31,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
-      - name: Check AI dispatch ledger model
-        working-directory: .agents/skills/ai-dispatch-ledger/spec
+      - name: Check AI dispatch ledger and transcript retirement models
         run: |
-          jar="$RUNNER_TEMP/tla2tools.jar"
+          export TLA2TOOLS="$RUNNER_TEMP/tla2tools.jar"
           curl --fail --silent --show-error --location --retry 3 \
-            https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar --output "$jar"
-          echo "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88  $jar" | sha256sum --check
-          for config in AiDispatchLedger{,_chart,_multi}.cfg; do
-            "$JAVA_HOME_21_X64/bin/java" -XX:+UseParallelGC -Xmx512m -jar "$jar" \
-              -workers 1 -metadir "$RUNNER_TEMP/${config%.cfg}" -config "$config" AiDispatchLedger.tla
-          done
+            https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar --output "$TLA2TOOLS"
+          JAVA="$JAVA_HOME_21_X64/bin/java" python3 verification/check.py models
       - name: Validate version and release tag
         run: |
           python3 - <<'PY'
@@ -101,7 +96,9 @@ jobs:
       - name: Rust formatting
         run: cargo fmt --all -- --check
       - name: Rust workspace tests
-        run: cargo nextest run --workspace --all-features --locked --profile ci --no-tests fail
+        run: |
+          cargo nextest run --workspace --all-features --locked --profile ci --no-tests fail
+          python3 verification/check.py ci-results
       - name: Rust tests without default features
         run: cargo nextest run -p surtitle-ai --no-default-features --locked --profile ci-no-default --no-tests fail
       - name: Rust documentation tests

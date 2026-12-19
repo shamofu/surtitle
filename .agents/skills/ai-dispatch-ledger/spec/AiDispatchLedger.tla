@@ -6,7 +6,7 @@
  *
  * Rust entry point: crates/ai/src/vertex.rs:execute_observed_with_io.
  * Ledger actions refer to crates/ai/src/ledger. For the last manual comparison,
- * see ../../../../docs/testing.md#%E6%9C%89%E6%96%99%E9%80%81%E4%BF%A1%E3%81%AE%E5%8F%B0%E5%B8%B3.
+ * see ../SKILL.md.
  *)
 EXTENDS Naturals, FiniteSets, TLC
 
@@ -36,7 +36,7 @@ VARIABLES
     reservedPrevRetry,  \* [Jobs -> BOOLEAN] (ReservedRequest.previous_retry.is_some())
     unknownCount,       \* [Jobs -> Nat] (COUNT(*) FROM ai_attempts WHERE job_id=j AND state='unknown')
     lastAttemptState,   \* [Jobs -> {"none","reserved","settled","released","rejected_http","rejected_429","unknown","accepted_unknown"}]
-    hasEvidence,        \* [Jobs -> BOOLEAN] (ai_transcript_evidence row present)
+    hasEvidence,        \* [Jobs -> BOOLEAN] (any attempt still has transcript evidence)
     sendsInCurrentGen,  \* [Jobs -> Nat] (dispatched_at_ms IS NOT NULL rows in current approval)
     attemptSettled,     \* [Jobs -> BOOLEAN] (whether the current/latest attempt was already settled)
 
@@ -152,13 +152,12 @@ ReserveJob(j) ==
     /\ retryState' = [retryState EXCEPT ![j] = IF approvalStarted[j] > 0 THEN "retrying" ELSE "none"]
     /\ reqState' = [reqState EXCEPT ![j] = "reserved"]
     /\ lastAttemptState' = [lastAttemptState EXCEPT ![j] = "reserved"]
-    /\ hasEvidence' = [hasEvidence EXCEPT ![j] = FALSE]
     /\ attemptSettled' = [attemptSettled EXCEPT ![j] = FALSE]
     /\ workerPc' = [workerPc EXCEPT ![j] = "preflight"]
     /\ workerGen' = [workerGen EXCEPT ![j] = jobGen[j]]
     /\ UNCHANGED <<
         jobState, jobDeleted, jobGen, jobMaxRetries, reqHasResponse,
-        unknownCount, sendsInCurrentGen, staleWorkerGen,
+        unknownCount, hasEvidence, sendsInCurrentGen, staleWorkerGen,
         unapprovedSendError, staleCommitError, doubleSettleError
        >>
 
@@ -319,9 +318,10 @@ RejectHttp == \E j \in Jobs : RejectHttpJob(j)
 (*
  * Action: MarkUnknownFromHttp (settlement.rs:mark_unknown, settlement.rs:mark_unknown_usage)
  * Transport failure, HTTP 3xx/5xx, malformed JSON, or invalid usage report.
+ * Usage validation can fail after transcript evidence has been committed.
  *)
 MarkUnknownFromHttpJob(j) ==
-    /\ workerPc[j] = "awaiting_http"
+    /\ workerPc[j] \in {"awaiting_http", "evidence_saved"}
     /\ workerGen[j] = jobGen[j]
     /\ reservedAttempt[j] = "dispatched"
     /\ reservedAttempt' = [reservedAttempt EXCEPT ![j] = "none"]
@@ -481,12 +481,13 @@ RetireOneJob(j) ==
     /\ jobGen' = [jobGen EXCEPT ![j] = 0]
     /\ approvalStarted' = [approvalStarted EXCEPT ![j] = 0]
     /\ genAttempts' = [genAttempts EXCEPT ![j] = 0]
+    /\ reservedPrevRetry' = [reservedPrevRetry EXCEPT ![j] = FALSE]
     /\ sendsInCurrentGen' = [sendsInCurrentGen EXCEPT ![j] = 0]
     /\ retryState' = [retryState EXCEPT ![j] = "none"]
     /\ hasEvidence' = [hasEvidence EXCEPT ![j] = FALSE]
     /\ reqHasResponse' = [reqHasResponse EXCEPT ![j] = FALSE]
     /\ UNCHANGED <<
-        jobMaxRetries, reqState, reservedAttempt, reservedPrevRetry,
+        jobMaxRetries, reqState, reservedAttempt,
         unknownCount, lastAttemptState, attemptSettled, workerPc,
         workerGen, staleWorkerGen, unapprovedSendError,
         staleCommitError, doubleSettleError
@@ -572,6 +573,7 @@ StaleWorkerReturnJob(j) ==
              >>
        ELSE IF lastAttemptState[j] = "unknown" /\ unknownCount[j] > 0 THEN
           \* Same generation, not yet acknowledged: settlement.rs:finish_attempt accepts unknown once.
+          /\ staleCommitError' = (staleCommitError \/ staleWorkerGen[j] # jobGen[j])
           /\ doubleSettleError' = (doubleSettleError \/ attemptSettled[j])
           /\ staleWorkerGen' = [staleWorkerGen EXCEPT ![j] = 0]
           /\ unknownCount' = [unknownCount EXCEPT ![j] = @ - 1]
@@ -583,7 +585,7 @@ StaleWorkerReturnJob(j) ==
                 jobState, jobDeleted, jobGen, jobMaxRetries, approvalStarted,
                 genAttempts, retryState, reservedAttempt, reservedPrevRetry,
                 hasEvidence, sendsInCurrentGen, workerPc, workerGen,
-                unapprovedSendError, staleCommitError
+                unapprovedSendError
              >>
        ELSE
           \* After settlement.rs:acknowledge_unknown, accepted_unknown is final.

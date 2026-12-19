@@ -51,11 +51,17 @@ Windows CI は PR で差分に対応するシナリオを実行し、共通 UI�
 
 `composition_tests` と `native_host_pixels` は既定で WARP を使います。実機 GPU を必須にするには `$env:SURTITLE_E2E_REAL_RENDERER = '1'` を設定して再実行します。モニター間の移動は `$env:SURTITLE_TEST_MOVE_MONITOR = '1'` で `native_host_pixels` を実行します。
 
-## 有料送信の台帳
+## 形式検証
 
-Linux CI は[台帳モデルの3設定](../.agents/skills/ai-dispatch-ledger/spec/)を TLC で検査します。Rust 実装との過去の照合点は `bda807a0eabb09b52558831cca5429705d4f85ea` です。SQLite と送信境界をローカルで検査するには次を実行します。
+リポジトリのルートから変更に関係するコマンドを実行します。各コマンドは TLA+ のモデルを TLC で検査し、同じ場面を Rust のテストで再現します。実際の有料 API や利用者のデータは使いません。
 
-```powershell
-cargo test -p surtitle-ai --lib --locked model_boundary_replay
-cargo test -p surtitle-ai --lib --locked ledger::
-```
+| 確かめること | 実行コマンド |
+|---|---|
+| [有料送信の台帳](../.agents/skills/ai-dispatch-ledger/SKILL.md)で結果不明の間は別の予約も止まる | `python verification/check.py ai-dispatch-ledger` |
+| [文字起こし結果の削除](../.agents/skills/transcript-retirement/SKILL.md)を中断しても手入力の字幕とその後の編集が残る | `python verification/check.py transcript-retirement` |
+
+Rust のビルド環境と Python 3 に加え、Java（Linux CI は 21）と [TLA+ tools v1.7.4](https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar) を使います。`TLA2TOOLS` に保存した JAR のパスを指定し、`java` を PATH に追加するか `JAVA` に実行ファイルの絶対パスを指定します。未指定なら mise にインストール済みの `http:tla2tools@1.7.4` と `java` も探します。`python3` が Python 3 のコマンド名なら読み替えてください。
+
+Linux CI は `python3 verification/check.py models` で JAR の SHA-256 を照合し、台帳の3設定と字幕の1設定を検査します。Rust 側はワークスペース全体の `--all-features` テストに含まれます。直後に `python3 verification/check.py ci-results` が nextest の JUnit レポートを読み、必須テストの欠落やスキップを検出します。
+
+検査の範囲、対応する関数、最後に照合したコミットは各スキルに記載しています。結果を図や反例の手順で読むには、検査後に pstack の `/statechart` を使います。Windows のサンドボックスで mise の導入先が見えない場合は、同じ `TLA2TOOLS` と `JAVA` を明示してください。
